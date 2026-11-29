@@ -3267,7 +3267,7 @@ say(submit("win"))
                 "deny": ["src/locked/**"],
             }),
             prog="echo 1\n",
-            check='#!/bin/sh\ncat "$1/.judge/stdout"\n',
+            check='#!/bin/sh\n[ -w "$1/tests/t.txt" ] && cat "$1/.judge/stdout"\n',
         )
         build_script = os.path.join(kit, "build")
         with open(build_script, "w") as f:
@@ -3286,9 +3286,11 @@ host.sh({ "mv", "prog.sh", "other.sh" })
 say(submit("renamed out"))
 host.sh({ "mv", "other.sh", "prog.sh" })
 
+host.sh({ "chmod", "0444", "tests/t.txt" })
 host.write("src/helper.txt", "ok\\n")
 host.write("prog.sh", "echo 2\\n")
 say(submit("permitted win"))
+host.sh({ "chmod", "0644", "tests/t.txt" })
 """)
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()

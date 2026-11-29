@@ -266,10 +266,22 @@ local function has_script(path: string): boolean
 	return host.sh({ "test", "-f", path }, own).code == 0
 end
 
-local function build(dir: string): (boolean, ...string)
+local function checkout_tree(to_tree: string, dest: string)
+	local index = state .. "/index"
+	shell(("rm -f %s %s.lock && mkdir -p %s"):format(quote(index), quote(index), quote(dest)))
+	local env = ("GIT_INDEX_FILE=%s "):format(quote(index))
+	git("read-tree " .. to_tree, env)
+	git(("--work-tree=%s checkout-index -a -f"):format(quote(dest)), env)
+end
+
+local function build(dir: string, verified_tree: string?): (boolean, ...string)
 	remove(workdir)
 	remove(dir .. "/built")
-	shell(("cp -a %s/src %s"):format(quote(dir), quote(workdir)))
+	if verified_tree then
+		checkout_tree(verified_tree, workdir)
+	else
+		shell(("cp -a %s/src %s"):format(quote(dir), quote(workdir)))
+	end
 	if has_script(kit .. "/build") then
 		local seconds, why = candidate(workdir, "build")
 		if not seconds then
@@ -418,7 +430,7 @@ local function start()
 	snapshot(dir .. "/src")
 	start_tree = tree(dir .. "/src")
 	write_patch(start_tree, "champion.patch")
-	local ok, why = build(dir)
+	local ok, why = build(dir, if config.allow or config.deny then start_tree else nil)
 	local result: Measure?
 	if ok then
 		result, why = measure(dir .. "/built")
@@ -465,7 +477,7 @@ local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Me
 		entry.why = "edits outside permitted files: " .. table.concat(shown, ", ") .. more
 		return if config.blind then "invalid: edits outside permitted files." else "invalid: " .. entry.why
 	end
-	local ok, why = build(dir)
+	local ok, why = build(dir, if config.allow or config.deny then to_tree else nil)
 	if not ok then
 		entry.verdict, entry.why = "broken", why
 		return "broken: the build failed, so nothing was measured.\n" .. tostring(why)
