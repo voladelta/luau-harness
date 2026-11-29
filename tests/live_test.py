@@ -180,7 +180,7 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(text.strip().splitlines()[-1], "-- hx")
         self.assertEqual(text.strip().splitlines()[0], text.strip().splitlines()[0].upper())
 
-    def test_a_skill_not_listed_is_found_from_the_list_for_an_unknown_name(self):
+    def test_a_skill_not_listed_is_found_from_the_list(self):
         self.overlay("local built_in_prompt = M.system_prompt\n"
                      "function M.system_prompt()\n"
                      "\treturn (built_in_prompt():gsub('\\n\\nSkills are instructions.*$', ''))\n"
@@ -194,8 +194,8 @@ class LiveTest(unittest.TestCase):
         self.run_hx("deploy the release, following this project's skill for it")
         self.assertNotIn("ship-it", self.log["system"], "the overlay did not take the skills out of the prompt")
         self.assertNotIn("ship-it", self.code()[0], "the name was not in the prompt, so it cannot be known up front")
-        listed = [r for r in self.results() if "No skill is named" in r]
-        self.assertTrue(listed, "skill() was not asked for a name to get the list")
+        listed = [r for r in self.results() if "The skills:" in r or "No skill is named" in r]
+        self.assertTrue(listed, "skill() was not asked for the list, with no name or one that is not a skill's")
         self.assertIn("- ship-it: Deploy a release", listed[0])
         self.assertIn("skill(", "\n".join(self.code()[1:]))
         self.assertEqual(self.read("deploy.log").strip(), "DEPLOYED")

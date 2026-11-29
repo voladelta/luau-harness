@@ -112,8 +112,7 @@ check("with the same request and the last token", calls[before + 3].request.cont
 calls[before + 3].request.continuation_token = nil
 check("which is the first request again", json.encode(calls[before + 3].request), calls[before + 1].body)
 check("the segments make one reply", reply.status, "requires_action")
-check("text split across segments is one step", #reply.steps, 3)
-check("which reads as one", reply.steps[2].content[1].text .. reply.steps[2].content[2].text, "Looking.")
+check("with every step as it came", #reply.steps, 4)
 local usage = reply.usage :: any
 check("output is summed across segments", usage.total_output_tokens, 21)
 check("and input", usage.total_input_tokens, 300)

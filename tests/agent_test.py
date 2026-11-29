@@ -1127,19 +1127,19 @@ end
         self.assertFalse(os.path.exists(os.path.join(self.project, "ran.txt")))
 
     def test_a_reply_that_runs_past_one_segment_is_continued_where_it_stopped(self):
-        status, first = reply([{"type": "thought", "signature": "c2ln", "summary": []}, text("Let me ")],
-                              status="requires_continuation")
+        thought = {"type": "thought", "signature": "c2ln", "summary": []}
+        status, first = reply([thought, text("Let me lo")], status="requires_continuation")
         first["continuation_token"] = "more"
-        done = self.run_hx("go", script=[(status, first), reply([text("look."), use("bash", {"command": "touch ran.txt"})]),
-                                         say("ok")])
+        done = self.run_hx("go", script=[(status, first), reply([thought, text("ok."), use("bash", {"command": "touch ran.txt"})]),
+                                         say("done")])
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "Let me look.\ndone\n")
         self.assertTrue(os.path.exists(os.path.join(self.project, "ran.txt")))
         first_request, continued, after = self.model.requests
         self.assertEqual(continued.pop("continuation_token"), "more")
         self.assertEqual(continued, first_request)
         self.assertEqual([step["type"] for step in after["input"][1:]],
-                         ["thought", "model_output", "function_call", "function_result"])
-        self.assertEqual(after["input"][2]["content"], [part("Let me "), part("look.")])
+                         ["thought", "model_output", "thought", "model_output", "function_call", "function_result"])
         self.assertNotIn("cut off", json.dumps(after["input"]))
 
     def test_compaction_keeps_the_newest_turns_as_they_were(self):

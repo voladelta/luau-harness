@@ -1321,6 +1321,8 @@ local function count_usage(reply: Reply, model: string)
 	usage.output += (counts.total_output_tokens or 0) + (counts.total_thought_tokens or 0)
 end
 
+local carries_on: { [Step]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+
 local function text_of(steps: { Step }): string
 	local chunks = {}
 	for _, step in steps do
@@ -1331,7 +1333,9 @@ local function text_of(steps: { Step }): string
 					table.insert(parts, part.text)
 				end
 			end
-			if #parts > 0 then
+			if #parts > 0 and carries_on[step] and #chunks > 0 then
+				chunks[#chunks] ..= table.concat(parts)
+			elseif #parts > 0 then
 				table.insert(chunks, table.concat(parts))
 			end
 		end
@@ -1442,23 +1446,32 @@ end
 
 local most_segments = 32
 
-local function continued(reply: Reply, segment: Reply)
-	for i, step in segment.steps do
-		local last = reply.steps[#reply.steps]
-		if i == 1 and last and last.type == "model_output" and step.type == "model_output" and last.content
-			and step.content then
-			table.move(step.content, 1, #step.content, #last.content + 1, last.content)
-		else
-			table.insert(reply.steps, step)
+local function said_at_end(steps: { Step }, last: boolean): Step?
+	local from, to, by = 1, #steps, 1
+	if last then
+		from, to, by = #steps, 1, -1
+	end
+	for i = from, to, by do
+		if steps[i].type ~= "thought" then
+			return steps[i]
 		end
 	end
-	local before: Usage, more: Usage = reply.usage or {}, segment.usage or {}
+	return nil
+end
+
+local function continued(reply: Reply, segment: Reply)
+	local before, after = said_at_end(reply.steps, true), said_at_end(segment.steps, false)
+	if before and after and before.type == "model_output" and after.type == "model_output" then
+		carries_on[after] = true
+	end
+	table.move(segment.steps, 1, #segment.steps, #reply.steps + 1, reply.steps)
+	local sum: Usage, more: Usage = reply.usage or {}, segment.usage or {}
 	reply.usage = {
-		initial_input_tokens = before.initial_input_tokens,
-		total_input_tokens = (before.total_input_tokens or 0) + (more.total_input_tokens or 0),
-		total_cached_tokens = (before.total_cached_tokens or 0) + (more.total_cached_tokens or 0),
-		total_output_tokens = (before.total_output_tokens or 0) + (more.total_output_tokens or 0),
-		total_thought_tokens = (before.total_thought_tokens or 0) + (more.total_thought_tokens or 0),
+		initial_input_tokens = sum.initial_input_tokens,
+		total_input_tokens = (sum.total_input_tokens or 0) + (more.total_input_tokens or 0),
+		total_cached_tokens = (sum.total_cached_tokens or 0) + (more.total_cached_tokens or 0),
+		total_output_tokens = (sum.total_output_tokens or 0) + (more.total_output_tokens or 0),
+		total_thought_tokens = (sum.total_thought_tokens or 0) + (more.total_thought_tokens or 0),
 	}
 	reply.status, reply.continuation = segment.status, segment.continuation
 end

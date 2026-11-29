@@ -161,8 +161,8 @@ A reply is the steps the API sent, appended to the conversation as they are: a `
 a stateless caller must send back unchanged; `model_output`, the answer; and each `function_call`, which the loop
 answers with a `function_result` whose `result` is the text and any images or documents `see` added. A reply with
 status `requires_continuation` and a `continuation_token` has more to come: the loop sends the same request again
-with the token, as the API asks of a stateless caller, and joins the segments into one reply, text that runs across
-the break into one step, with the usage summed. A reply with status `incomplete`, or `requires_continuation`
+with the token, as the API asks of a stateless caller, and joins the segments into one reply, their steps as sent,
+with the usage summed; text that runs across a break prints as one, without a line break added there. A reply with status `incomplete`, or `requires_continuation`
 without a token or after 32 segments, was cut off; its tool calls do not run, and it is answered with a request to
 go on. `failed` or any status other than `completed` and `requires_action` raises with the API's message. A reply
 with nothing but thoughts is asked for again.
