@@ -371,6 +371,9 @@ int Host::write_file(lua_State* L) {
 
 int Host::judge(lua_State* L) {
     Host& host = of(L);
+    if (!lua_isnoneornil(L, 1) && host.spawn_->busy()) {
+        luaL_error(L, "host.judge: cannot submit while spawned children are running");
+    }
     return host.judge_->exchange(L, host.deadline_);
 }
 
@@ -381,6 +384,9 @@ int Host::judge_owed(lua_State* L) {
 
 int Host::spawn(lua_State* L) {
     Host& host = of(L);
+    if (host.judge_->owed() > 0) {
+        luaL_error(L, "host.spawn: cannot spawn while the judge owes a verdict");
+    }
     return host.spawn_->spawn(
         L, [&] { host.http_->reset_handle(); },
         [&] {

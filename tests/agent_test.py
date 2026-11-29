@@ -3344,10 +3344,10 @@ return M
         done = self.run_hx("--judge", kit, "test mutual exclusion", XDG_STATE_HOME="", script=[
             call("lua", {"code": 'return agents({ { name = "worker", task = "sleep" } })'}),
             call("lua", {"code": 'return host.sh({ "sleep", "10" })'}),
-            call("lua", {"code": 'local ok, err = pcall(submit, "while busy"); return tostring(ok) .. ": " .. tostring(err)'}, call_id="call_2"),
+            call("lua", {"code": 'local ok1, e1 = pcall(submit, "while busy"); local ok2, e2 = pcall(host.judge, "{\\"note\\":\\"direct\\"}"); return tostring(ok1) .. ": " .. tostring(e1) .. " | " .. tostring(ok2) .. ": " .. tostring(e2)'}, call_id="call_2"),
             call("lua", {"code": 'return agents({ { name = "worker", stop = true } })'}, call_id="call_3"),
             call("lua", {"code": 'return submit("slow")'}, call_id="call_4"),
-            call("lua", {"code": 'local ok, err = pcall(agents, { { name = "w2", task = "hi" } }); return tostring(ok) .. ": " .. tostring(err)'}, call_id="call_5"),
+            call("lua", {"code": 'local ok1, e1 = pcall(agents, { { name = "w2", task = "hi" } }); local ok2, e2 = pcall(host.spawn, function() return "x" end); return tostring(ok1) .. ": " .. tostring(e1) .. " | " .. tostring(ok2) .. ": " .. tostring(e2)'}, call_id="call_5"),
             call("lua", {"code": 'host.sleep(2.0); return "waited"'}, call_id="call_6"),
             call("lua", {"code": 'return submit()'}, call_id="call_7"),
             say("done"),
@@ -3355,8 +3355,10 @@ return M
         self.assertEqual(done.returncode, 0, done.stderr)
         results = self.tool_results()
         self.assertIn("submit: agents are still at work (worker)", results[1])
+        self.assertIn("host.judge: cannot submit while spawned children are running", results[1])
         self.assertIn("still measuring", results[3])
         self.assertIn("agents: the judge is still measuring a submission", results[4])
+        self.assertIn("host.spawn: cannot spawn while the judge owes a verdict", results[4])
         self.assertIn("Trial 1.", results[6])
 
 
