@@ -73,6 +73,7 @@ class Host {
     static int read_file(lua_State* L);
     static int write_file(lua_State* L);
     static int judge(lua_State* L);
+    static int judge_owed(lua_State* L);
     static int spawn(lua_State* L);
     static int wait(lua_State* L);
     static int stop(lua_State* L);

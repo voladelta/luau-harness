@@ -1088,6 +1088,8 @@ M.functions = {
 	},
 }
 
+local at_work: () -> { string }
+
 if host.judged then
 	table.insert(M.functions, {
 		name = "submit",
@@ -1099,6 +1101,12 @@ if host.judged then
 		run = function(note: any): string
 			check("submit", note, 1, "note", "string", true)
 			if note then
+				local busy = at_work()
+				if #busy > 0 then
+					error(("submit: agents are still at work (%s). Wait for them with agents() or stop them before "
+						.. "submitting, so their edits and CPU use do not affect the judge."):format(
+						table.concat(busy, ", ")), 0)
+				end
 				progress("  submit " .. headline(note))
 			end
 			local lines, pending = host.judge(note and json.encode({ note = note:sub(1, 4000) }) or nil)
@@ -1856,8 +1864,6 @@ local function show_text(reply: Reply)
 	end
 end
 
-local at_work: () -> { string }
-
 function M.agents_reminder(names: { string }): string
 	return ("Your agents are still at work: %s. What they are doing ends half done when this session does. Wait for "
 		.. "their reports with agents(), check the work, then finish. If you mean to stop without them, say so in "
@@ -2225,7 +2231,16 @@ table.insert(M.functions, {
 		if live.agent then
 			error("agents: an agent has no agents of its own", 0)
 		end
-		for _, send in checked_tasks(tasks) do
+		local sends = checked_tasks(tasks)
+		if host.judged and host.judge_owed() > 0 then
+			for _, send in sends do
+				if send.task then
+					error("agents: the judge is still measuring a submission. Call submit() with no note to collect "
+						.. "its verdict before starting agents.", 0)
+				end
+			end
+		end
+		for _, send in sends do
 			live.shared_since = live.shared_since or file_clock()
 			local agent = agent_named(send.name)
 			local waiting = table.find(fleet.waiting, agent)

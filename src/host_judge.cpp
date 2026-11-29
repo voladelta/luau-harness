@@ -33,6 +33,7 @@ int JudgeChannel::exchange(lua_State* L, double deadline) {
     }
     if (line != nullptr) {
         if (!write_all(fd, std::string(line, length) + "\n")) {
+            owed_ = 0;
             luaL_error(L, "host.judge: the judge is gone");
         }
         ++owed_;
@@ -57,6 +58,7 @@ int JudgeChannel::exchange(lua_State* L, double deadline) {
         wait_for({&waiter, 1}, until > 0 ? std::max(until - now(), 0.0) : -1.0);
         const ssize_t n = recv(fd, buffer.data(), buffer.size(), MSG_DONTWAIT);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+            owed_ = 0;
             luaL_error(L, "host.judge: the judge is gone");
         }
         if (n > 0) {

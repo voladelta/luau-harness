@@ -88,7 +88,11 @@ class JudgeChannel {
     ~JudgeChannel() = default;
 
     [[nodiscard]] bool valid() const noexcept { return fd_.valid(); }
-    void close() noexcept { fd_.reset(); }
+    [[nodiscard]] int owed() const noexcept { return owed_; }
+    void close() noexcept {
+        fd_.reset();
+        owed_ = 0;
+    }
 
     int exchange(lua_State* L, double deadline);
 
@@ -105,6 +109,7 @@ class SpawnPool {
     SpawnPool& operator=(const SpawnPool&) = delete;
     ~SpawnPool() = default;
 
+    [[nodiscard]] bool busy() const noexcept { return !spawned_.empty(); }
     int spawn(lua_State* L, const std::function<void()>& before_fork, const std::function<void()>& in_child);
     int wait(lua_State* L, double deadline);
     int stop(lua_State* L);
