@@ -438,7 +438,11 @@ local function crown(trial: number, dir: string, kind: string, value: number)
 	shell(("mv %s/champion.patch.tmp %s/champion.patch"):format(quote(state), quote(state)))
 	champion = { trial = trial, dir = dir, built = dir .. "/built", kind = kind, value = value }
 	if previous then
-		host.try(remove, previous.dir)
+		if previous.trial == 0 and (config.allow or config.deny) then
+			host.try(remove, previous.built)
+		else
+			host.try(remove, previous.dir)
+		end
 	end
 end
 
