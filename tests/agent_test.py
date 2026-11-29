@@ -3264,8 +3264,10 @@ say(submit("win"))
             f.write("keep\n")
         with open(os.path.join(self.project, "src", "opt", "a.txt"), "w") as f:
             f.write("a\n")
-        with open(os.path.join(self.project, "tests", "t.txt"), "w") as f:
+        t_path = os.path.join(self.project, "tests", "t.txt")
+        with open(t_path, "w") as f:
             f.write("t\n")
+        os.chmod(t_path, 0o644)
         with open(os.path.join(self.project, "tests", "crlf.txt"), "wb") as f:
             f.write(b"a\r\nb\r\n")
         kit = self.make_kit(
