@@ -620,6 +620,9 @@ void Host::open(lua_State* L) {
     lua_setfield(L, -2, "endpoints");
     set_flag(L, "judged", judge_->valid());
     set_flag(L, "judge_pinned", config_.judge_pinned);
+    if (!config_.copies.empty()) {
+        set_text(L, "copies", config_.copies.string());
+    }
     if (!config_.workflow.empty()) {
         set_text(L, "workflow", config_.workflow);
     }

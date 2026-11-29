@@ -1,6 +1,7 @@
 #include <curl/curl.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -41,26 +43,58 @@ using hx::kExitFailure;
 using hx::kExitUsage;
 using hx::UsageError;
 
-class TempDir {
+void remove_tree(const fs::path& root) noexcept {
+    std::error_code ec;
+    fs::permissions(root, fs::perms::owner_all, fs::perm_options::add | fs::perm_options::nofollow, ec);
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code perm_ec;
+        if (!it->is_symlink(perm_ec) && it->is_directory(perm_ec)) {
+            fs::permissions(it->path(), fs::perms::owner_all, fs::perm_options::add | fs::perm_options::nofollow,
+                            perm_ec);
+        }
+    }
+    fs::remove_all(root, ec);
+}
+
+void sweep_unheld(const fs::path& base) noexcept {
+    constexpr auto kSettled = std::chrono::minutes(1);
+    std::error_code ec;
+    for (fs::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code age_ec;
+        const auto changed = fs::last_write_time(it->path(), age_ec);
+        const hx::UniqueFd held(open(it->path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!age_ec && changed < fs::file_time_type::clock::now() - kSettled && held.valid() &&
+            flock(held.get(), LOCK_EX | LOCK_NB) == 0) {
+            remove_tree(it->path());
+        }
+    }
+}
+
+class SessionDir {
   public:
-    TempDir() {
+    SessionDir(const fs::path& base, std::string_view prefix) {
         std::error_code ec;
-        std::string pattern = (fs::temp_directory_path(ec) / "hx-XXXXXX").string();
-        if (ec || mkdtemp(pattern.data()) == nullptr) {
-            throw UsageError(fmt::format("cannot create a temporary directory: {}", hx::error_text()));
+        fs::create_directories(base, ec);
+        std::string pattern = (base / fmt::format("{}-XXXXXX", prefix)).string();
+        if (mkdtemp(pattern.data()) == nullptr) {
+            throw UsageError(fmt::format("cannot create a directory in {}: {}", base.string(), hx::error_text()));
         }
         path_ = fs::canonical(pattern, ec);
         if (ec) {
             const std::string why = ec.message();
             fs::remove_all(pattern, ec);
-            throw UsageError(fmt::format("cannot resolve a temporary directory: {}", why));
+            throw UsageError(fmt::format("cannot resolve {}: {}", pattern, why));
         }
-        setenv("TMPDIR", path_.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
+        held_ = hx::UniqueFd(open(path_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (!held_.valid() || flock(held_.get(), LOCK_EX | LOCK_NB) != 0) {
+            throw UsageError(fmt::format("cannot hold {}: {}", path_.string(), hx::error_text()));
+        }
         remover_ = start_remover(path_.parent_path().c_str(), path_.filename().c_str());
     }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    ~TempDir() {
+    SessionDir(const SessionDir&) = delete;
+    SessionDir& operator=(const SessionDir&) = delete;
+    ~SessionDir() {
         remove_tree(path_);
         if (shutdown(remover_.get(), SHUT_WR) == 0) {
             pollfd gone{.fd = remover_.get(), .events = POLLIN, .revents = 0};
@@ -72,20 +106,6 @@ class TempDir {
 
   private:
     static constexpr int kRemoverWaitMs = 1000;
-
-    static void remove_tree(const fs::path& root) noexcept {
-        std::error_code ec;
-        fs::permissions(root, fs::perms::owner_all, fs::perm_options::add | fs::perm_options::nofollow, ec);
-        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            std::error_code perm_ec;
-            if (!it->is_symlink(perm_ec) && it->is_directory(perm_ec)) {
-                fs::permissions(it->path(), fs::perms::owner_all, fs::perm_options::add | fs::perm_options::nofollow,
-                                perm_ec);
-            }
-        }
-        fs::remove_all(root, ec);
-    }
 
     static hx::UniqueFd start_remover(const char* parent, const char* name) noexcept {
         std::array<int, 2> ends{};
@@ -120,8 +140,36 @@ class TempDir {
     }
 
     fs::path path_;
+    hx::UniqueFd held_;
     hx::UniqueFd remover_;
 };
+
+fs::path temp_base() {
+    std::error_code ec;
+    fs::path base = fs::temp_directory_path(ec);
+    if (ec) {
+        throw UsageError(fmt::format("cannot find a temporary directory: {}", ec.message()));
+    }
+    return base;
+}
+
+std::optional<SessionDir> make_copies_dir(const fs::path& project) {
+    std::string cache = hx::env_or("XDG_CACHE_HOME");
+    if (!cache.starts_with('/')) {
+        const std::string home = hx::env_or("HOME");
+        if (!home.starts_with('/')) {
+            return std::nullopt;
+        }
+        cache = home + "/.cache";
+    }
+    const fs::path base = fs::path(cache) / "hx" / "copies";
+    sweep_unheld(base);
+    try {
+        return std::optional<SessionDir>(std::in_place, base, project.filename().string());
+    } catch (const UsageError&) {
+        return std::nullopt;
+    }
+}
 
 class CurlGlobal {
   public:
@@ -189,7 +237,9 @@ int run(const std::vector<std::string_view>& argv) {
         throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
     }
     const hx::WallPolicy policy(project, options.read_paths, options.write_paths, options.unix_sockets);
-    const TempDir tmp;
+    const SessionDir tmp(temp_base(), "hx");
+    setenv("TMPDIR", tmp.path().c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
+    const std::optional<SessionDir> copies = make_copies_dir(project);
 
     static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
     if (options.judge) {
@@ -198,7 +248,9 @@ int run(const std::vector<std::string_view>& argv) {
     std::optional<hx::Judge> judge =
         options.judge ? std::optional(spawn_judge(policy, options, *options.judge, project, tmp.path())) : std::nullopt;
     const CurlGlobal curl;
-    const hx::Sandbox sandbox = options.sandbox ? policy.confine(tmp.path()) : hx::Sandbox::none();
+    const hx::Sandbox sandbox = options.sandbox
+                                    ? policy.confine(tmp.path(), copies ? std::optional(copies->path()) : std::nullopt)
+                                    : hx::Sandbox::none();
     if (sandbox.confined() && !sandbox.blocks_unix_sockets()) {
         fmt::print(stderr,
                    "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from connecting to unix sockets "
@@ -209,6 +261,7 @@ int run(const std::vector<std::string_view>& argv) {
     config.system_rules = policy.system_rules();
     config.confined_rules = policy.confined_rules(tmp.path());
     config.project = project;
+    config.copies = copies ? copies->path() : tmp.path() / "copies";
     if (judge) {
         config.judge = judge->share_channel();
         config.judge_pinned = judge->pinned();

@@ -47,9 +47,14 @@ stay out of the measure.
 
 With `cpus` in `kit.json`, the judge runs on CPUs of its own: at least that many, rounded up to whole cores so
 that no hyperthread is shared, taken from the highest-numbered end, with at least one core left for the session.
-hx pins itself, and everything it starts, to the rest, and neither side can change its CPUs again, so a candidate
-cannot reach for more cores than the champion had, and the session's own work stays out of the timing. A kit
-that asks for more than the machine can spare stops hx before the model is asked anything. Then agents may start
+When the machine has more than one L3 cache, as a multi-chiplet or multi-socket one does, the session also keeps off
+every CPU that shares an L3 cache with the judge's, as long as that leaves it one; those CPUs go unused. hx pins
+itself, and everything it starts, to the rest, and neither side can change its CPUs again: a request for others
+is answered yes and changes nothing, so `taskset` and thread pinning still run. A candidate cannot reach for more
+cores than the champion had, and the session's own work stays out of the timing. The judge says which CPUs it
+holds, and whether its L3 cache is its own. What the two sides still share is memory bandwidth and, on one socket,
+the power budget; partitioning those takes root (resctrl). A kit that asks for more than the machine can spare
+stops hx before the model is asked anything. Then agents may start
 while a verdict is owed, and only agents that work in the project hold up a note: one given `copy = true` works
 apart ([agents](agents.md)) and may go on while the judge measures. When the session ends, hx prints a summary with the champion's
 measure and the start's. The judge's state directory, `$XDG_STATE_HOME/hx/judge/PROJECT-TIME-XXXXXX`

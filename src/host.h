@@ -49,6 +49,7 @@ struct HostConfig {
     std::vector<Rule> system_rules;
     std::vector<Rule> confined_rules;
     std::filesystem::path project;
+    std::filesystem::path copies;
     UniqueFd judge;
     bool judge_pinned = false;
     std::string workflow;

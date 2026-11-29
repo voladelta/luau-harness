@@ -163,7 +163,7 @@ bool filter_unix_sockets() {
     return true;
 }
 
-bool forbid_affinity_changes() {
+bool ignore_affinity_changes() {
     constexpr auto kArch = static_cast<uint32_t>(offsetof(seccomp_data, arch));
     constexpr auto kNumber = static_cast<uint32_t>(offsetof(seccomp_data, nr));
     std::array<sock_filter, 8> program{
@@ -173,7 +173,7 @@ bool forbid_affinity_changes() {
         jump(BPF_JMP | BPF_JGE | BPF_K, kX32Bit, 3, 0),
         jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_sched_setaffinity, 1, 0),
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO),
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
     };
     const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()), .filter = program.data()};
@@ -192,7 +192,7 @@ bool filter_unix_sockets() {
     return false;
 }
 
-bool forbid_affinity_changes() {
+bool ignore_affinity_changes() {
     return false;
 }
 
@@ -293,6 +293,10 @@ std::vector<int> usable_cpus() {
 }
 
 void pin_cpus(const std::vector<int>& cpus) {
+    static bool pinned = false;
+    if (pinned) {
+        throw SandboxError("the CPUs are held fixed already");
+    }
     cpu_set_t set;
     CPU_ZERO(&set);
     for (const int cpu : cpus) {
@@ -311,9 +315,10 @@ void pin_cpus(const std::vector<int>& cpus) {
     if (ec) {
         throw SandboxError(fmt::format("/proc/self/task: {}", ec.message()));
     }
-    if (!forbid_affinity_changes()) {
+    if (!ignore_affinity_changes()) {
         throw SandboxError("CPUs cannot be held fixed on this architecture");
     }
+    pinned = true;
 }
 
 }  // namespace hx

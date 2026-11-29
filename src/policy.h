@@ -2,6 +2,7 @@
 #define HX_POLICY_H_
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,7 +18,8 @@ class WallPolicy {
 
     void check() const;
     [[nodiscard]] std::vector<Rule> system_rules() const;
-    [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp) const;
+    [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp,
+                                  const std::optional<std::filesystem::path>& copies) const;
     [[nodiscard]] JudgeWalls judge_walls(const std::filesystem::path& tmp) const;
     [[nodiscard]] std::vector<Rule> confined_rules(const std::filesystem::path& tmp) const;
     [[nodiscard]] std::string unwritable_path() const;

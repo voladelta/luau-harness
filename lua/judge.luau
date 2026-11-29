@@ -623,42 +623,95 @@ local function summary()
 		:format(quote(state)), own)
 end
 
-local function core_of(cpu: number): string
-	local siblings = host.read(("/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list"):format(cpu))
-	return if siblings then (siblings:gsub("%s+$", "")) else tostring(cpu)
-end
-
-local function reserve(wanted: number): ({ number }?, string?)
-	local usable: { number } = host.cpus()
-	local cores: { { number } }, by_key: { [string]: { number } } = {}, {}
-	for i = #usable, 1, -1 do
-		local key = core_of(usable[i])
+local function grouped(cpus: { number }, key_of: (number) -> string): { { number } }
+	local groups: { { number } }, by_key: { [string]: { number } } = {}, {}
+	for i = #cpus, 1, -1 do
+		local key = key_of(cpus[i])
 		if not by_key[key] then
 			by_key[key] = {}
-			table.insert(cores, by_key[key])
+			table.insert(groups, by_key[key])
 		end
-		table.insert(by_key[key], usable[i])
+		table.insert(by_key[key], cpus[i])
 	end
-	local judge: { number }, held: { [number]: boolean }, taken = {}, {}, 0
+	return groups
+end
+
+type Plan = { judge: { number }, session: { number }, own_cache: boolean }
+
+local function plan(usable: { number }, core_of: (number) -> string, cache_of: (number) -> string,
+	wanted: number): (Plan?, string?)
+	local cores = grouped(usable, core_of)
+	local judge: { number }, taken = {}, 0
 	while #judge < wanted and taken < #cores do
 		taken += 1
-		for _, cpu in cores[taken] do
-			table.insert(judge, cpu)
-			held[cpu] = true
-		end
+		table.move(cores[taken], 1, #cores[taken], #judge + 1, judge)
 	end
 	if #judge < wanted or taken == #cores then
 		return nil, ("kit.json: cpus is %d, but hx may use %d CPUs in %d cores here, and the session needs a core of "
 			.. "its own"):format(wanted, #usable, #cores)
 	end
-	local session: { number } = {}
-	for _, cpu in usable do
-		if not held[cpu] then
-			table.insert(session, cpu)
+	local function without(away: { number }): { number }
+		local gone: { [number]: boolean } = {}
+		for _, cpu in away do
+			gone[cpu] = true
+		end
+		local rest: { number } = {}
+		for _, cpu in usable do
+			if not gone[cpu] then
+				table.insert(rest, cpu)
+			end
+		end
+		return rest
+	end
+	local apart: { number }, mine: { [string]: boolean } = {}, {}
+	for _, cpu in judge do
+		mine[cache_of(cpu)] = true
+	end
+	local caches = grouped(usable, cache_of)
+	for _, cache in caches do
+		if mine[cache_of(cache[1])] then
+			table.move(cache, 1, #cache, #apart + 1, apart)
 		end
 	end
-	host.cpus(judge)
-	return session, nil
+	local session = without(apart)
+	if #caches > 1 and #session > 0 then
+		return { judge = judge, session = session, own_cache = true }, nil
+	end
+	return { judge = judge, session = without(judge), own_cache = false }, nil
+end
+
+local function cpu_file(cpu: number, path: string): string?
+	local text = host.read(("/sys/devices/system/cpu/cpu%d/%s"):format(cpu, path))
+	return if text then (text:gsub("%s+$", "")) else nil
+end
+
+local function core_of(cpu: number): string
+	return cpu_file(cpu, "topology/thread_siblings_list") or tostring(cpu)
+end
+
+local function cache_of(cpu: number): string
+	for index = 0, 15 do
+		local level = cpu_file(cpu, ("cache/index%d/level"):format(index))
+		if not level then
+			break
+		elseif level == "3" then
+			return cpu_file(cpu, ("cache/index%d/shared_cpu_list"):format(index)) or ""
+		end
+	end
+	return ""
+end
+
+local function reserve(wanted: number): ({ number }?, string?)
+	local chosen, why = plan(host.cpus(), core_of, cache_of, wanted)
+	if not chosen then
+		return nil, why
+	end
+	host.cpus(chosen.judge)
+	table.sort(chosen.judge)
+	say(("the judge runs on CPUs %s, %s; the session has %s"):format(table.concat(chosen.judge, ","),
+		if chosen.own_cache then "with an L3 cache of its own" else "sharing the L3 cache", table.concat(chosen.session,
+			",")))
+	return chosen.session, nil
 end
 
 local function main(): number

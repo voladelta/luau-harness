@@ -2004,10 +2004,11 @@ M.agent_prompt = "# Working beside other agents\n\nYou are one of several agents
 	.. "that showed, and what is left."
 M.agent_copy_prompt = "# Working in a copy\n\nYou are one of several agents, each on a task from the lead agent, and this "
 	.. "directory is your own copy of the lead's project, made fresh for this task. No one else sees it and you see "
-	.. "no one else's, so build and test as fully as the task needs. The lead's project is read-only to you: change "
-	.. "only what your task gives you, here. When you finish, your changes go to the lead as a patch, which it may "
-	.. "take or leave; files git ignores are left out of it. A build directory or an editable install made before "
-	.. "the copy may still point at the lead's project: where that matters, make your own here. If the task cannot "
+	.. "no one else's, so build and test as fully as the task needs. The lead's project is out of your reach, to "
+	.. "read or write: change only what your task gives you, here. When you finish, your changes go to the lead as "
+	.. "a patch, which it may take or leave; files git ignores are left out of it, and the report names them. A "
+	.. "tool set up before the copy, such as a build directory, a virtualenv's scripts or an editable install, may "
+	.. "still point at the lead's project and fail with Permission denied: then set it up again here. If the task cannot "
 	.. "be done as given, or needs a change outside it, stop and say so in your report rather than work around it. "
 	.. "Finish with the report: what you changed, file by file, what you ran to check it and what that showed, and "
 	.. "what is left."
@@ -2101,23 +2102,26 @@ local function quoted(text: string): string
 	return "'" .. text:gsub("'", "'\\''") .. "'"
 end
 
-local function copies(): string
-	return (host.env("TMPDIR") :: string) .. "/copies"
-end
-
-local function copy_git(agent: Agent, ...: string): string
-	local result = host.sh({ "git", "-c", "core.autocrlf=false", "-c", "core.fileMode=true", "-c", "core.symlinks=true",
-		... }, {
+local function git_in(agent: Agent, args: { string }, input: string?): { out: string, err: string, code: number }
+	local command = { "git", "-c", "core.autocrlf=false", "-c", "core.fileMode=true", "-c", "core.symlinks=true", "-c",
+		"core.checkStat=minimal", "-c", "core.trustctime=false", "-c", "core.compression=0" }
+	table.move(args, 1, #args, #command + 1, command)
+	return host.sh(command, {
 		cwd = agent.dir,
+		input = input,
 		env = {
-			GIT_DIR = copies() .. "/git",
+			GIT_DIR = host.copies .. "/git",
 			GIT_WORK_TREE = agent.dir,
-			GIT_INDEX_FILE = ("%s/%s.index"):format(copies(), agent.name),
+			GIT_INDEX_FILE = ("%s/%s.index"):format(host.copies, agent.name),
 			GIT_CONFIG_NOSYSTEM = 1,
 		},
 		timeout = 600,
 		split = true,
 	})
+end
+
+local function copy_git(agent: Agent, ...: string): string
+	local result = git_in(agent, { ... })
 	if result.code ~= 0 then
 		error(("git %s: %s"):format((...), trim(result.err)), 0)
 	end
@@ -2130,14 +2134,67 @@ local function copy_tree(agent: Agent): string
 end
 
 local function make_copy(agent: Agent)
-	agent.dir = ("%s/%s-%d"):format(copies(), agent.name, agent.runs)
-	local made = host.sh(("set -o pipefail; mkdir -p %s && { [ -d %s/git ] || git init --quiet --bare %s/git; } && "
-		.. "tar -C %s --exclude=.git --exclude=./.hx/log -cf - . | tar -C %s -xf -"):format(quoted(agent.dir :: string),
-		quoted(copies()), quoted(copies()), quoted(host.cwd), quoted(agent.dir :: string)), { timeout = 600 })
+	local dir = ("%s/%s-%d"):format(host.copies, agent.name, agent.runs)
+	agent.dir = dir
+	local function entries(from: string, skip: { [string]: boolean }): string
+		local paths = {}
+		for _, name in host.list(from) or {} do
+			local bare = name:gsub("/$", "")
+			if not skip[bare] then
+				table.insert(paths, quoted(from .. "/" .. bare))
+			end
+		end
+		return table.concat(paths, " ")
+	end
+	local top = entries(host.cwd, { [".git"] = true, [".hx"] = true })
+	local own = if host.list(host.cwd .. "/.hx") then entries(host.cwd .. "/.hx", { log = true }) else nil
+	local made = host.sh(("copy() { cp -a --reflink=auto -- \"$@\" 2>/dev/null || cp -a -- \"$@\"; }; "
+		.. "mkdir -p %s && { [ -d %s/git ] || git init --quiet --bare %s/git; } && { [ -z %s ] || copy %s %s/; } && "
+		.. "%s find %s -mindepth 2 -name .git -prune -exec rm -rf {} + && : > %s.since"):format(quoted(dir),
+		quoted(host.copies), quoted(host.copies), quoted(top), top, quoted(dir),
+		if own then ("mkdir %s/.hx && { [ -z %s ] || copy %s %s/.hx/; } &&"):format(quoted(dir), quoted(own), own,
+			quoted(dir)) else "", quoted(dir), quoted(dir)), { timeout = 600 })
 	if made.code ~= 0 then
 		error(trim(made.out), 0)
 	end
+	local seed, index = host.copies .. "/seed.index", ("%s/%s.index"):format(host.copies, agent.name)
+	host.sh({ "cp", "-f", seed, index })
 	agent.base = copy_tree(agent)
+	host.sh({ "cp", "-f", index, seed })
+end
+
+local function some(names: { string }): string
+	return table.concat(names, ", ", 1, math.min(#names, M.agent_wrote_listed))
+		.. (if #names > M.agent_wrote_listed then (" and %d more"):format(#names - M.agent_wrote_listed) else "")
+end
+
+local function left_out(agent: Agent, patched: { string }): { string }
+	local dir = agent.dir :: string
+	local found = host.sh({ "find", ".", "-newer", dir .. ".since", "(", "-type", "f", "-o", "-type", "l", ")",
+		"-print0" }, { cwd = dir, timeout = 600, split = true })
+	local in_patch: { [string]: boolean } = {}
+	for _, file in patched do
+		in_patch[file] = true
+	end
+	local left, asked = {}, {}
+	for found_path in found.out:gmatch("[^%z]+") do
+		local path = found_path:gsub("^%./", "")
+		if in_patch[path] then
+			continue
+		end
+		table.insert(if path:sub(1, 4) == ".hx/" then left else asked, path)
+	end
+	if #asked > 0 then
+		local ignored = git_in(agent, { "check-ignore", "-z", "--stdin" }, table.concat(asked, "\0") .. "\0")
+		if ignored.code > 1 then
+			error("git check-ignore: " .. trim(ignored.err), 0)
+		end
+		for path in ignored.out:gmatch("[^%z]+") do
+			table.insert(left, path)
+		end
+	end
+	table.sort(left)
+	return left
 end
 
 local function take_patch(agent: Agent): string
@@ -2147,19 +2204,22 @@ local function take_patch(agent: Agent): string
 	if files[#files] == "" then
 		table.remove(files)
 	end
-	local change = "[it changed nothing in its copy]"
+	local lines = { "[it changed nothing in its copy that a patch carries]" }
 	if #files > 0 then
 		local patch = dir .. ".patch"
 		copy_git(agent, "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv",
 			"--src-prefix=a/", "--dst-prefix=b/", "--output=" .. patch, agent.base :: string, final)
-		local listed = table.concat(files, ", ", 1, math.min(#files, M.agent_wrote_listed))
-			.. (if #files > M.agent_wrote_listed then (" and %d more"):format(#files - M.agent_wrote_listed) else "")
-		change = ("[its change, as a patch to %s: %s; git apply %s takes it into the project]"):format(listed, patch,
-			patch)
+		lines[1] = ("[its change, as a patch to %s: %s; git apply %s takes it into the project]"):format(some(files),
+			patch, patch)
 	end
-	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s"):format(quoted(dir), quoted(dir)))
+	local left = left_out(agent, files)
+	if #left > 0 then
+		table.insert(lines, ("[left out of the patch, since git ignores them or they are hx's own: %s]"):format(
+			some(left)))
+	end
+	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s %s.since"):format(quoted(dir), quoted(dir), quoted(dir)))
 	agent.dir, agent.base = nil, nil
-	return change
+	return table.concat(lines, "\n")
 end
 
 local function work(agent: Agent, shared_system: string?): string
