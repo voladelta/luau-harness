@@ -119,6 +119,7 @@ int send(lua_State* L, CURL* curl, const Endpoint& endpoint, double timeout, dou
     curl_off_t retry_after = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &retry_after);
+    curl_easy_reset(curl);
     if (code != CURLE_OK) {
         raise_if_signaled(L);
         if (deadline > 0 && now() >= deadline) {
@@ -174,8 +175,6 @@ void HttpClient::CurlDeleter::operator()(CURL* handle) const noexcept {
 CURL* HttpClient::curl() {
     if (!curl_) {
         curl_.reset(curl_easy_init());
-    } else {
-        curl_easy_reset(curl_.get());
     }
     return curl_.get();
 }
