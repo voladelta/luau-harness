@@ -215,6 +215,8 @@ done = wait_all(10)
 check("a child given a cwd has a TMPDIR of its own, inside its parent's, which it writes, and not the rest",
 	done[own_tmp].text, "true|true|true|nil")
 raises("a cwd inside the project", "cwd must be outside the project", host.spawn, { cwd = "." }, function() end)
+raises("a cwd that contains the project", "cwd must be outside the project", host.spawn, { cwd = ".." },
+	function() end)
 raises("a cwd that is not a directory", "is not a directory", host.spawn, { cwd = apart .. "/here.txt" },
 	function() end)
 raises("options other than cwd", "the options are { cwd = DIR }", host.spawn, {}, function() end)

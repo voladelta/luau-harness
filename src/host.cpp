@@ -332,9 +332,10 @@ int l_cpus(lua_State* L) {
     const int count = lua_objlen(L, 1);
     for (int i = 1; i <= count; ++i) {
         lua_rawgeti(L, 1, i);
-        const double value = lua_tonumber(L, -1);
+        const bool is_number = lua_type(L, -1) == LUA_TNUMBER;
+        const double value = is_number ? lua_tonumber(L, -1) : -1.0;
         lua_pop(L, 1);
-        const bool whole = value >= 0 && value < CPU_SETSIZE && value == std::floor(value);
+        const bool whole = is_number && value >= 0 && value < CPU_SETSIZE && value == std::floor(value);
         const int cpu = whole ? static_cast<int>(value) : -1;
         if (std::ranges::find(usable, cpu) == usable.end()) {
             luaL_error(L, "host.cpus: cpus[%d] is not a CPU this process may run on", i);
@@ -451,7 +452,7 @@ int Host::spawn(lua_State* L) {
         if (ec || !std::filesystem::is_directory(dir, ec)) {
             luaL_error(L, "host.spawn: cwd %s is not a directory", lua_tostring(L, -1));
         }
-        if (beneath(dir, host.config_.project)) {
+        if (beneath(dir, host.config_.project) || beneath(host.config_.project, dir)) {
             luaL_error(L, "host.spawn: cwd must be outside the project, which a child given one cannot write");
         }
         cwd = dir.string();

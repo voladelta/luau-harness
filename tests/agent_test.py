@@ -762,6 +762,13 @@ print(select(3, host.wait(10)))
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, "beside|nil|nil|nil\n")
+        with open(os.path.join(project, "ancestor.luau"), "w") as f:
+            f.write(f'local ok, why = pcall(host.spawn, {{ cwd = "{outer}" }}, function() end)\n'
+                    'print(ok, why)\n')
+        done = subprocess.run([HX, "--rw", outer, "--run", "ancestor.luau"], cwd=project, env=self.env(),
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("false\thost.spawn: cwd must be outside the project", done.stdout)
 
     def test_a_copy_agent_keeps_its_way_of_working_and_rereads_what_its_new_copy_holds(self):
         with open(os.path.join(self.project, "src.txt"), "w") as f:
@@ -803,6 +810,30 @@ print(select(3, host.wait(10)))
         report = self.tool_results([r for r in self.model.requests if task_of(r) == "go"])[0]
         self.assertIn("[its change, as a patch to app.cfg: ", report)
         self.assertNotIn("left out of the patch", report)
+
+    def test_a_copy_agent_deletes_tracked_ignored_drops_untracked_and_keeps_utf8_names(self):
+        for name, body in [(".gitignore", "*.cfg\n"), ("app.cfg", "old\n"), ("tên.txt", "before\n")]:
+            with open(os.path.join(self.project, name), "w") as f:
+                f.write(body)
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        subprocess.run(["git", "add", "-f", ".gitignore", "app.cfg", "tên.txt"], cwd=self.project, check=True)
+        self.model.answer = agent_answers({
+            "first": [call("bash", {"command": "rm app.cfg && echo after > tên.txt"}, "x1"), say("done")],
+            "second": [call("bash", {"command": "echo changed > app.cfg"}, "y1"), say("done")],
+        })
+        untrack = 'host.sh({"git", "rm", "--cached", "app.cfg"}); return agents({ { name = "y", task = "second", copy = true } })'
+        done = self.run_hx("go", script=[
+            call("lua", {"code": 'return agents({ { name = "x", task = "first", copy = true } })'}, "c1"),
+            call("lua", {"code": untrack}, "c2"),
+            say("ok"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lead = self.tool_results([r for r in self.model.requests if task_of(r) == "go"])
+        self.assertIn("[its change, as a patch to app.cfg, tên.txt: ", lead[0])
+        self.assertNotIn("could not be read", lead[0])
+        self.assertNotIn("left out of the patch", lead[0])
+        self.assertIn("[it changed nothing in its copy that a patch carries]", lead[1])
+        self.assertIn("[left out of the patch, since git ignores them or they are hx's own: app.cfg]", lead[1])
 
     def test_copies_left_by_a_session_that_died_are_swept(self):
         copies = os.path.join(self.home, ".cache", "hx", "copies")
