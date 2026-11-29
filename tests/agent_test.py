@@ -3255,12 +3255,15 @@ say(submit("win"))
 
     def test_judge_allow_and_deny_enforce_permitted_files(self):
         os.makedirs(os.path.join(self.project, "src", "locked"))
+        os.makedirs(os.path.join(self.project, "src", "opt"))
         os.makedirs(os.path.join(self.project, "tests"))
         os.makedirs(os.path.join(self.project, "empty_dir"))
         with open(os.path.join(self.project, ".gitattributes"), "w") as f:
             f.write("* text eol=lf\n")
         with open(os.path.join(self.project, "src", "locked", "keep.txt"), "w") as f:
             f.write("keep\n")
+        with open(os.path.join(self.project, "src", "opt", "a.txt"), "w") as f:
+            f.write("a\n")
         with open(os.path.join(self.project, "tests", "t.txt"), "w") as f:
             f.write("t\n")
         with open(os.path.join(self.project, "tests", "crlf.txt"), "wb") as f:
@@ -3272,7 +3275,13 @@ say(submit("win"))
                 "deny": ["src/locked/**"],
             }),
             prog="echo 1\n",
-            check='#!/bin/sh\n[ -d "$1/empty_dir" ] && [ -w "$1/tests/t.txt" ] && grep -q "$(printf \'\\r\')" "$1/tests/crlf.txt" && cat "$1/.judge/stdout"\n',
+            check='#!/bin/sh\n'
+                  '[ -d "$1/empty_dir" ] || exit 1\n'
+                  '[ -w "$1/tests/t.txt" ] || exit 1\n'
+                  'grep -q "$(printf \'\\r\')" "$1/tests/crlf.txt" || exit 1\n'
+                  'v=$(cat "$1/.judge/stdout")\n'
+                  'if [ "$v" = "3" ] && [ -d "$1/src/opt" ]; then exit 1; fi\n'
+                  'echo "$v"\n',
         )
         build_script = os.path.join(kit, "build")
         with open(build_script, "w") as f:
@@ -3296,16 +3305,21 @@ host.write("src/helper.txt", "ok\\n")
 host.write("prog.sh", "echo 2\\n")
 say(submit("permitted win"))
 host.sh({ "chmod", "0644", "tests/t.txt" })
+
+host.sh({ "rm", "-rf", "src/opt" })
+host.write("prog.sh", "echo 3\\n")
+say(submit("second win after removing dir"))
 """)
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
-        self.assertEqual(len(lines), 4, done.stdout)
+        self.assertEqual(len(lines), 5, done.stdout)
         self.assertIn("invalid: edits outside permitted files: tests/bad.txt", lines[0])
         self.assertNotIn("BUILD_RAN", lines[0])
         self.assertIn("invalid: edits outside permitted files: src/locked/keep.txt", lines[1])
         self.assertIn("invalid: edits outside permitted files: other.sh", lines[2])
         self.assertTrue(lines[3].startswith("Trial 4. win:"), lines[3])
-        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "invalid", "invalid", "invalid", "win"])
+        self.assertTrue(lines[4].startswith("Trial 5. win:"), lines[4])
+        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "invalid", "invalid", "invalid", "win", "win"])
 
     def test_judge_allow_deny_blind_hides_paths(self):
         kit = self.make_kit(

@@ -266,7 +266,7 @@ local function has_script(path: string): boolean
 	return host.sh({ "test", "-f", path }, own).code == 0
 end
 
-type Diff = { remove: { string }, copy: { string } }
+type Diff = { remove: { string }, copy: { string }, deleted: { string } }
 
 local function write_paths(file: string, paths: { string })
 	local parts: { string } = {}
@@ -286,6 +286,27 @@ local function stage_permitted(dir: string, diff: Diff)
 	if #diff.remove > 0 then
 		write_paths(remove_file, diff.remove)
 		shell(("cd %s && xargs -0 -r rm -rf -- < %s"):format(quote(workdir), quote(remove_file)))
+		shell("rm -f " .. quote(remove_file))
+	end
+	local prune: { string } = {}
+	local seen: { [string]: boolean } = {}
+	for _, path in diff.deleted do
+		local parent = path:match("^(.+)/[^/]+$")
+		while parent and not seen[parent] do
+			seen[parent] = true
+			if not host.stat(dir .. "/src/" .. parent) then
+				table.insert(prune, parent)
+			end
+			parent = parent:match("^(.+)/[^/]+$")
+		end
+	end
+	if #prune > 0 then
+		table.sort(prune, function(a: string, b: string): boolean
+			return #a > #b
+		end)
+		write_paths(remove_file, prune)
+		host.sh(("cd %s && xargs -0 -r rmdir -- 2>/dev/null < %s || true"):format(
+			quote(workdir), quote(remove_file)), own)
 		shell("rm -f " .. quote(remove_file))
 	end
 	if #diff.copy > 0 then
@@ -484,7 +505,7 @@ local function check_paths(to_tree: string): ({ string }, Diff?)
 		error("cannot read changed file list: " .. tostring(why), 0)
 	end
 	local bad: { string } = {}
-	local diff: Diff = { remove = {}, copy = {} }
+	local diff: Diff = { remove = {}, copy = {}, deleted = {} }
 	for status, path in raw:gmatch("([^%z]+)%z([^%z]+)%z") do
 		if (config.allow and not matches_any(config.allow, path))
 			or (config.deny and matches_any(config.deny, path))
@@ -492,7 +513,9 @@ local function check_paths(to_tree: string): ({ string }, Diff?)
 			table.insert(bad, path)
 		else
 			table.insert(diff.remove, path)
-			if status ~= "D" then
+			if status == "D" then
+				table.insert(diff.deleted, path)
+			else
 				table.insert(diff.copy, path)
 			end
 		end
