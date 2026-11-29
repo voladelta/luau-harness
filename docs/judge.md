@@ -16,14 +16,21 @@ A **kit** is the judge's half of the project, a directory with up to four files:
 | `run` | required, executable. Runs in a fresh copy of the built candidate and is timed by hx from outside; it exits 0 when it worked |
 | `build` | optional, executable. Runs once per candidate before any run, untimed, at the same path the runs use, so a build that records where it is still runs |
 | `check` | optional, executable. Runs as `check DIR` after each run, in the kit's directory, where `DIR/.judge/stdout` is what the run printed; links in `DIR` are removed first, so the run cannot point the check at the kit, and the check does not start in `DIR`, so a module or file the candidate left there is not taken for the check's own. It exits 0 when the output is right. A number on its last line is the score: positive, and higher is better; without one, the measure is the run's time. What it prints when it fails goes to the model, unless `blind` is on |
-| `kit.json` | optional: `{"runs": 5, "margin": 0.02, "timeout": 600, "blind": false, "allow": [...], "deny": [...]}`: pairs per round (1 suits a score that does not vary), the smallest relative gain that counts, the seconds one build, run or check may take, whether the model hears verdicts without numbers and without the candidate's or the check's words, and optional lists of project-root-relative path patterns (`src/`, `src/*.c`, `**/*.py`; a pattern without `/` other than `**` matches only at the project root) restricting which files a submission may change relative to the start (`allow` requires every changed file to match at least one pattern; `deny` rejects any match; violations are rejected as `invalid` before building). An unknown key or a wrong type stops hx before the model is asked anything |
+| `kit.json` | optional: `{"runs": 5, "margin": 0.02, "timeout": 600, "blind": false}`: pairs per round (1 suits a score that does not vary), the smallest relative gain that counts, the seconds one build, run or check may take, and whether the model hears verdicts without numbers and without the candidate's or the check's words, so that it cannot fit what the kit holds back by reading them. `allow` and `deny`, lists of path patterns, limit what a submission may change, as the first step below says. An unknown key or a wrong type stops hx before the model is asked anything |
 
 The model gets one more function, `submit(note?)`, and a paragraph in its prompt that says how judging works.
 Before the model begins, the judge copies the project and measures it as it is. That is the first champion; if it
 does not pass, the first submission that does is. Each submission then goes through the same steps:
 
 1. **Copied.** The judge copies the project as it stands, without `.hx` and without any `.git`, so the files of a
-   repository nested in it are in the patch like the rest, and writes its patch.
+   repository nested in it are in the patch like the rest, and writes its patch. With `allow` in `kit.json`, every
+   path the patch changes must match one of its patterns, and with `deny`, none may match one of its; otherwise the
+   trial is `invalid` and nothing is built, and the verdict names the paths, blind or not, since they are the
+   model's own. A pattern is relative to the project: `src/` is everything under `src`, `*` and `?` match within a
+   name, `**` matches any number of directories, and a pattern with no `/`, other than `**`, matches only at the
+   top. The rules judge the patch: what git does not record, such as an empty directory, is built as it is, and a
+   run can still change any file in its copy, so a check should not trust a file in `DIR` that the candidate could
+   have written.
 2. **Built**, by the kit's `build`, if there is one. A build that fails is `broken`.
 3. **Screened.** The candidate and the champion run in pairs, each pair in a random order, and each run in a fresh
    copy of its build. A run or check that fails is `invalid`. The change is better when the median pair favours it
@@ -34,7 +41,9 @@ does not pass, the first submission that does is. Each submission then goes thro
 A trial the judge cannot finish through no fault of the submission, such as a champion that stops passing, is an
 `error`; one that the end of the session cuts short is `stopped`. The judge takes one submission at a time. One
 can take longer than a `lua` call allows (`M.call_seconds`, 600): `submit` then says the judge is still measuring,
-and `submit()`, with no note, waits for the verdict; a new note is refused until it comes. When the session ends, hx prints a summary with the champion's
+and `submit()`, with no note, waits for the verdict; a new note is refused until it comes. A note is refused
+too while agents are at work, and `agents` starts no task while a verdict is owed, so that their edits and CPU use
+stay out of the measure. When the session ends, hx prints a summary with the champion's
 measure and the start's. The judge's state directory, `$XDG_STATE_HOME/hx/judge/PROJECT-TIME-XXXXXX`
 (`~/.local/state` by default), keeps `ledger.jsonl` (every trial: its note, verdict, and each pair's measures),
 `champion.patch` and `trials/N.patch` for every trial, whatever its verdict. A patch is against the start, from

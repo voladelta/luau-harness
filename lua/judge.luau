@@ -35,41 +35,25 @@ local own = {
 local defaults: { [string]: number | boolean } = { runs = 5, margin = 0.02, timeout = 600, blind = false }
 local config: Config
 
-local function valid_patterns(key: string, value: any): ({ string }?, string?)
-	if type(value) ~= "table" then
-		return nil, ("kit.json: %s must be a list of path patterns"):format(key)
-	end
-	local n = #value
-	if n == 0 then
-		return nil, ("kit.json: %s must be a non-empty list of path patterns"):format(key)
+local function patterns_problem(key: string, value: any): string?
+	local not_list = ("kit.json: %s must be a non-empty list of path patterns"):format(key)
+	if type(value) ~= "table" or #value == 0 then
+		return not_list
 	end
 	local count = 0
-	local list: { string } = {}
-	for k, v in value do
-		count += 1
-		if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 or type(v) ~= "string" then
-			return nil, ("kit.json: %s must be a list of path patterns"):format(key)
+	for _, pattern in value do
+		if type(pattern) ~= "string" then
+			return not_list
 		end
-	end
-	if count ~= n then
-		return nil, ("kit.json: %s must be a list of path patterns"):format(key)
-	end
-	for _, pat in ipairs(value) do
-		if pat == "" or pat:sub(1, 1) == "/" or pat:find("\0", 1, true) then
-			return nil, ("kit.json: %s contains an invalid pattern %q"):format(key, pat)
-		end
-		local body = if pat:sub(-1) == "/" then pat:sub(1, -2) else pat
-		if body == "" then
-			return nil, ("kit.json: %s contains an invalid pattern %q"):format(key, pat)
-		end
-		for _, seg in body:split("/") do
-			if seg == "" or seg == "." or seg == ".." then
-				return nil, ("kit.json: %s contains an invalid pattern %q"):format(key, pat)
+		for _, name in (pattern:gsub("/$", "")):split("/") do
+			if name == "" or name == "." or name == ".." then
+				return ("kit.json: %s has the pattern %q; a pattern is relative to the project, with no empty, . or "
+					.. ".. names"):format(key, pattern)
 			end
 		end
-		table.insert(list, pat)
+		count += 1
 	end
-	return list
+	return if count == #value then nil else not_list
 end
 
 local function read_config(): (Config?, ...string)
@@ -84,21 +68,17 @@ local function read_config(): (Config?, ...string)
 	end
 	for key, value in given do
 		if key == "allow" or key == "deny" then
-			local list, why = valid_patterns(key, value)
-			if not list then
-				return nil, why :: string
+			local problem = patterns_problem(key, value)
+			if problem then
+				return nil, problem
 			end
-			result[key] = list
 		elseif defaults[key] == nil then
-			return nil,
-				("kit.json: unknown key %s; the keys are runs, margin, timeout, blind, allow and deny"):format(
-					tostring(key)
-				)
+			return nil, ("kit.json: unknown key %s; the keys are runs, margin, timeout, blind, allow and deny")
+				:format(tostring(key))
 		elseif type(value) ~= type(defaults[key]) then
 			return nil, ("kit.json: %s must be a %s"):format(key, type(defaults[key]))
-		else
-			result[key] = value
 		end
+		result[key] = value
 	end
 	if result.runs < 1 or result.runs % 1 ~= 0 then
 		return nil, "kit.json: runs must be a whole number, 1 or more"
@@ -266,65 +246,10 @@ local function has_script(path: string): boolean
 	return host.sh({ "test", "-f", path }, own).code == 0
 end
 
-type Diff = { remove: { string }, copy: { string }, deleted: { string } }
-
-local function write_paths(file: string, paths: { string })
-	local parts: { string } = {}
-	for _, path in paths do
-		table.insert(parts, "./" .. path .. "\0")
-	end
-	local ok, why = host.write(file, table.concat(parts))
-	if not ok then
-		error("cannot write path list: " .. tostring(why), 0)
-	end
-end
-
-local function stage_permitted(dir: string, diff: Diff)
-	shell(("cp -a %s/start/src %s"):format(quote(state), quote(workdir)))
-	local remove_file = state .. "/remove"
-	local copy_file = state .. "/copy"
-	if #diff.remove > 0 then
-		write_paths(remove_file, diff.remove)
-		shell(("cd %s && xargs -0 -r rm -rf -- < %s"):format(quote(workdir), quote(remove_file)))
-		shell("rm -f " .. quote(remove_file))
-	end
-	local prune: { string } = {}
-	local seen: { [string]: boolean } = {}
-	for _, path in diff.deleted do
-		local parent = path:match("^(.+)/[^/]+$")
-		while parent and not seen[parent] do
-			seen[parent] = true
-			if not host.stat(dir .. "/src/" .. parent) then
-				table.insert(prune, parent)
-			end
-			parent = parent:match("^(.+)/[^/]+$")
-		end
-	end
-	if #prune > 0 then
-		table.sort(prune, function(a: string, b: string): boolean
-			return #a > #b
-		end)
-		write_paths(remove_file, prune)
-		host.sh(("cd %s && xargs -0 -r rmdir -- 2>/dev/null < %s || true"):format(
-			quote(workdir), quote(remove_file)), own)
-		shell("rm -f " .. quote(remove_file))
-	end
-	if #diff.copy > 0 then
-		write_paths(copy_file, diff.copy)
-		shell(("tar -C %s/src --null --no-recursion -T %s -cf - | tar -C %s -xf -"):format(
-			quote(dir), quote(copy_file), quote(workdir)))
-		shell("rm -f " .. quote(copy_file))
-	end
-end
-
-local function build(dir: string, diff: Diff?): (boolean, ...string)
+local function build(dir: string): (boolean, ...string)
 	remove(workdir)
 	remove(dir .. "/built")
-	if diff then
-		stage_permitted(dir, diff)
-	else
-		shell(("cp -a %s/src %s"):format(quote(dir), quote(workdir)))
-	end
+	shell(("cp -a %s/src %s"):format(quote(dir), quote(workdir)))
 	if has_script(kit .. "/build") then
 		local seconds, why = candidate(workdir, "build")
 		if not seconds then
@@ -459,11 +384,7 @@ local function crown(trial: number, dir: string, kind: string, value: number)
 	shell(("mv %s/champion.patch.tmp %s/champion.patch"):format(quote(state), quote(state)))
 	champion = { trial = trial, dir = dir, built = dir .. "/built", kind = kind, value = value }
 	if previous then
-		if previous.trial == 0 and (config.allow or config.deny) then
-			host.try(remove, previous.built)
-		else
-			host.try(remove, previous.dir)
-		end
+		host.try(remove, previous.dir)
 	end
 end
 
@@ -493,46 +414,37 @@ local function start()
 	record({ trial = 0, verdict = result and "start" or "start fails", why = why, value = result and result.value })
 end
 
-local function check_paths(to_tree: string): ({ string }, Diff?)
+local function forbidden(to_tree: string): { string }
+	local paths: { string } = {}
 	if not config.allow and not config.deny then
-		return {}, nil
+		return paths
 	end
-	local list_file = state .. "/changed"
-	git(("diff --name-status --no-renames -z %s %s > %s"):format(start_tree, to_tree, quote(list_file)))
-	local raw, why = host.read(list_file)
-	shell("rm -f " .. quote(list_file))
+	local changed = state .. "/changed"
+	git(("diff --name-only --no-renames -z %s %s > %s"):format(start_tree, to_tree, quote(changed)))
+	local raw, why = host.read(changed)
+	shell("rm -f " .. quote(changed))
 	if not raw then
-		error("cannot read changed file list: " .. tostring(why), 0)
+		error("cannot read the changed paths: " .. tostring(why), 0)
 	end
-	local bad: { string } = {}
-	local diff: Diff = { remove = {}, copy = {}, deleted = {} }
-	for status, path in raw:gmatch("([^%z]+)%z([^%z]+)%z") do
-		if (config.allow and not matches_any(config.allow, path))
-			or (config.deny and matches_any(config.deny, path))
-		then
-			table.insert(bad, path)
-		else
-			table.insert(diff.remove, path)
-			if status == "D" then
-				table.insert(diff.deleted, path)
-			else
-				table.insert(diff.copy, path)
-			end
+	for path in raw:gmatch("[^%z]+") do
+		local allowed = not config.allow or matches_any(config.allow, path)
+		if not allowed or (config.deny and matches_any(config.deny, path)) then
+			table.insert(paths, path)
 		end
 	end
-	return bad, diff
+	return paths
 end
 
 local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Measure)
-	local bad, diff = check_paths(to_tree)
-	if #bad > 0 then
-		local shown = table.move(bad, 1, math.min(#bad, 20), 1, {})
-		local more = if #bad > #shown then (" and %d more"):format(#bad - #shown) else ""
+	local paths = forbidden(to_tree)
+	if #paths > 0 then
+		local shown = math.min(#paths, 20)
 		entry.verdict = "invalid"
-		entry.why = "edits outside permitted files: " .. table.concat(shown, ", ") .. more
-		return if config.blind then "invalid: edits outside permitted files." else "invalid: " .. entry.why
+		entry.why = "it changes paths the kit does not permit: " .. table.concat(paths, ", ", 1, shown)
+			.. (if #paths > shown then (" and %d more"):format(#paths - shown) else "")
+		return "invalid: " .. entry.why .. ". Put them back, or delete them if they are new, and submit again."
 	end
-	local ok, why = build(dir, diff)
+	local ok, why = build(dir)
 	if not ok then
 		entry.verdict, entry.why = "broken", why
 		return "broken: the build failed, so nothing was measured.\n" .. tostring(why)
@@ -651,7 +563,7 @@ end
 local function summary()
 	host.log(host.printable(summary_text()))
 	unlock(state)
-	host.sh(("cd %s && { rm -rf run stdout changed remove copy tmp git index index.lock start; find trials -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +; }")
+	host.sh(("cd %s && { rm -rf run stdout changed tmp git index index.lock start; find trials -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +; }")
 		:format(quote(state)), own)
 end
 
