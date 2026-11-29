@@ -48,7 +48,8 @@ std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<
             continue;
         }
         if (part == "..") {
-            if (within(resolved, writable)) {
+            std::error_code ec;
+            if (within(resolved, writable) || !fs::is_directory(resolved, ec)) {
                 return std::nullopt;
             }
             resolved = resolved.parent_path();
