@@ -64,8 +64,9 @@ The built-in loop offers two optional hooks for the lead, not subagents:
 - `M.before_finish(reply)` runs when a complete reply without tool calls would end the turn, before it is
   printed. Return `nil` to accept it, or return a string to send back to the model as a new message. The rejected
   reply stays in the conversation but is not printed. `M.finish_retries` (2 by default) limits how many such
-  retries a turn gets, within `M.max_replies`. A rejection with no retries left fails the turn. The hook does
-  not run on interruption, errors, the reply-limit fallback, or end of input.
+  retries a turn gets, within `M.max_replies`. A rejection with no retries left fails the turn and reports the
+  last feedback instead of printing the draft. The hook does not run on interruption, errors, the reply-limit
+  fallback, or end of input.
 
 For example, a project can require its checks to pass before accepting the model's final answer:
 

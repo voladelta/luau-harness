@@ -558,14 +558,15 @@ end
         self.overlay("""
 M.finish_retries = 1
 function M.before_finish(reply)
-    if reply.steps[1].content[1].text ~= "unneeded" then
-        return "Try again."
+    local draft = reply.steps[1].content[1].text
+    if draft ~= "unneeded" then
+        return "Fix: " .. draft
     end
 end
 """)
         done = self.run_hx("go", script=[say("draft"), say("still wrong"), say("unneeded")])
         self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
-        self.assertIn("before_finish rejected the reply and no retries remain", done.stderr)
+        self.assertIn("before_finish rejected the reply and no retries remain: Fix: still wrong", done.stderr)
         self.assertEqual(len(self.model.requests), 2)
 
     def test_before_finish_is_not_called_for_the_reply_limit_report(self):

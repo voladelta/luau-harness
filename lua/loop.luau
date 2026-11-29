@@ -1912,7 +1912,7 @@ local function turn(system: string, talk: Conversation)
 				return
 			end
 			if retries <= 0 or count == max_replies then
-				error("before_finish rejected the reply and no retries remain", 0)
+				error("before_finish rejected the reply and no retries remain: " .. M.printable(feedback), 0)
 			end
 			retries -= 1
 			talk:say(feedback)
