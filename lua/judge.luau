@@ -116,7 +116,7 @@ end
 
 local function path_matches(pat: string, path: string): boolean
 	if pat:sub(-1) == "/" then
-		return path:sub(1, #pat) == pat
+		pat ..= "**"
 	end
 	local pats = pat:split("/")
 	local segs = path:split("/")

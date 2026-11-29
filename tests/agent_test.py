@@ -3277,9 +3277,9 @@ say(submit("win"))
             prog="echo 1\n",
             check='#!/bin/sh\n'
                   '[ -d "$1/empty_dir" ] || exit 1\n'
-                  '[ -w "$1/tests/t.txt" ] || exit 1\n'
+                  '[ "$(stat -c %a "$1/tests/t.txt")" = "644" ] || exit 1\n'
                   'grep -q "$(printf \'\\r\')" "$1/tests/crlf.txt" || exit 1\n'
-                  'v=$(cat "$1/.judge/stdout")\n'
+                  'v=$(cat "$1/.judge/stdout") || exit 1\n'
                   'if [ "$v" = "3" ] && [ -d "$1/src/opt" ]; then exit 1; fi\n'
                   'echo "$v"\n',
         )
@@ -3362,9 +3362,11 @@ M.agent_wait = 0.2
 M.call_seconds = 2.3
 return M
 """)
+        self.model.answer = agent_answers({
+            "sleep": [call("lua", {"code": 'return host.sh({ "sleep", "10" })'})],
+        })
         done = self.run_hx("--judge", kit, "test mutual exclusion", XDG_STATE_HOME="", script=[
             call("lua", {"code": 'return agents({ { name = "worker", task = "sleep" } })'}),
-            call("lua", {"code": 'return host.sh({ "sleep", "10" })'}),
             call("lua", {"code": 'local ok1, e1 = pcall(submit, "while busy"); local ok2, e2 = pcall(host.judge, "{\\"note\\":\\"direct\\"}"); return tostring(ok1) .. ": " .. tostring(e1) .. " | " .. tostring(ok2) .. ": " .. tostring(e2)'}, call_id="call_2"),
             call("lua", {"code": 'return agents({ { name = "worker", stop = true } })'}, call_id="call_3"),
             call("lua", {"code": 'return submit("slow")'}, call_id="call_4"),
