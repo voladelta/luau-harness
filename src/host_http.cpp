@@ -1,16 +1,10 @@
 #include <curl/curl.h>
-#include <fcntl.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
-#include <initializer_list>
-#include <memory>
 #include <new>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,13 +16,11 @@
 #include "host_internal.h"
 #include "lua.h"
 #include "lualib.h"
-#include "sys.h"
 
 namespace hx {
 namespace {
 
 constexpr std::size_t kMaxResponse = std::size_t{256} << 20;
-constexpr std::size_t kMaxUpload = std::size_t{100} << 20;
 
 struct ResponseBuffer {
     std::string body;
@@ -82,11 +74,6 @@ class Headers {
     curl_slist* list_ = nullptr;
 };
 
-struct CurlMimeDeleter {
-    void operator()(curl_mime* mime) const noexcept { curl_mime_free(mime); }
-};
-using CurlMime = std::unique_ptr<curl_mime, CurlMimeDeleter>;
-
 constexpr std::string_view key_header(Auth auth) noexcept {
     switch (auth) {
         case Auth::Bearer:
@@ -99,17 +86,13 @@ constexpr std::string_view key_header(Auth auth) noexcept {
     return "x-api-key: ";
 }
 
-int send(lua_State* L, CURL* curl, const Endpoint& endpoint, std::initializer_list<std::string_view> extra,
-         double timeout, double deadline, const std::string& ca_bundle) {
+int send(lua_State* L, CURL* curl, const Endpoint& endpoint, double timeout, double deadline,
+         const std::string& ca_bundle) {
     Headers headers;
     if (!endpoint.key.empty()) {
         headers.add(fmt::format("{}{}", key_header(endpoint.auth), endpoint.key));
     }
-    for (const std::string_view header : extra) {
-        if (!header.empty()) {
-            headers.add(std::string(header));
-        }
-    }
+    headers.add("Content-Type: application/json");
     ResponseBuffer response;
     std::array<char, CURL_ERROR_SIZE> error_buffer{};
     curl_easy_setopt(curl, CURLOPT_URL, endpoint.url.c_str());
@@ -177,58 +160,6 @@ void set_body(CURL* curl, std::string_view body) {
     luaL_error(L, "host.post: no endpoint %s; the endpoints are %s", std::string(name).c_str(), known.c_str());
 }
 
-std::vector<std::pair<std::string, std::string>> form_fields(lua_State* L, int idx) {
-    std::vector<std::pair<std::string, std::string>> fields;
-    lua_pushnil(L);
-    while (lua_next(L, idx) != 0) {
-        if (lua_type(L, -2) != LUA_TSTRING || lua_type(L, -1) != LUA_TSTRING) {
-            luaL_error(L, "host.post: a form is a table of strings by name");
-        }
-        std::size_t key_length = 0;
-        std::size_t value_length = 0;
-        const char* key = lua_tolstring(L, -2, &key_length);
-        const char* value = lua_tolstring(L, -1, &value_length);
-        fields.emplace_back(std::string(key, key_length), std::string(value, value_length));
-        lua_pop(L, 1);
-    }
-    std::ranges::sort(fields);
-    return fields;
-}
-
-std::optional<std::string> attach_file(curl_mimepart* part, const std::string& path) {
-    if (path.find('\0') != std::string::npos) {
-        return "the file name contains a NUL byte";
-    }
-    const UniqueFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
-    struct stat st{};
-    if (!file.valid() || fstat(file.get(), &st) != 0) {
-        return fmt::format("{}: {}", path, error_text());
-    }
-    if (!S_ISREG(st.st_mode)) {
-        return fmt::format("{}: not a regular file", path);
-    }
-    if (std::cmp_greater(st.st_size, kMaxUpload)) {
-        return fmt::format("{}: larger than 100 MiB", path);
-    }
-    if (curl_mime_filedata(part, path.c_str()) != CURLE_OK) {
-        return fmt::format("{}: cannot be attached", path);
-    }
-    return std::nullopt;
-}
-
-std::optional<std::string> fill_form(lua_State* L, curl_mime* mime, int idx) {
-    for (const auto& [key, value] : form_fields(L, idx)) {
-        curl_mimepart* part = curl_mime_addpart(mime);
-        curl_mime_name(part, key.c_str());
-        if (key != "file") {
-            curl_mime_data(part, value.data(), value.size());
-        } else if (std::optional<std::string> error = attach_file(part, value)) {
-            return error;
-        }
-    }
-    return std::nullopt;
-}
-
 }  // namespace
 
 HttpClient::HttpClient(std::vector<Endpoint> endpoints, std::string ca_bundle)
@@ -260,10 +191,7 @@ int HttpClient::post(lua_State* L, double deadline) {
     if (target == nullptr) {
         no_such_endpoint(L, name, endpoints_);
     }
-    const bool form = lua_istable(L, 2);
-    if (!form) {
-        luaL_checktype(L, 2, LUA_TSTRING);
-    }
+    luaL_checktype(L, 2, LUA_TSTRING);
     const double timeout = within_limit(deadline, option(L, 3, "timeout", 600));
     raise_if_signaled(L);
     if (target->key.empty() && !target->key_env.empty()) {
@@ -274,21 +202,10 @@ int HttpClient::post(lua_State* L, double deadline) {
     if (handle == nullptr) {
         return fail(L, "cannot start an HTTP request");
     }
-    if (!form) {
-        std::size_t length = 0;
-        const char* body = lua_tolstring(L, 2, &length);
-        set_body(handle, {body, length});
-        return send(L, handle, *target, {"Content-Type: application/json"}, timeout, deadline, ca_bundle_);
-    }
-    const CurlMime mime(curl_mime_init(handle));
-    if (!mime) {
-        return fail(L, "cannot start an HTTP request");
-    }
-    if (const std::optional<std::string> error = fill_form(L, mime.get(), 2)) {
-        luaL_error(L, "host.post: %s", error->c_str());
-    }
-    curl_easy_setopt(handle, CURLOPT_MIMEPOST, mime.get());
-    return send(L, handle, *target, {}, timeout, deadline, ca_bundle_);
+    std::size_t length = 0;
+    const char* body = lua_tolstring(L, 2, &length);
+    set_body(handle, {body, length});
+    return send(L, handle, *target, timeout, deadline, ca_bundle_);
 }
 
 }  // namespace hx

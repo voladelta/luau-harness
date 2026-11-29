@@ -6,7 +6,6 @@ local M = {}
 local largest_body = 64 * 1024 * 1024
 local too_large = "larger than 64 MiB"
 local seq = 0
-local stale: { string } = {}
 
 type Options = {
 	method: string?,
@@ -58,26 +57,6 @@ local function is_token(text: string): boolean
 	return text:match("^[0-9A-Za-z!#$%%&'*+%-.%^_`|~]+$") ~= nil
 end
 
-local function sweep_stale()
-	while #stale > 0 do
-		local count = math.min(#stale, 200)
-		local cmd: { string | number } = { "rm", "-f", "--" }
-		table.move(stale, 1, count, 4, cmd)
-		local rm_ok, rm_result = pcall(host.sh, cmd)
-		if not rm_ok or type(rm_result) ~= "table" or rm_result.code ~= 0 then
-			return
-		end
-		if count == #stale then
-			table.clear(stale)
-		else
-			table.move(stale, count + 1, #stale, 1, stale)
-			for i = #stale, #stale - count + 1, -1 do
-				stale[i] = nil
-			end
-		end
-	end
-end
-
 function M.request(url: string, options: Options?): { status: number, headers: { [string]: string }, body: string }
 	check(url, "url", "string", true)
 	check(options, "options", "table")
@@ -119,11 +98,8 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	end
 
 	seq += 1
-	local sec, nsec = host.wall_time()
-	local prefix = ("%s/hx-http-%d-%d-%d-%x"):format(temp_dir(), sec, nsec, seq, math.random(0, 0x7fffffff))
+	local prefix = ("%s/hx-http-%d-%x"):format(temp_dir(), seq, math.random(0, 0x7fffffff))
 	local head_file, body_file = prefix .. ".head", prefix .. ".body"
-	table.insert(stale, head_file)
-	table.insert(stale, body_file)
 	local command: { string | number } = {
 		"curl",
 		"-sS",
@@ -178,7 +154,7 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 		end
 		return ran, h, herr, d, derr
 	end)
-	sweep_stale()
+	pcall(host.sh, { "rm", "-f", "--", head_file, body_file })
 	if not ok then
 		error(result, 0)
 	end

@@ -2277,32 +2277,20 @@ end
         self.addCleanup(tools.server_close)
         self.addCleanup(tools.shutdown)
         key = "my-api-key-31"
-        secret = os.path.join(self.home, "secret.pdf")
-        for path, content in ((secret, b"private"), (os.path.join(self.project, "scan.pdf"), b"%PDF-1.7 not really\x00\xff")):
-            with open(path, "wb") as f:
-                f.write(content)
         done = self.run_hx("--endpoint", "my-api=" + tools.url + "/contents", "--endpoint", "bare=" + tools.url + "/search",
                            "go", MY_API_API_KEY=key, script=[
                                call("lua", {"code": "return host.post('my-api', '{\"url\":\"u\"}')"}, "c1"),
                                call("lua", {"code": "return host.post('bare', '{}')"}, "c2"),
                                call("lua", {"code": "return host.endpoints['my-api'], host.endpoints.bare"}, "c3"),
                                call("bash", {"command": "env"}, "c4"),
-                               call("lua", {"code": "return host.post('my-api', { file = 'scan.pdf', purpose = 'read' })"}, "c5"),
-                               call("lua", {"code": f"return host.post('my-api', {{ file = {lua_literal(secret)} }})"}, "c6"),
-                               call("lua", {"code": "return host.post('my-api', { file = '.' })"}, "c7"),
+                               call("lua", {"code": "return host.post('my-api', { a = 'b' })"}, "c5"),
                                say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         results = self.tool_results()
         self.assertIn("200\n", results[0])
         self.assertIn("A small fast language.", results[0])
-        self.assertEqual([r["path"] for r in tools.requests], ["/exa/contents"] * 2)
-        sent = tools.requests[1]
-        self.assertTrue(sent["headers"]["content-type"].startswith("multipart/form-data; boundary="))
-        self.assertIn(b'name="file"; filename="scan.pdf"', sent["body"])
-        self.assertIn(b"%PDF-1.7 not really\x00\xff", sent["body"])
-        self.assertIn(b'name="purpose"\r\n\r\nread', sent["body"])
-        self.assertIn("Permission denied", results[5])
-        self.assertIn("not a regular file", results[6])
+        self.assertEqual([r["path"] for r in tools.requests], ["/exa/contents"])
+        self.assertIn("string expected", results[4])
         self.assertEqual(tools.requests[0]["headers"]["authorization"], "Bearer " + key)
         self.assertEqual(tools.requests[0]["body"], b'{"url":"u"}')
         self.assertIn("no BARE_API_KEY", results[1])
