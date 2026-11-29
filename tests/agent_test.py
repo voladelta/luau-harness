@@ -787,6 +787,23 @@ end
         self.assertEqual(done.stdout, "Stopping.\nStopping without it.\n")
         self.assert_gone(int(read(self.project, "agent.pid")))
 
+    def test_before_finish_withholds_a_draft_while_agents_work(self):
+        self.overlay("""
+M.agent_wait = 0
+function M.before_finish(reply)
+    host.log("Completion check: " .. reply.steps[1].content[1].text)
+end
+""")
+        self.model.answer = agent_answers({"wait": [("hang", 30)]})
+        done = self.run_hx("go", script=[
+            call("lua", {"code": 'return agents({ { name = "slow", task = "wait" } })'}),
+            say("Unchecked draft."), say("Accepted reply.")])
+        self.assertEqual((done.returncode, done.stdout), (0, "Accepted reply.\n"), done.stderr)
+        self.assertIn("Completion check: Accepted reply.", done.stderr)
+        self.assertNotIn("Completion check: Unchecked draft.", done.stderr)
+        lead = [request for request in self.model.requests if task_of(request) == "go"]
+        self.assertIn("Your agents are still at work: slow.", lead[-1]["input"][-1]["content"][0]["text"])
+
     def test_a_stop_ends_the_agents_and_what_they_run(self):
         self.model.answer = agent_answers({
             "wait": [call("bash", {"command": "echo $$ > agent.pid; sleep 300"}, "a1"), say("never")]})

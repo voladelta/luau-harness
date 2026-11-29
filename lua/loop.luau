@@ -1901,7 +1901,9 @@ local function turn(system: string, talk: Conversation)
 		else
 			local busy = if live.turns == 1 and not live.agent and not waited then at_work() else {}
 			if #busy > 0 then
-				show_text(reply)
+				if not before_finish then
+					show_text(reply)
+				end
 				waited = true
 				talk:say(M.agents_reminder(busy))
 				continue
