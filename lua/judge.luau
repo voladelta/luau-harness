@@ -4,7 +4,7 @@ type Config = { runs: number, margin: number, timeout: number, blind: boolean, a
 
 type Measure = { kind: string, value: number }
 
-type Round = { gain: number, kind: string, mine: { number }, theirs: { number } }
+type Round = { gain: number, kind: string, mine: { number }, theirs: { number }, seeds: { number } }
 
 type Champion = { trial: number, dir: string, built: string, kind: string, value: number }
 
@@ -15,6 +15,7 @@ type Entry = {
 	verdict: string?,
 	why: string?,
 	value: number?,
+	seed: number?,
 	screen: Round?,
 	confirm: Round?,
 }
@@ -191,7 +192,7 @@ local function remove(path: string)
 	shell("rm -rf " .. quote(path))
 end
 
-local function candidate(dir: string, script: string): (number?, ...string)
+local function candidate(dir: string, script: string, seed: number?): (number?, ...string)
 	local stdout = state .. "/stdout"
 	local wall = table.clone(writes)
 	table.insert(wall, dir)
@@ -202,6 +203,7 @@ local function candidate(dir: string, script: string): (number?, ...string)
 	local result = host.sh(("cd %s && TMPDIR=$PWD/.judge/tmp ./.judge/%s > %s 2>&1"):format(quote(dir), script,
 		quote(stdout)), {
 		timeout = config.timeout,
+		env = { HX_JUDGE_SEED = seed or false },
 		read = reads,
 		write = wall,
 		hangup = true,
@@ -234,6 +236,7 @@ local function snapshot(dir: string)
 end
 
 local workdir = state .. "/run"
+local held = state .. "/pair"
 
 local function has_script(path: string): boolean
 	local info = host.stat(path)
@@ -260,27 +263,40 @@ local function build(dir: string): (boolean, ...string)
 	return true
 end
 
-local function measure(built: string): (Measure?, ...string)
-	local dir = workdir
-	remove(dir)
-	shell(("cp -a %s %s"):format(quote(built), quote(dir)))
-	local seconds, why = candidate(dir, "run")
-	if not seconds then
-		return nil, why
-	end
+local function fresh_seed(): number
+	return math.random(1, 0x7fffffff)
+end
+
+local function run(built: string, seed: number): (number?, ...string)
+	remove(workdir)
+	shell(("cp -a %s %s"):format(quote(built), quote(workdir)))
+	return candidate(workdir, "run", seed)
+end
+
+local function check(dir: string, seconds: number, seed: number, reference: string?): (Measure?, ...string)
 	if not has_script(kit .. "/check") then
 		return { kind = "seconds", value = seconds }
 	end
-	shell(("find %s -type l -delete"):format(quote(dir)))
-	local wall = table.clone(reads)
+	local dirs = { dir }
+	if reference then
+		table.insert(dirs, reference)
+	end
+	local wall, inert, args = table.clone(reads), { project, table.unpack(writes) }, {}
 	table.insert(wall, kit)
-	table.insert(wall, dir)
+	for _, path in dirs do
+		table.insert(wall, path)
+		table.insert(inert, path)
+		table.insert(args, quote(path))
+	end
+	local quoted = table.concat(args, " ")
+	shell(("find %s -type l -delete"):format(quoted))
 	local result = host.sh(("cd %s && TMPDIR=%s %s %s"):format(quote(kit), quote(state .. "/tmp"),
-		quote(kit .. "/check"), quote(dir)), {
+		quote(kit .. "/check"), quoted), {
 		timeout = config.timeout,
+		env = { HX_JUDGE_SEED = seed },
 		read = wall,
 		write = { state .. "/tmp" },
-		inert = { project, dir, table.unpack(writes) },
+		inert = inert,
 		hangup = true,
 	})
 	if result.timed_out then
@@ -297,6 +313,16 @@ local function measure(built: string): (Measure?, ...string)
 		return nil, "the check's score must be a positive, finite number" .. (config.blind and "" or ", not " .. last)
 	end
 	return { kind = "score", value = score }
+end
+
+local function measure(built: string): (Measure?, string?, number)
+	local seed = fresh_seed()
+	local seconds, why = run(built, seed)
+	if not seconds then
+		return nil, why, seed
+	end
+	local result, failed = check(workdir, seconds, seed)
+	return result, failed, seed
 end
 
 local function gain(a: Measure, b: Measure): number
@@ -321,45 +347,60 @@ local function show(kind: string, value: number): string
 	return kind == "seconds" and ("%.3f s"):format(value) or ("score %.6g"):format(value)
 end
 
-local function round(built: string, champion: Champion): (string?, Round?, ...string?)
-	local gains: { number }, mine: { number }, theirs: { number }, kind: string? = {}, {}, {}, nil
-	for _ = 1, config.runs do
-		local a: Measure?, b: Measure?, why: string?, champion_why: string?
-		if math.random() < 0.5 then
-			a, why = measure(built)
-			if not a then
-				return nil, nil, why
+local function unsteady(why: string?): never
+	error("the champion failed, so the kit or the machine is not steady: " .. tostring(why), 0)
+end
+
+local function pair(built: string, champion: Champion, seed: number): (Measure?, Measure?, string?)
+	shell("mkdir -p " .. quote(held))
+	local order: { string } = if math.random() < 0.5 then { "candidate", "champion" } else { "champion", "candidate" }
+	local seconds: { [string]: number } = {}
+	for _, side in order do
+		local took, why = run(if side == "candidate" then built else champion.built, seed)
+		if not took then
+			if side == "champion" then
+				unsteady(why)
 			end
-			b, champion_why = measure(champion.built)
-		else
-			b, champion_why = measure(champion.built)
-			if b then
-				a, why = measure(built)
-			end
-		end
-		if not b then
-			error("the champion failed, so the kit or the machine is not steady: " .. tostring(champion_why), 0)
-		end
-		if not a then
 			return nil, nil, why
 		end
+		seconds[side] = took
+		shell(("mv %s %s/%s"):format(quote(workdir), quote(held), side))
+	end
+	local theirs, champion_why = check(held .. "/champion", seconds.champion, seed)
+	if not theirs then
+		unsteady(champion_why)
+	end
+	local mine, why = check(held .. "/candidate", seconds.candidate, seed, held .. "/champion")
+	return mine, theirs, why
+end
+
+local function round(built: string, champion: Champion): (string?, Round?, string?, number?)
+	local gains: { number }, mine: { number }, theirs: { number }, seeds: { number } = {}, {}, {}, {}
+	local kind: string?
+	for _ = 1, config.runs do
+		local seed = fresh_seed()
+		local a, b, why = pair(built, champion, seed)
+		remove(held)
+		if not a or not b then
+			return nil, nil, why, seed
+		end
 		if a.kind ~= b.kind or (kind and a.kind ~= kind) then
-			return nil, nil, "the check reported a score for some runs and not others"
+			return nil, nil, "the check reported a score for some runs and not others", seed
 		end
 		kind = a.kind
 		table.insert(gains, gain(a, b))
 		table.insert(mine, a.value)
 		table.insert(theirs, b.value)
+		table.insert(seeds, seed)
 	end
 	local middle, ahead = median(gains), 0
 	for _, g in gains do
 		ahead += g > 0 and 1 or 0
 	end
-	local result: Round = { gain = middle, kind = kind :: string, mine = mine, theirs = theirs }
-	if middle > config.margin and ahead >= #gains - 1 then
-		return "better", result
-	end
-	return middle < -config.margin and "worse" or "same", result
+	local verdict = if middle > config.margin and ahead >= #gains - 1 then "better"
+		elseif middle < -config.margin then "worse"
+		else "same"
+	return verdict, { gain = middle, kind = kind :: string, mine = mine, theirs = theirs, seeds = seeds }, nil, nil
 end
 
 local champion: Champion?
@@ -399,9 +440,9 @@ local function start()
 	start_tree = tree(dir .. "/src")
 	write_patch(start_tree, "champion.patch")
 	local ok, why = build(dir)
-	local result: Measure?
+	local result: Measure?, seed: number?
 	if ok then
-		result, why = measure(dir .. "/built")
+		result, why, seed = measure(dir .. "/built")
 	end
 	if result then
 		champion = { trial = 0, dir = dir, built = dir .. "/built", kind = result.kind, value = result.value }
@@ -411,7 +452,8 @@ local function start()
 		say("the starting point does not pass, so the first submission that does becomes the champion:\n"
 			.. tostring(why))
 	end
-	record({ trial = 0, verdict = result and "start" or "start fails", why = why, value = result and result.value })
+	record({ trial = 0, verdict = result and "start" or "start fails", why = why, value = result and result.value,
+		seed = seed })
 end
 
 local function forbidden(to_tree: string): { string }
@@ -439,10 +481,10 @@ local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Me
 	local paths = forbidden(to_tree)
 	if #paths > 0 then
 		local shown = math.min(#paths, 20)
-		entry.verdict = "invalid"
-		entry.why = "it changes paths the kit does not permit: " .. table.concat(paths, ", ", 1, shown)
+		local why = "it changes paths the kit does not permit: " .. table.concat(paths, ", ", 1, shown)
 			.. (if #paths > shown then (" and %d more"):format(#paths - shown) else "")
-		return "invalid: " .. entry.why .. ". Put them back, or delete them if they are new, and submit again."
+		entry.verdict, entry.why = "invalid", why
+		return "invalid: " .. why .. ". Put them back, or delete them if they are new, and submit again."
 	end
 	local ok, why = build(dir)
 	if not ok then
@@ -451,7 +493,7 @@ local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Me
 	end
 	if not champion then
 		local result: Measure?
-		result, why = measure(dir .. "/built")
+		result, why, entry.seed = measure(dir .. "/built")
 		if not result then
 			entry.verdict, entry.why = "invalid", why
 			return "invalid: nothing passes yet.\n" .. tostring(why)
@@ -460,9 +502,9 @@ local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Me
 		return "champion: this is the first version that passes, so it is the champion now, and later submissions "
 			.. "are measured against it.", result
 	end
-	local verdict, screen, failed = round(dir .. "/built", champion)
+	local verdict, screen, failed, seed = round(dir .. "/built", champion)
 	if not screen then
-		entry.verdict, entry.why = "invalid", failed
+		entry.verdict, entry.why, entry.seed = "invalid", failed, seed
 		return "invalid: " .. tostring(failed)
 	end
 	entry.screen = screen
@@ -475,9 +517,9 @@ local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Me
 			or ("%s: %s in %d pair%s; a change counts from %s."):format(named, numbers, config.runs,
 				config.runs == 1 and "" or "s", percent(config.margin))
 	end
-	local confirmed, again, failed_again = round(dir .. "/built", champion)
+	local confirmed, again, failed_again, seed_again = round(dir .. "/built", champion)
 	if not again then
-		entry.verdict, entry.why = "invalid", failed_again
+		entry.verdict, entry.why, entry.seed = "invalid", failed_again, seed_again
 		return "invalid on fresh runs: " .. tostring(failed_again)
 	end
 	entry.confirm = again
@@ -531,7 +573,9 @@ local function abandon(err: unknown): string
 	host.try(record, entry)
 	host.try(unlock, dir)
 	host.try(unlock, workdir)
-	host.try(host.sh, ("rm -rf %s %s %s/champion.patch.tmp"):format(quote(dir), quote(workdir), quote(state)), own)
+	host.try(unlock, held)
+	host.try(host.sh, ("rm -rf %s %s %s %s/champion.patch.tmp"):format(quote(dir), quote(workdir), quote(held),
+		quote(state)), own)
 	say(("trial %d: %s: %s"):format(entry.trial, verdict, why))
 	return ("Trial %d. %s: the judge could not finish it, through no fault of the submission: %s"):format(entry.trial,
 		verdict, why)
@@ -563,7 +607,7 @@ end
 local function summary()
 	host.log(host.printable(summary_text()))
 	unlock(state)
-	host.sh(("cd %s && { rm -rf run stdout changed tmp git index index.lock start; find trials -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +; }")
+	host.sh(("cd %s && { rm -rf run pair stdout changed tmp git index index.lock start; find trials -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +; }")
 		:format(quote(state)), own)
 end
 

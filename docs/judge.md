@@ -13,9 +13,9 @@ A **kit** is the judge's half of the project, a directory with up to four files:
 
 | File | Does |
 |---|---|
-| `run` | required, executable. Runs in a fresh copy of the built candidate and is timed by hx from outside; it exits 0 when it worked |
+| `run` | required, executable. Runs in a fresh copy of the built candidate and is timed by hx from outside; it exits 0 when it worked. `HX_JUDGE_SEED` holds a number that is new for each pair and the same for both of its runs, so a run that makes its inputs from it meets inputs no submission was written for |
 | `build` | optional, executable. Runs once per candidate before any run, untimed, at the same path the runs use, so a build that records where it is still runs |
-| `check` | optional, executable. Runs as `check DIR` after each run, in the kit's directory, where `DIR/.judge/stdout` is what the run printed; links in `DIR` are removed first, so the run cannot point the check at the kit, and the check does not start in `DIR`, so a module or file the candidate left there is not taken for the check's own. It exits 0 when the output is right. A number on its last line is the score: positive, and higher is better; without one, the measure is the run's time. What it prints when it fails goes to the model, unless `blind` is on |
+| `check` | optional, executable. Runs as `check DIR` after each run, in the kit's directory, with the run's `HX_JUDGE_SEED`, where `DIR/.judge/stdout` is what the run printed. A candidate run beside the champion is checked as `check DIR REF`, where `REF` is the champion's run of the same pair, so a check can hold the candidate to the champion's output and needs no answers of its own. Links in `DIR` and `REF` are removed first, so the run cannot point the check at the kit, and the check does not start in `DIR`, so a module or file the candidate left there is not taken for the check's own. It exits 0 when the output is right. A number on its last line is the score: positive, and higher is better; without one, the measure is the run's time. What it prints when it fails goes to the model, unless `blind` is on |
 | `kit.json` | optional: `{"runs": 5, "margin": 0.02, "timeout": 600, "blind": false}`: pairs per round (1 suits a score that does not vary), the smallest relative gain that counts, the seconds one build, run or check may take, and whether the model hears verdicts without numbers and without the candidate's or the check's words, so that it cannot fit what the kit holds back by reading them. `allow` and `deny`, lists of path patterns, limit what a submission may change, as the first step below says. An unknown key or a wrong type stops hx before the model is asked anything |
 
 The model gets one more function, `submit(note?)`, and a paragraph in its prompt that says how judging works.
@@ -45,8 +45,9 @@ and `submit()`, with no note, waits for the verdict; a new note is refused until
 too while agents are at work, and `agents` starts no task while a verdict is owed, so that their edits and CPU use
 stay out of the measure. When the session ends, hx prints a summary with the champion's
 measure and the start's. The judge's state directory, `$XDG_STATE_HOME/hx/judge/PROJECT-TIME-XXXXXX`
-(`~/.local/state` by default), keeps `ledger.jsonl` (every trial: its note, verdict, and each pair's measures),
-`champion.patch` and `trials/N.patch` for every trial, whatever its verdict. A patch is against the start, from
+(`~/.local/state` by default), keeps `ledger.jsonl` (every trial: its note, verdict, each pair's measures and
+seed, and the seed of a run that failed), `champion.patch` and `trials/N.patch` for every trial, whatever its
+verdict. A patch is against the start, from
 git, so it carries binary files, links and modes: `git apply` takes it in the project.
 
 The walls are what make the verdicts worth having:

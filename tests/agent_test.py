@@ -3307,6 +3307,30 @@ say(submit("disallowed"))
         self.assertNotIn("out/9.txt", done.stdout)
         self.assertEqual(self.ledger()[1]["verdict"], "invalid")
 
+    def test_judge_gives_each_pair_one_seed_and_checks_the_candidate_against_the_champion(self):
+        kit = self.make_kit(config='{"runs": 2}', run='#!/bin/sh\nsh prog.sh "$HX_JUDGE_SEED"\n',
+                            prog="echo $(($1 * 2))\n",
+                            check='#!/bin/sh\n[ "$HX_JUDGE_SEED" -gt 0 ] || exit 1\n'
+                                  '[ -z "$2" ] || cmp -s "$1/.judge/stdout" "$2/.judge/stdout" || exit 1\necho 1\n')
+        with open(os.path.join(kit, "build"), "w") as f:
+            f.write('#!/bin/sh\n[ -z "${HX_JUDGE_SEED+set}" ]\n')
+        os.chmod(os.path.join(kit, "build"), 0o755)
+        done = self.drive(kit, """
+host.write("prog.sh", "echo 84\\n")
+say(submit("the answer for one seed"))
+host.write("prog.sh", "echo $(($1 + $1))\\n")
+say(submit("the same function"))
+""", HX_JUDGE_SEED="7")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("Trial 1. invalid: the check failed"), lines[0])
+        self.assertTrue(lines[1].startswith("Trial 2. no different"), lines[1])
+        start, special, same = self.ledger()
+        self.assertGreater(start["seed"], 0)
+        self.assertGreater(special["seed"], 0)
+        self.assertEqual(len(set(same["screen"]["seeds"])), 2)
+        self.assertNotIn(7, [start["seed"], special["seed"], *same["screen"]["seeds"]])
+
     def test_judge_invalid_allow_or_deny_stops_before_agent(self):
         for bad in (
             '{"allow": "src/"}',
