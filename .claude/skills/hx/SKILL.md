@@ -103,7 +103,8 @@ return agents({
 - `copy = true` in a task: the agent works alone in a fresh copy of the project (on disk in `host.copies`,
   reflinked where the filesystem can), with the project itself out of its reach, and its report gives its
   change as a patch to take with `git apply` or leave, and names what it changed that the patch leaves out: for
-  ideas that compete or touch the same files.
+  ideas that compete or touch the same files. Each task gets a fresh copy of the project as it then stands, so
+  apply a patch before sending work on it back; an agent keeps the way of working its first task set.
 - A task for a name that already has an agent goes on in that agent's conversation: send work back to be fixed
   under the name that did it. A new name starts a new agent.
 - The call returns after `M.agent_wait` seconds at most (270), with the reports so far and a line for each
@@ -171,13 +172,15 @@ Group commits by area, newest first. Run scripts/authors.sh for the credits line
 returns it. What it leaves alone keeps up with hx; `--full` copies the whole loop instead, which the project then
 owns. Change these through `M`:
 
-- Settings: `M.max_replies` (200), `M.compact_at` (150000 prompt tokens),
-  `M.output_limit` (30000 bytes of a result), `M.call_seconds` (600), `M.layout_lines` (60), `M.skill_dirs`.
+- Settings: `M.max_replies` (200), `M.compact_at` (150000 prompt tokens), `M.compact_keep` (0.3 of the
+  conversation kept as it was), `M.max_output_tokens` (unset: the API's 65,536), `M.output_limit` (30000 bytes
+  of a result), `M.call_seconds` (600), `M.layout_lines` (60), `M.skill_dirs`.
 - Parts to replace or wrap: `M.system_prompt`, `M.layout`, `M.request`, `M.turn`, `M.compact`,
   `M.compact_prompt`, `M.functions`, `M.tools`.
-- Lead-turn hooks: `M.before_turn(task)` can return context for the first request. `M.before_finish(reply)`
-  returns `nil` to accept a final reply or a string to send the model for another attempt before printing it.
-  `M.finish_retries` (2) caps those retries.
+- Lead-turn hooks: `M.before_turn(task)` can return context for the first request. `M.before_finish(reply, text)`
+  returns `nil` to accept a final reply, `text` being what would print, or a non-empty string that goes back
+  inside `M.finish_feedback` for another attempt before anything prints. `M.finish_retries` (2) caps those
+  retries; any other return value fails the turn.
 
 A function the model's code can call, here one that hands a task to a sub-agent with a conversation of its own:
 
@@ -249,7 +252,8 @@ with a `main` function is a module: `main()` runs, and the number it returns is 
 | `host.walk(dir, {glob=, depth=})`, `host.stat(path)` | every path under `dir`, sorted, `.git` left out, `"**/*.luau"`; `{type, size, mtime, mode, target, revision}` of a path, a link not followed (`revision` tracks file identity, size and timestamps). Or `nil, error` |
 | `host.load(source, name, env?)` | a function, or `nil, error` |
 | `host.try(fn, ...)`, `host.timed(seconds, fn, ...)` | `true, ...` or `false, error` |
-| `host.spawn(fn, ...)` | an id: forks hx, and the child runs `fn(...)` in a copy of the VM while the parent goes on. Only files and the string `fn` returns reach the parent. `host.spawn({ cwd = DIR }, fn, ...)` runs it in `DIR`, outside the project, which is then out of its reach |
+| `host.spawn(fn, ...)` | an id: forks hx, and the child runs `fn(...)` in a copy of the VM while the parent goes on. Only files and the string `fn` returns reach the parent. `host.spawn({ cwd = DIR }, fn, ...)` runs it in `DIR`, outside the project, which is then out of its reach, with a `$TMPDIR` of its own |
+| `host.judge(line?)`, `host.judge_owed()` | `{lines}, pending`: sends a line to the judge, if given, and returns what it answers before the `host.timed` limit, `pending` counting what it still owes; the number of verdicts owed |
 | `host.cpus(list?)` | the CPUs this process may use; with a list, pins it and all it starts to those for good (a later request for others changes nothing) |
 | `host.wait(seconds?)` | `id, ok, text` for the first child that has ended (`text` is what `fn` returned or raised), or `nil, running` when none ends in time |
 | `host.stop(id)` | asks child `id` to stop (SIGTERM); `host.wait` then returns it as `false, "terminated"` |
@@ -275,13 +279,15 @@ could otherwise make the number only look better.
   optional `build`, optional `check DIR` (runs in the kit's directory, exits 0 when the output in
   `DIR/.judge/stdout` is right; a number on its last line is the score, higher is better), optional `kit.json`
   (`{"runs": 5, "margin": 0.02, "timeout": 600, "blind": false}`, plus `allow` and `deny` path patterns that
-  limit what a submission may change, and `cpus`, which gives the judge that many CPUs of its own so that agents
-  given `copy = true` can work while it measures).
+  limit what a submission may change, `.gitignore`-style, `*.log` at any depth and `**` alone between slashes,
+  shown to the model and applied to every file, ignored ones too, and `cpus`, which gives the judge that many CPUs
+  of its own, from one kind of core where it can, so that agents given `copy = true` can work while it measures).
 - Keep the answers in `check`: the candidate's code can read `run`. Better, need none: `run` and `check` see
   `HX_JUDGE_SEED`, new for each pair and the same for both of its runs, and a candidate is checked as
   `check DIR REF`, with the champion's run of that pair in `REF`. A `run` that makes its inputs from the seed and
-  a `check` that compares `DIR` with `REF` meet inputs no submission was written for. Before trusting a kit, try
-  it on the unchanged project and on a change known to be bad.
+  a `check` that compares `DIR` with `REF` meet inputs no submission was written for. The start and the
+  champion's runs get `check DIR` alone: pass those too, and score both kinds of call or neither. Before
+  trusting a kit, try it on the unchanged project and on a change known to be bad.
 - `check` runs no file the model can write, in the project, the run's copy or a `--rw` path, and reads no `--rw`
   path: a toolchain it needs goes in a `--ro` path of its own, one that holds neither.
 - Verdicts, patches and `ledger.jsonl` go to `~/.local/state/hx/judge/PROJECT-TIME-XXXXXX`; `champion.patch`

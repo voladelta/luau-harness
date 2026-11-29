@@ -44,7 +44,7 @@ local own = {
 local defaults: { [string]: number | boolean } = { runs = 5, margin = 0.02, timeout = 600, blind = false }
 local config: Config
 
-local function patterns_problem(key: string, value: any): string?
+local function patterns_problem(key: string, value: unknown): string?
 	local not_list = ("kit.json: %s must be a non-empty list of path patterns"):format(key)
 	if type(value) ~= "table" or #value == 0 then
 		return not_list
@@ -54,10 +54,14 @@ local function patterns_problem(key: string, value: any): string?
 		if type(pattern) ~= "string" then
 			return not_list
 		end
+		local function bad(why: string): string
+			return ("kit.json: %s has the pattern %q; %s"):format(key, pattern, why)
+		end
 		for _, name in (pattern:gsub("/$", "")):split("/") do
 			if name == "" or name == "." or name == ".." then
-				return ("kit.json: %s has the pattern %q; a pattern is relative to the project, with no empty, . or "
-					.. ".. names"):format(key, pattern)
+				return bad("a pattern is relative to the project, with no empty, . or .. names")
+			elseif name ~= "**" and name:find("**", 1, true) then
+				return bad("** stands alone between slashes, as in src/**/*.c")
 			end
 		end
 		count += 1
@@ -108,7 +112,9 @@ local function segment_matches(pat: string, seg: string): boolean
 end
 
 local function path_matches(pat: string, path: string): boolean
-	if pat:sub(-1) == "/" then
+	if not pat:find("/", 1, true) then
+		pat = "**/" .. pat
+	elseif pat:sub(-1) == "/" then
 		pat ..= "**"
 	end
 	local pats = pat:split("/")
@@ -396,8 +402,11 @@ local function round(built: string, champion: Champion): (string?, Round?, strin
 		if not a or not b then
 			return nil, nil, why, seed
 		end
-		if a.kind ~= b.kind or (kind and a.kind ~= kind) then
-			return nil, nil, "the check reported a score for some runs and not others", seed
+		if a.kind ~= b.kind then
+			return nil, nil, ("the check scored %s, so the two cannot be compared"):format(
+				if a.kind == "score" then "your run and not the champion's" else "the champion's run and not yours"), seed
+		elseif kind and a.kind ~= kind then
+			return nil, nil, "the check scored the runs of some pairs and not of others", seed
 		end
 		kind = a.kind
 		table.insert(gains, gain(a, b))
@@ -496,7 +505,8 @@ local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Me
 		local why = "it changes paths the kit does not permit: " .. table.concat(paths, ", ", 1, shown)
 			.. (if #paths > shown then (" and %d more"):format(#paths - shown) else "")
 		entry.verdict, entry.why = "invalid", why
-		return "invalid: " .. why .. ". Put them back, or delete them if they are new, and submit again."
+		return "invalid: " .. why .. ". Put them back, or delete them if they are new, ones git ignores too, and submit "
+			.. "again."
 	end
 	local ok, why = build(dir)
 	if not ok then
@@ -623,30 +633,77 @@ local function summary()
 		:format(quote(state)), own)
 end
 
-local function grouped(cpus: { number }, key_of: (number) -> string): { { number } }
-	local groups: { { number } }, by_key: { [string]: { number } } = {}, {}
-	for i = #cpus, 1, -1 do
-		local key = key_of(cpus[i])
+local function grouped<T>(items: { T }, key_of: (T) -> string): { { T } }
+	local groups: { { T } }, by_key: { [string]: { T } } = {}, {}
+	for _, item in items do
+		local key = key_of(item)
 		if not by_key[key] then
 			by_key[key] = {}
 			table.insert(groups, by_key[key])
 		end
-		table.insert(by_key[key], cpus[i])
+		table.insert(by_key[key], item)
 	end
 	return groups
 end
 
-type Plan = { judge: { number }, session: { number }, own_cache: boolean }
+type Topology = { core: (number) -> string, cache: (number) -> string?, speed: (number) -> number? }
+type Plan = { judge: { number }, session: { number }, cache: "own" | "shared" | "unknown", mixed: boolean }
 
-local function plan(usable: { number }, core_of: (number) -> string, cache_of: (number) -> string,
-	wanted: number): (Plan?, string?)
-	local cores = grouped(usable, core_of)
-	local judge: { number }, taken = {}, 0
-	while #judge < wanted and taken < #cores do
-		taken += 1
-		table.move(cores[taken], 1, #cores[taken], #judge + 1, judge)
+local function kinds_of(cores: { { number } }, speed: (number) -> number?): { { { number } } }
+	local within_kind = 0.9
+	local speeds: { [{ number }]: number }, steps: { number } = {}, {}
+	for _, core in cores do
+		local measured = speed(core[1])
+		if not measured then
+			return { cores }
+		end
+		speeds[core] = measured
+		table.insert(steps, measured)
 	end
-	if #judge < wanted or taken == #cores then
+	table.sort(steps, function(a: number, b: number): boolean
+		return a > b
+	end)
+	local kind: { [number]: string } = {}
+	for i, step in steps do
+		kind[step] = if i > 1 and step >= steps[i - 1] * within_kind then kind[steps[i - 1]] else tostring(i)
+	end
+	local kinds = grouped(cores, function(core)
+		return kind[speeds[core]]
+	end)
+	table.sort(kinds, function(a: { { number } }, b: { { number } }): boolean
+		return speeds[a[1]] > speeds[b[1]]
+	end)
+	return kinds
+end
+
+local function plan(usable: { number }, topology: Topology, wanted: number): (Plan?, string?)
+	local order = table.clone(usable)
+	table.sort(order, function(a: number, b: number): boolean
+		return a > b
+	end)
+	local cores = grouped(order, topology.core)
+	local function take(pool: { { number } }): { number }?
+		local judge: { number } = {}
+		for _, core in pool do
+			if #judge >= wanted then
+				break
+			end
+			table.move(core, 1, #core, #judge + 1, judge)
+		end
+		return if #judge >= wanted and #judge < #usable then judge else nil
+	end
+	local kinds = kinds_of(cores, topology.speed)
+	local judge: { number }?, mixed = nil, false
+	for _, kind in kinds do
+		judge = take(kind)
+		if judge then
+			break
+		end
+	end
+	if not judge and #kinds > 1 then
+		judge, mixed = take(cores), true
+	end
+	if not judge then
 		return nil, ("kit.json: cpus is %d, but hx may use %d CPUs in %d cores here, and the session needs a core of "
 			.. "its own"):format(wanted, #usable, #cores)
 	end
@@ -663,21 +720,29 @@ local function plan(usable: { number }, core_of: (number) -> string, cache_of: (
 		end
 		return rest
 	end
-	local apart: { number }, mine: { [string]: boolean } = {}, {}
-	for _, cpu in judge do
-		mine[cache_of(cpu)] = true
+	local cache_of: { [number]: string } = {}
+	for _, cpu in usable do
+		local cache = topology.cache(cpu)
+		if not cache then
+			return { judge = judge, session = without(judge), cache = "unknown", mixed = mixed }, nil
+		end
+		cache_of[cpu] = cache
 	end
-	local caches = grouped(usable, cache_of)
-	for _, cache in caches do
-		if mine[cache_of(cache[1])] then
-			table.move(cache, 1, #cache, #apart + 1, apart)
+	local mine: { [string]: boolean } = {}
+	for _, cpu in judge do
+		mine[cache_of[cpu]] = true
+	end
+	local apart: { number } = {}
+	for _, cpu in usable do
+		if mine[cache_of[cpu]] then
+			table.insert(apart, cpu)
 		end
 	end
 	local session = without(apart)
-	if #caches > 1 and #session > 0 then
-		return { judge = judge, session = session, own_cache = true }, nil
+	if #session > 0 then
+		return { judge = judge, session = session, cache = "own", mixed = mixed }, nil
 	end
-	return { judge = judge, session = without(judge), own_cache = false }, nil
+	return { judge = judge, session = without(judge), cache = "shared", mixed = mixed }, nil
 end
 
 local function cpu_file(cpu: number, path: string): string?
@@ -685,32 +750,42 @@ local function cpu_file(cpu: number, path: string): string?
 	return if text then (text:gsub("%s+$", "")) else nil
 end
 
-local function core_of(cpu: number): string
-	return cpu_file(cpu, "topology/thread_siblings_list") or tostring(cpu)
-end
-
-local function cache_of(cpu: number): string
-	for index = 0, 15 do
-		local level = cpu_file(cpu, ("cache/index%d/level"):format(index))
-		if not level then
-			break
-		elseif level == "3" then
-			return cpu_file(cpu, ("cache/index%d/shared_cpu_list"):format(index)) or ""
+local topology: Topology = {
+	core = function(cpu)
+		return cpu_file(cpu, "topology/thread_siblings_list") or tostring(cpu)
+	end,
+	cache = function(cpu)
+		for index = 0, 15 do
+			local level = cpu_file(cpu, ("cache/index%d/level"):format(index))
+			if not level then
+				return nil
+			elseif level == "3" then
+				return cpu_file(cpu, ("cache/index%d/shared_cpu_list"):format(index))
+			end
 		end
-	end
-	return ""
-end
+		return nil
+	end,
+	speed = function(cpu)
+		local text = cpu_file(cpu, "cpu_capacity") or cpu_file(cpu, "cpufreq/cpuinfo_max_freq")
+		return if text then tonumber(text) else nil
+	end,
+}
 
 local function reserve(wanted: number): ({ number }?, string?)
-	local chosen, why = plan(host.cpus(), core_of, cache_of, wanted)
+	local chosen, why = plan(host.cpus(), topology, wanted)
 	if not chosen then
 		return nil, why
 	end
 	host.cpus(chosen.judge)
 	table.sort(chosen.judge)
-	say(("the judge runs on CPUs %s, %s; the session has %s"):format(table.concat(chosen.judge, ","),
-		if chosen.own_cache then "with an L3 cache of its own" else "sharing the L3 cache", table.concat(chosen.session,
-			",")))
+	local cache = ({
+		own = "with an L3 cache of its own",
+		shared = "sharing the L3 cache",
+		unknown = "which may share an L3 cache with the session's",
+	})[chosen.cache]
+	say(("the judge runs on CPUs %s%s, %s; the session has %s"):format(table.concat(chosen.judge, ","),
+		if chosen.mixed then ", cores of more than one speed, since no one kind holds them with a core to spare" else "",
+		cache, table.concat(chosen.session, ",")))
 	return chosen.session, nil
 end
 
@@ -744,6 +819,10 @@ local function main(): number
 			break
 		end
 		local request = json.decode(line)
+		if type(request) == "table" and request.rules == true then
+			print(json.encode({ allow = config.allow, deny = config.deny }))
+			continue
+		end
 		local note = type(request) == "table" and type(request.note) == "string" and request.note or ""
 		local done, answer = host.try(submit, note)
 		if not done then

@@ -142,7 +142,7 @@ void keep_off(std::vector<Rule>& rules, Rule rule, const fs::path& project) {
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code link_ec;
             const fs::path real = fs::canonical(it->path(), link_ec);
-            if (it->path().filename() != part && !link_ec && !beneath(real, project)) {
+            if (it->path().filename() != part && !link_ec && !beneath(real, project) && !beneath(project, real)) {
                 rules.push_back({.path = real.string(), .access = rule.access, .required = false, .inert = rule.inert});
             }
         }
@@ -293,23 +293,20 @@ std::vector<Rule> WallPolicy::agent_rules(const fs::path& tmp) const {
     return rules;
 }
 
-std::vector<Rule> WallPolicy::confined_rules(const fs::path& tmp) const {
+std::vector<Rule> WallPolicy::confined_rules() const {
     std::vector<Rule> rules;
     for (std::vector<Rule> given : {system_rules(), user_rules()}) {
         for (Rule& rule : given) {
             keep_off(rules, std::move(rule), project_);
         }
     }
-    rules.push_back({.path = tmp.string(), .access = Access::Write, .required = true});
     return rules;
 }
 
-Sandbox WallPolicy::confine(const fs::path& tmp, const std::optional<fs::path>& copies) const {
+Sandbox WallPolicy::confine(const fs::path& tmp, const fs::path& copies) const {
     check();
     std::vector<Rule> rules = agent_rules(tmp);
-    if (copies) {
-        rules.push_back({.path = copies->string(), .access = Access::Write, .required = true});
-    }
+    rules.push_back({.path = copies.string(), .access = Access::Write, .required = true});
     try {
         return Sandbox::confine(rules, unix_sockets_);
     } catch (const SandboxError& error) {

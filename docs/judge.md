@@ -15,7 +15,7 @@ A **kit** is the judge's half of the project, a directory with up to four files:
 |---|---|
 | `run` | required, executable. Runs in a fresh copy of the built candidate and is timed by hx from outside; it exits 0 when it worked. `HX_JUDGE_SEED` holds a number that is new for each pair and the same for both of its runs, so a run that makes its inputs from it meets inputs no submission was written for |
 | `build` | optional, executable. Runs once per candidate before any run, untimed, at the same path the runs use, so a build that records where it is still runs |
-| `check` | optional, executable. Runs as `check DIR` after each run, in the kit's directory, with the run's `HX_JUDGE_SEED`, where `DIR/.judge/stdout` is what the run printed. A candidate run beside the champion is checked as `check DIR REF`, where `REF` is the champion's run of the same pair, so a check can hold the candidate to the champion's output and needs no answers of its own. Links in `DIR` and `REF` are removed first, so the run cannot point the check at the kit, and the check does not start in `DIR`, so a module or file the candidate left there is not taken for the check's own. It exits 0 when the output is right. A number on its last line is the score: positive, and higher is better; without one, the measure is the run's time. What it prints when it fails goes to the model, unless `blind` is on |
+| `check` | optional, executable. Runs as `check DIR` after each run, in the kit's directory, with the run's `HX_JUDGE_SEED`, where `DIR/.judge/stdout` is what the run printed. A candidate run beside the champion is checked as `check DIR REF`, where `REF` is the champion's run of the same pair, so a check can hold the candidate to the champion's output and needs no answers of its own. The starting point, a first champion and the champion's run of each pair are checked with `DIR` alone, so a check that compares must pass a run it has nothing to compare with, and score it the same way: one that scores a candidate's run and not the champion's, or the other way round, makes the trial `invalid`, since the output a candidate leaves can do that, and the verdict says which side had no score. Links in `DIR` and `REF` are removed first, so the run cannot point the check at the kit, and the check does not start in `DIR`, so a module or file the candidate left there is not taken for the check's own. It exits 0 when the output is right. A number on its last line is the score: positive, and higher is better; without one, the measure is the run's time. What it prints when it fails goes to the model, unless `blind` is on |
 | `kit.json` | optional: `{"runs": 5, "margin": 0.02, "timeout": 600, "blind": false}`: pairs per round (1 suits a score that does not vary), the smallest relative gain that counts, the seconds one build, run or check may take, and whether the model hears verdicts without numbers and without the candidate's or the check's words, so that it cannot fit what the kit holds back by reading them. `allow` and `deny`, lists of path patterns, limit what a submission may change, as the first step below says. `cpus`, a whole number, gives the judge CPUs of its own, as the paragraph after the steps says. An unknown key or a wrong type stops hx before the model is asked anything |
 
 The model gets one more function, `submit(note?)`, and a paragraph in its prompt that says how judging works.
@@ -27,8 +27,10 @@ does not pass, the first submission that does is. Each submission then goes thro
    path the patch changes must match one of its patterns, and with `deny`, none may match one of its; otherwise the
    trial is `invalid` and nothing is built, and the verdict names the paths, blind or not, since they are the
    model's own. A pattern is relative to the project: `src/` is everything under `src`, `*` and `?` match within a
-   name, `**` matches any number of directories, and a pattern with no `/`, other than `**`, matches only at the
-   top. The rules judge the patch: what git does not record, such as an empty directory, is built as it is, and a
+   name, `**`, alone between slashes, matches any number of directories, and a pattern with no `/` matches a name
+   at any depth, as in `.gitignore`: `*.log` is every log file. Every file counts, ones git ignores too, so build
+   output left in the project must match the rules as well. The model is told the patterns. The rules judge the
+   patch: what git does not record, such as an empty directory, is built as it is, and a
    run can still change any file in its copy, so a check should not trust a file in `DIR` that the candidate could
    have written.
 2. **Built**, by the kit's `build`, if there is one. A build that fails is `broken`.
@@ -47,12 +49,17 @@ stay out of the measure.
 
 With `cpus` in `kit.json`, the judge runs on CPUs of its own: at least that many, rounded up to whole cores so
 that no hyperthread is shared, taken from the highest-numbered end, with at least one core left for the session.
+On a machine with cores of more than one speed, told apart by `cpu_capacity` or else `cpuinfo_max_freq` in
+`/sys/devices/system/cpu`, a core less than 0.9 times as fast as the next faster one starting another kind, the
+judge's cores all come from the fastest kind that holds them with a core to spare, so that a run is timed on one
+kind of core; only when none does are kinds mixed, and the judge says so.
 When the machine has more than one L3 cache, as a multi-chiplet or multi-socket one does, the session also keeps off
 every CPU that shares an L3 cache with the judge's, as long as that leaves it one; those CPUs go unused. hx pins
 itself, and everything it starts, to the rest, and neither side can change its CPUs again: a request for others
 is answered yes and changes nothing, so `taskset` and thread pinning still run. A candidate cannot reach for more
 cores than the champion had, and the session's own work stays out of the timing. The judge says which CPUs it
-holds, and whether its L3 cache is its own. What the two sides still share is memory bandwidth and, on one socket,
+holds, and whether its L3 cache is its own; when a CPU's L3 cache cannot be read, it says the two may share one.
+What the two sides still share is memory bandwidth and, on one socket,
 the power budget; partitioning those takes root (resctrl). A kit that asks for more than the machine can spare
 stops hx before the model is asked anything. Then agents may start
 while a verdict is owed, and only agents that work in the project hold up a note: one given `copy = true` works

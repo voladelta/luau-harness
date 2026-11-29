@@ -48,19 +48,26 @@ the agents' steps, which is what keeps a long job inside its context.
   so it carries another's change along rather than undoing it. Commands and `host.write` are not checked: two
   agents that run a formatter over the same file still overwrite each other.
 - **Working apart.** `{ name = "x", task = "...", copy = true }` gives the task a fresh copy of the project,
-  `NAME-N` in the session's `host.copies` (`~/.cache/hx/copies/PROJECT-XXXXXX`, or `$TMPDIR/copies` when there
-  is no cache directory to write), made as it starts: the files as they stand, build outputs and all, without
-  any `.git` and without `.hx/log`. The copy is on disk, not in `/tmp`, and made with `cp --reflink=auto`, so on
+  `NAME-N` in the session's `host.copies` (`~/.cache/hx/copies/PROJECT-XXXXXX`, or `$TMPDIR/hx-copies-XXXXXX`
+  when there is no cache directory to write), made as it starts: the files as they stand, build outputs and all,
+  without the project's `.git`, any nested one, or `.hx/log`. In their place the copy holds an empty git
+  repository, so that tools that read `.gitignore`, `rg` and `git ls-files` among them, see the project's rules;
+  the patch is made apart from it. The copy is on disk, not in `/tmp`, and made with `cp --reflink=auto`, so on
   btrfs or XFS it takes no time and no space until a file changes. The agent runs there behind a narrower wall,
-  `host.spawn` with a `cwd`: the project is out of its reach, to read or write, so a tool set up before the copy
-  that still points at the project, a build directory, a virtualenv's scripts or an editable install, fails with
-  Permission denied rather than quietly running the lead's code; `M.agent_copy_prompt` tells it so. Its report
-  ends with its change as a patch, `NAME-N.patch` beside the copy, against the copy as it was made; the lead takes
-  it with `git apply` or leaves it, so agents can try ideas that compete or write the same files. What git ignores
-  and `.hx` stay out of the patch, and the report names each such file the agent changed. The copy is then removed,
-  and each task starts from a fresh one, so work sent back finds the agent's last change only if the lead took it.
-  The first copy of a session hashes the project; later ones reuse what it learned and hash only what changed. The
-  copies go when `hx` ends, killed or not, and a later session clears any that a machine that went down left.
+  `host.spawn` with a `cwd`, with a `$TMPDIR` of its own: the project is out of its reach, to read or write, so a
+  tool set up before the copy that still points at the project, a build directory, a virtualenv's scripts or an
+  editable install, fails with Permission denied rather than quietly running the lead's code;
+  `M.agent_copy_prompt` tells it so. Its report ends with its change as a patch, `NAME-N.patch` beside the copy,
+  against the copy as it was made; the lead takes it with `git apply` or leaves it, so agents can try ideas that
+  compete or write the same files. What git ignores and `.hx` stay out of the patch, unless git tracks the file
+  anyway, and the report names each file the agent changed that the patch leaves out. The copy is then removed,
+  and each task starts from a fresh copy of the project as it then stands, so work sent back finds the agent's last
+  change only if the lead applied it, and `write` refuses to overwrite a file the new copy holds changed until the
+  agent reads it again. An agent works in a copy, or in
+  the project, as its first task set, for good: a task that asks for the other way is refused, since its
+  conversation is about the place it worked. The first copy of a session hashes the project; later ones reuse
+  what it learned and hash only what changed. The copies go when `hx` ends, killed or not, and a later session
+  clears any that a machine that went down left.
 - **The report.** Under its `[agent NAME: done in N s]` line a report names the files the agent wrote with
   `write` and `edit`, up to `M.agent_wrote_listed` (20), and, when the project has `.hx/`, the file its whole
   conversation is saved in. The lead reads that file when a report leaves out what it needs, rather than

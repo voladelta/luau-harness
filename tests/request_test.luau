@@ -82,7 +82,7 @@ answers = { { 503, "busy" }, interaction("completed", { output }) }
 check("a busy endpoint is asked again", #loop.request("s", hi()).steps, 1)
 
 local compact_talk = loop.Conversation.new()
-compact_talk:say("start")
+compact_talk:say(string.rep("an early turn ", 100))
 answers = {
 	interaction("completed", {
 		'{"type":"model_output","content":[{"type":"text","text":"part "},{"type":"text","text":"one"},{"type":"text","text":""}]}',
@@ -95,7 +95,44 @@ check("multi-part model_output joins chunks within a step and steps with a newli
 	compact_talk.steps[1].content[1].text, "part one\npart two\n\n" .. loop.resume_text())
 
 answers = { interaction("requires_continuation", { thought }) }
-check("requires_continuation normalizes to incomplete", loop.request("s", hi()).status, "incomplete")
+check("requires_continuation without a token normalizes to incomplete", loop.request("s", hi()).status, "incomplete")
+
+local function segment(token: string, steps: { string }): { any }
+	local answer = interaction("requires_continuation", steps)
+	answer[2] = answer[2]:gsub("^{", ('{"continuation_token":%q,'):format(token))
+	return answer
+end
+local looking = '{"content":[{"text":"Look","type":"text"}],"type":"model_output"}'
+local ing = '{"content":[{"text":"ing.","type":"text"}],"type":"model_output"}'
+local before = #calls
+answers = { segment("t1", { thought, looking }), segment("t2", { ing }), interaction("requires_action", { call }) }
+reply = loop.request("s", hi())
+check("each segment is asked for", #calls - before, 3)
+check("with the same request and the last token", calls[before + 3].request.continuation_token, "t2")
+calls[before + 3].request.continuation_token = nil
+check("which is the first request again", json.encode(calls[before + 3].request), calls[before + 1].body)
+check("the segments make one reply", reply.status, "requires_action")
+check("text split across segments is one step", #reply.steps, 3)
+check("which reads as one", reply.steps[2].content[1].text .. reply.steps[2].content[2].text, "Looking.")
+local usage = reply.usage :: any
+check("output is summed across segments", usage.total_output_tokens, 21)
+check("and input", usage.total_input_tokens, 300)
+check("while the first segment's input is the context's size", usage.initial_input_tokens, 100)
+
+before = #calls
+answers = {}
+for i = 1, 32 do
+	answers[i] = segment("t" .. i, { thought })
+end
+check("a reply that never ends is cut off", loop.request("s", hi()).status, "incomplete")
+check("after 32 segments", #calls - before, 32)
+
+loop.max_output_tokens = 131072
+answers = { interaction("completed", { output }) }
+loop.request("s", hi())
+check("an output budget is sent when set", json.encode(calls[#calls].request.generation_config),
+	json.encode({ max_output_tokens = 131072 }))
+loop.max_output_tokens = nil
 
 answers = { interaction("requires_continuation", { output }) }
 check("requires_continuation with output normalizes to incomplete", loop.request("s", hi()).status, "incomplete")
