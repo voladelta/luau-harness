@@ -88,7 +88,11 @@ class JudgeChannel {
     ~JudgeChannel() = default;
 
     [[nodiscard]] bool valid() const noexcept { return fd_.valid(); }
-    void close() noexcept { fd_.reset(); }
+    [[nodiscard]] int owed() const noexcept { return owed_; }
+    void close() noexcept {
+        fd_.reset();
+        owed_ = 0;
+    }
 
     int exchange(lua_State* L, double deadline);
 

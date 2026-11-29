@@ -1,6 +1,6 @@
 --!strict
 
-type Config = { runs: number, margin: number, timeout: number, blind: boolean }
+type Config = { runs: number, margin: number, timeout: number, blind: boolean, allow: { string }?, deny: { string }? }
 
 type Measure = { kind: string, value: number }
 
@@ -35,6 +35,43 @@ local own = {
 local defaults: { [string]: number | boolean } = { runs = 5, margin = 0.02, timeout = 600, blind = false }
 local config: Config
 
+local function valid_patterns(key: string, value: any): ({ string }?, string?)
+	if type(value) ~= "table" then
+		return nil, ("kit.json: %s must be a list of path patterns"):format(key)
+	end
+	local n = #value
+	if n == 0 then
+		return nil, ("kit.json: %s must be a non-empty list of path patterns"):format(key)
+	end
+	local count = 0
+	local list: { string } = {}
+	for k, v in value do
+		count += 1
+		if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 or type(v) ~= "string" then
+			return nil, ("kit.json: %s must be a list of path patterns"):format(key)
+		end
+	end
+	if count ~= n then
+		return nil, ("kit.json: %s must be a list of path patterns"):format(key)
+	end
+	for _, pat in ipairs(value) do
+		if pat == "" or pat:sub(1, 1) == "/" or pat:find("\0", 1, true) then
+			return nil, ("kit.json: %s contains an invalid pattern %q"):format(key, pat)
+		end
+		local body = if pat:sub(-1) == "/" then pat:sub(1, -2) else pat
+		if body == "" then
+			return nil, ("kit.json: %s contains an invalid pattern %q"):format(key, pat)
+		end
+		for _, seg in body:split("/") do
+			if seg == "" or seg == "." or seg == ".." then
+				return nil, ("kit.json: %s contains an invalid pattern %q"):format(key, pat)
+			end
+		end
+		table.insert(list, pat)
+	end
+	return list
+end
+
 local function read_config(): (Config?, ...string)
 	local result: { [string]: any } = table.clone(defaults)
 	local text = host.read(kit .. "/kit.json")
@@ -46,13 +83,22 @@ local function read_config(): (Config?, ...string)
 		return nil, "kit.json is not a JSON object" .. (err and ": " .. err or "")
 	end
 	for key, value in given do
-		if defaults[key] == nil then
-			return nil, ("kit.json: unknown key %s; the keys are runs, margin, timeout and blind"):format(tostring(key))
-		end
-		if type(value) ~= type(defaults[key]) then
+		if key == "allow" or key == "deny" then
+			local list, why = valid_patterns(key, value)
+			if not list then
+				return nil, why :: string
+			end
+			result[key] = list
+		elseif defaults[key] == nil then
+			return nil,
+				("kit.json: unknown key %s; the keys are runs, margin, timeout, blind, allow and deny"):format(
+					tostring(key)
+				)
+		elseif type(value) ~= type(defaults[key]) then
 			return nil, ("kit.json: %s must be a %s"):format(key, type(defaults[key]))
+		else
+			result[key] = value
 		end
-		result[key] = value
 	end
 	if result.runs < 1 or result.runs % 1 ~= 0 then
 		return nil, "kit.json: runs must be a whole number, 1 or more"
@@ -61,6 +107,52 @@ local function read_config(): (Config?, ...string)
 		return nil, "kit.json: margin must be 0 or more, and timeout more than 0"
 	end
 	return result :: Config
+end
+
+local function segment_matches(pat: string, seg: string): boolean
+	local regex = "^" .. pat:gsub("([%^%$%(%)%%%.%[%]%+%-])", "%%%1"):gsub("%*", ".*"):gsub("%?", ".") .. "$"
+	return seg:match(regex) ~= nil
+end
+
+local function path_matches(pat: string, path: string): boolean
+	if pat:sub(-1) == "/" then
+		return path:sub(1, #pat) == pat
+	end
+	local pats = pat:split("/")
+	local segs = path:split("/")
+	local memo: { [number]: boolean } = {}
+	local stride = #segs + 2
+	local function step(pi: number, si: number): boolean
+		local key = pi * stride + si
+		local cached = memo[key]
+		if cached ~= nil then
+			return cached
+		end
+		local matched = false
+		if pi > #pats then
+			matched = si > #segs
+		elseif pats[pi] == "**" then
+			if pi == #pats then
+				matched = si <= #segs
+			else
+				matched = step(pi + 1, si) or (si <= #segs and step(pi, si + 1))
+			end
+		elseif si <= #segs and segment_matches(pats[pi], segs[si]) then
+			matched = step(pi + 1, si + 1)
+		end
+		memo[key] = matched
+		return matched
+	end
+	return step(1, 1)
+end
+
+local function matches_any(patterns: { string }, path: string): boolean
+	for _, pat in patterns do
+		if path_matches(pat, path) then
+			return true
+		end
+	end
+	return false
 end
 
 local function say(text: string)
@@ -342,7 +434,31 @@ local function start()
 	record({ trial = 0, verdict = result and "start" or "start fails", why = why, value = result and result.value })
 end
 
-local function judge(entry: Entry, dir: string): (string, ...Measure)
+local function disallowed_paths(to_tree: string): { string }
+	if not config.allow and not config.deny then
+		return {}
+	end
+	local raw = git(("diff --name-only --no-renames -z %s %s"):format(start_tree, to_tree))
+	local bad: { string } = {}
+	for path in raw:gmatch("[^%z]+") do
+		if (config.allow and not matches_any(config.allow, path))
+			or (config.deny and matches_any(config.deny, path))
+		then
+			table.insert(bad, path)
+		end
+	end
+	return bad
+end
+
+local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Measure)
+	local bad = disallowed_paths(to_tree)
+	if #bad > 0 then
+		local shown = table.move(bad, 1, math.min(#bad, 20), 1, {})
+		local more = if #bad > #shown then (" and %d more"):format(#bad - #shown) else ""
+		entry.verdict = "invalid"
+		entry.why = "edits outside permitted files: " .. table.concat(shown, ", ") .. more
+		return if config.blind then "invalid: edits outside permitted files." else "invalid: " .. entry.why
+	end
 	local ok, why = build(dir)
 	if not ok then
 		entry.verdict, entry.why = "broken", why
@@ -398,8 +514,9 @@ local function submit(note: string): string
 	local entry: Entry = { trial = trial, time = os.time(), note = note:sub(1, 2000) }
 	current = { entry = entry, dir = dir }
 	snapshot(dir .. "/src")
-	write_patch(tree(dir .. "/src"), ("trials/%d.patch"):format(trial))
-	local answer, crowned = judge(entry, dir)
+	local cand_tree = tree(dir .. "/src")
+	write_patch(cand_tree, ("trials/%d.patch"):format(trial))
+	local answer, crowned = judge(entry, dir, cand_tree)
 	if crowned then
 		shell(("rm -rf %s/built/.judge && cp %s/trials/%d.patch %s/champion.patch.tmp"):format(quote(dir),
 			quote(state), trial, quote(state)))

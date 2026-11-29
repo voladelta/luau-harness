@@ -374,6 +374,11 @@ int Host::judge(lua_State* L) {
     return host.judge_->exchange(L, host.deadline_);
 }
 
+int Host::judge_owed(lua_State* L) {
+    lua_pushinteger(L, of(L).judge_->owed());
+    return 1;
+}
+
 int Host::spawn(lua_State* L) {
     Host& host = of(L);
     return host.spawn_->spawn(
@@ -475,6 +480,7 @@ void Host::open(lua_State* L) {
         {.name = "env", .func = l_env},
         {.name = "wall_time", .func = l_wall_time},
         {.name = "judge", .func = judge},
+        {.name = "judge_owed", .func = judge_owed},
         {.name = "clip", .func = l_clip},
         {.name = "spawn", .func = spawn},
         {.name = "wait", .func = wait},
