@@ -36,10 +36,6 @@ std::size_t on_body(char* data, std::size_t size, std::size_t count, void* user)
         return 0;
     }
     const std::size_t bytes = size * count;
-    if (bytes > room) {
-        out->too_large = true;
-        return 0;
-    }
     try {
         out->body.append(data, bytes);
     } catch (...) {
@@ -123,7 +119,6 @@ int send(lua_State* L, CURL* curl, const Endpoint& endpoint, double timeout, dou
     curl_off_t retry_after = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &retry_after);
-    curl_easy_reset(curl);
     if (code != CURLE_OK) {
         raise_if_signaled(L);
         if (deadline > 0 && now() >= deadline) {

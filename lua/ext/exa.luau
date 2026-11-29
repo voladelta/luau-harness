@@ -40,7 +40,6 @@ local function call(request: { [string]: unknown }): { [string]: any }
 		label = "exa",
 		what = "exa.deep",
 		sender = "Exa",
-		top_message = true,
 	})
 end
 
