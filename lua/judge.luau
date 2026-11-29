@@ -438,7 +438,13 @@ local function disallowed_paths(to_tree: string): { string }
 	if not config.allow and not config.deny then
 		return {}
 	end
-	local raw = git(("diff --name-only --no-renames -z %s %s"):format(start_tree, to_tree))
+	local list_file = state .. "/changed"
+	git(("diff --name-only --no-renames -z %s %s > %s"):format(start_tree, to_tree, quote(list_file)))
+	local raw, why = host.read(list_file)
+	shell("rm -f " .. quote(list_file))
+	if not raw then
+		error("cannot read changed file list: " .. tostring(why), 0)
+	end
 	local bad: { string } = {}
 	for path in raw:gmatch("[^%z]+") do
 		if (config.allow and not matches_any(config.allow, path))
@@ -578,7 +584,7 @@ end
 local function summary()
 	host.log(host.printable(summary_text()))
 	unlock(state)
-	host.sh(("cd %s && { rm -rf run stdout tmp git index index.lock start; find trials -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +; }")
+	host.sh(("cd %s && { rm -rf run stdout changed tmp git index index.lock start; find trials -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +; }")
 		:format(quote(state)), own)
 end
 
