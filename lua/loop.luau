@@ -1007,6 +1007,7 @@ M.functions = {
 				local replacement = if crlf_file or from_text:find("\r\n", 1, true) ~= nil then crlf(to_text) else to_text
 				if replacement == from_text then
 					replacement = to_text
+					crlf_file = false
 				end
 				local pieces, count = replace(from_text, replacement)
 				if count == 0 and text:find("\r\n", 1, true) and from_text:find("\n", 1, true) then
