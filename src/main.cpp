@@ -108,24 +108,29 @@ std::optional<fs::path> cached_copies() {
     return fs::path(cache) / "hx" / "copies";
 }
 
+hx::UniqueFd hold_dir(const fs::path& dir) {
+    hx::UniqueFd fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!fd.valid() || flock(fd.get(), LOCK_EX | LOCK_NB) != 0) {
+        const std::string why = hx::error_text();
+        remove_tree(dir);
+        throw UsageError(fmt::format("cannot hold {}: {}", dir.string(), why));
+    }
+    return fd;
+}
+
 class SessionDirs {
   public:
     SessionDirs(const fs::path& project, bool quiet) : tmp_(make_dir(temp_base(), "hx")) {
+        held_[0] = hold_dir(tmp_);
         setenv("TMPDIR", tmp_.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
         try {
             if (const std::optional<fs::path> base = cached_copies()) {
                 sweep_unheld(*base);
                 try {
                     copies_ = make_dir(*base, project.filename().string());
-                    held_ = hx::UniqueFd(open(copies_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-                    if (!held_.valid() || flock(held_.get(), LOCK_EX | LOCK_NB) != 0) {
-                        const std::string why = hx::error_text();
-                        remove_tree(copies_);
-                        copies_.clear();
-                        held_.reset();
-                        throw UsageError(fmt::format("cannot hold {}: {}", base->string(), why));
-                    }
+                    held_[1] = hold_dir(copies_);
                 } catch (const UsageError& error) {
+                    copies_.clear();
                     if (!quiet) {
                         fmt::print(stderr,
                                    "hx: note: agents' copies of the project go in the temporary directory, since {}\n",
@@ -147,7 +152,8 @@ class SessionDirs {
     ~SessionDirs() {
         remove_tree(copies_);
         remove_tree(tmp_);
-        held_.reset();
+        held_[1].reset();
+        held_[0].reset();
         if (shutdown(remover_.get(), SHUT_WR) == 0) {
             pollfd gone{.fd = remover_.get(), .events = POLLIN, .revents = 0};
             static_cast<void>(poll(&gone, 1, kRemoverWaitMs));
@@ -206,7 +212,7 @@ class SessionDirs {
 
     fs::path tmp_;
     fs::path copies_;
-    hx::UniqueFd held_;
+    std::array<hx::UniqueFd, 2> held_;
     hx::UniqueFd remover_;
 };
 
