@@ -51,8 +51,9 @@ return M
 Every setting at the top of the loop is a field of `M`, and so are the parts a project may want to replace:
 `M.functions`, `M.tools` (the tools the model is offered: `lua` alone, unless a project adds one the model should
 call directly rather than from code), `M.skill_dirs`, `M.system_prompt`, `M.layout`, `M.request` (one request to
-the model), `M.turn` (replies and tool calls until the model is done), `M.compact`, `M.compact_prompt` and
-`M.resume_prompt`. The loop always calls them through `M`, so a replacement takes effect everywhere. `M.model`
+the model, segments and all), `M.turn` (replies and tool calls until the model is done), `M.compact`,
+`M.compact_prompt`, `M.resume_prompt` and `M.resume_kept_prompt`.
+The loop always calls them through `M`, so a replacement takes effect everywhere. `M.model`
 starts as `host.model`, the model `--model` or `HX_MODEL` chose with its alias resolved. A conversation made with
 `M.Conversation.new(model)` is asked on that model instead, through the same endpoint;
 `M.request(system, steps, model)` takes the model as its last argument, and a replacement has to pass it on.
@@ -60,21 +61,24 @@ starts as `host.model`, the model `--model` or `HX_MODEL` chose with its alias r
 The built-in loop offers two optional hooks for the lead, not subagents:
 
 - `M.before_turn(task)` runs once per accepted task or interactive message, before the first model request. A
-  returned string is appended to that message as context; return `nil` to add nothing.
-- `M.before_finish(reply)` runs when a complete reply without tool calls would end the turn, before it is
-  printed. Return `nil` to accept it, or return a string to send back to the model as a new message. The rejected
-  reply stays in the conversation but is not printed. `M.finish_retries` (2 by default) limits how many such
-  retries a turn gets, within `M.max_replies`. A rejection with no retries left fails the turn and reports the
-  last feedback instead of printing the draft. The hook does not run on interruption, errors, the reply-limit
-  fallback, or end of input.
+  returned string is appended to that message as context; `nil` or an empty string adds nothing, and any other
+  value fails the turn.
+- `M.before_finish(reply, text)` runs when a complete reply without tool calls would end the turn, before it is
+  printed, a reply that asks the user a question included; `text` is what would be printed. Return `nil` to accept
+  it, or a non-empty string to send back; any other value fails the turn. The string goes to the model inside
+  `M.finish_feedback`, a format string with one `%s`, which says the reply was not shown and must be written again
+  in full. The rejected reply stays in the conversation but is not printed. `M.finish_retries` (2 by default)
+  limits how many such retries a turn gets, within `M.max_replies`. A rejection with no retries left fails the
+  turn and reports the last feedback instead of printing the draft. The hook does not run on interruption,
+  errors, the reply-limit fallback, or end of input.
 
 For example, a project can require its checks to pass before accepting the model's final answer:
 
 ```lua
-function M.before_finish(reply)
+function M.before_finish(reply, text)
     local check = host.sh("make check", { timeout = 60 })
     if check.code ~= 0 then
-        return "Run make check, fix the failures, and then report."
+        return "make check fails. Fix the failures, and then report."
     end
     return nil
 end
@@ -149,22 +153,31 @@ as `system_instruction`, the tools as `function` tools, and `HX_EFFORT`, when se
 - **Thinking level.** Unset, each model thinks at its own default, `high` on Neon and Hydrogen and `medium` on
   Carbon and Argon. `M.xhigh` lists the models that have `xhigh`, Neon and Hydrogen; any other gets `high` for it.
 - **No output cap.** `max_output_tokens` caps thinking and answer together and a low cap cuts answers short, so
-  none is sent and each model's own API limit holds (65,536 tokens on Neon and Hydrogen; 32,768 per non-streaming
-  hop on Carbon and Argon).
+  none is sent and the API's own budget holds, 65,536 tokens a reply; `M.max_output_tokens` sets another. Carbon
+  and Argon send a reply in segments of at most 32,768 tokens, and the loop asks for the rest, as below.
 - **No sampling parameters**, and each attempt at a request may take `M.request_seconds` (900): a hard prompt thinks for minutes. One that fails in a passing way is tried up to five times, so a request that times out every time takes that many times as long.
 
 A reply is the steps the API sent, appended to the conversation as they are: a `thought` with its signature, which
 a stateless caller must send back unchanged; `model_output`, the answer; and each `function_call`, which the loop
 answers with a `function_result` whose `result` is the text and any images or documents `see` added. A reply with
-status `incomplete` or `requires_continuation` was cut off and is answered with a request to go on; `failed` or any
-status other than `completed` and `requires_action` raises with the API's message. A reply with nothing but
-thoughts is asked for again. Requests that fail with 408, 409, 429 or 5xx, or get no answer, are tried five times
+status `requires_continuation` and a `continuation_token` has more to come: the loop sends the same request again
+with the token, as the API asks of a stateless caller, and joins the segments into one reply, their steps as sent,
+with the usage summed; text that runs across a break prints as one, without a line break added there. A reply with status `incomplete`, or `requires_continuation`
+without a token or after 32 segments, was cut off; its tool calls do not run, and it is answered with a request to
+go on. `failed` or any status other than `completed` and `requires_action` raises with the API's message. A reply
+with nothing but thoughts is asked for again.
+Requests that fail with 408, 409, 429 or 5xx, or get no answer, are tried five times
 with jittered backoff, respecting `Retry-After` when larger.
 
-Past `M.compact_at` prompt tokens the loop compacts: it asks the model, on a fork of the conversation, for a
-checkpoint (`M.compact_prompt`), and the conversation starts again from that text followed by `M.resume_prompt`
-and, when the model's code has set globals, their names (`M.resume_text`): they outlast the compaction, and the
-checkpoint may not say so. If no summary comes back, the conversation is kept and compacted after a later reply.
+When a reply's prompt passes `M.compact_at` tokens (150,000; for a reply in segments, the first segment's prompt,
+since each later one counts the earlier output again), the loop compacts once that reply's tool calls are
+answered. It keeps the newest turns as they were, as many whole replies with their results as fit in
+`M.compact_keep` (0.3) of the conversation, counted in bytes of JSON, and asks the model, on a fork that holds
+only the older part, for a checkpoint (`M.compact_prompt`). The conversation starts again from that text followed
+by `M.resume_kept_prompt`, or `M.resume_prompt` when nothing was kept, and, when the model's code has set
+globals, their names (`M.resume_text`): they outlast the compaction, and the checkpoint may not say so. Then
+come the kept turns. If no summary comes back, or it is no shorter than what it would replace, the conversation is
+kept and compacted after a later reply.
 
 Caching is Gemini's own implicit kind, and the loop keeps a prefix that only grows: the system prompt is built
 once per run, the tool description never changes, JSON keys are sorted, and the history is only appended to unless earlier files have to be dropped past `M.session_image_bytes`. The

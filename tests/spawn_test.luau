@@ -205,6 +205,15 @@ check("but it cannot write the project", outside, "nil")
 has("refused by the wall", why, "Permission denied")
 check("nor read it", kept, "nil")
 check("and which stays as it was", host.read("kept.txt"), "the project's\n")
+local parent_tmp = host.env("TMPDIR") :: string
+local own_tmp = host.spawn({ cwd = apart }, function()
+	local mine = host.env("TMPDIR") :: string
+	return table.concat({ tostring(mine ~= parent_tmp), tostring(mine:sub(1, #parent_tmp) == parent_tmp),
+		tostring(host.write(mine .. "/scratch", "x")), tostring((host.write(parent_tmp .. "/scratch", "x"))) }, "|")
+end)
+done = wait_all(10)
+check("a child given a cwd has a TMPDIR of its own, inside its parent's, which it writes, and not the rest",
+	done[own_tmp].text, "true|true|true|nil")
 raises("a cwd inside the project", "cwd must be outside the project", host.spawn, { cwd = "." }, function() end)
 raises("a cwd that is not a directory", "is not a directory", host.spawn, { cwd = apart .. "/here.txt" },
 	function() end)

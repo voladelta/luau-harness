@@ -153,7 +153,7 @@ fs::path temp_base() {
     return base;
 }
 
-std::optional<SessionDir> make_copies_dir(const fs::path& project) {
+std::optional<fs::path> cached_copies() {
     std::string cache = hx::env_or("XDG_CACHE_HOME");
     if (!cache.starts_with('/')) {
         const std::string home = hx::env_or("HOME");
@@ -162,13 +162,22 @@ std::optional<SessionDir> make_copies_dir(const fs::path& project) {
         }
         cache = home + "/.cache";
     }
-    const fs::path base = fs::path(cache) / "hx" / "copies";
-    sweep_unheld(base);
-    try {
-        return std::optional<SessionDir>(std::in_place, base, project.filename().string());
-    } catch (const UsageError&) {
-        return std::nullopt;
+    return fs::path(cache) / "hx" / "copies";
+}
+
+SessionDir make_copies_dir(const fs::path& project, bool quiet) {
+    if (const std::optional<fs::path> base = cached_copies()) {
+        sweep_unheld(*base);
+        try {
+            return {*base, project.filename().string()};
+        } catch (const UsageError& error) {
+            if (!quiet) {
+                fmt::print(stderr, "hx: note: agents' copies of the project go in the temporary directory, since {}\n",
+                           error.what());
+            }
+        }
     }
+    return {temp_base(), "hx-copies"};
 }
 
 class CurlGlobal {
@@ -239,7 +248,7 @@ int run(const std::vector<std::string_view>& argv) {
     const hx::WallPolicy policy(project, options.read_paths, options.write_paths, options.unix_sockets);
     const SessionDir tmp(temp_base(), "hx");
     setenv("TMPDIR", tmp.path().c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
-    const std::optional<SessionDir> copies = make_copies_dir(project);
+    const SessionDir copies = make_copies_dir(project, options.quiet);
 
     static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
     if (options.judge) {
@@ -248,9 +257,7 @@ int run(const std::vector<std::string_view>& argv) {
     std::optional<hx::Judge> judge =
         options.judge ? std::optional(spawn_judge(policy, options, *options.judge, project, tmp.path())) : std::nullopt;
     const CurlGlobal curl;
-    const hx::Sandbox sandbox = options.sandbox
-                                    ? policy.confine(tmp.path(), copies ? std::optional(copies->path()) : std::nullopt)
-                                    : hx::Sandbox::none();
+    const hx::Sandbox sandbox = options.sandbox ? policy.confine(tmp.path(), copies.path()) : hx::Sandbox::none();
     if (sandbox.confined() && !sandbox.blocks_unix_sockets()) {
         fmt::print(stderr,
                    "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from connecting to unix sockets "
@@ -259,9 +266,9 @@ int run(const std::vector<std::string_view>& argv) {
     }
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     config.system_rules = policy.system_rules();
-    config.confined_rules = policy.confined_rules(tmp.path());
+    config.confined_rules = policy.confined_rules();
     config.project = project;
-    config.copies = copies ? copies->path() : tmp.path() / "copies";
+    config.copies = copies.path();
     if (judge) {
         config.judge = judge->share_channel();
         config.judge_pinned = judge->pinned();

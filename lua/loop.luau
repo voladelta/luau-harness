@@ -12,12 +12,13 @@ type Step = {
 	is_error: boolean?,
 }
 type Usage = {
+	initial_input_tokens: number?,
 	total_input_tokens: number?,
 	total_cached_tokens: number?,
 	total_output_tokens: number?,
 	total_thought_tokens: number?,
 }
-type Reply = { steps: { Step }, status: string, usage: Usage? }
+type Reply = { steps: { Step }, status: string, usage: Usage?, continuation: string? }
 type Function = { name: string, usage: string, run: (...any) -> ...any, lead: boolean? }
 type Schema = { type: string?, properties: { [string]: any }?, required: { string }? }
 type Tool = {
@@ -34,11 +35,15 @@ M.model = host.model
 M.max_replies = 200
 M.finish_retries = 2
 M.before_turn = nil :: ((string) -> string?)?
-M.before_finish = nil :: ((Reply) -> string?)?
+M.before_finish = nil :: ((Reply, string) -> string?)?
+M.finish_feedback = "Your last reply was not shown to the user: a check this project runs on a final reply "
+	.. "sent it back, saying:\n\n%s\n\nDeal with that, then write your final reply again in full, since the user "
+	.. "has seen none of the last one."
 M.compact_at = 150000
 M.output_limit = 30000
 M.call_seconds = 600
 M.request_seconds = 900
+M.max_output_tokens = nil :: number?
 M.effort = host.env("HX_EFFORT")
 M.repeat_reminders = { 3, 5, 8 }
 
@@ -1316,6 +1321,8 @@ local function count_usage(reply: Reply, model: string)
 	usage.output += (counts.total_output_tokens or 0) + (counts.total_thought_tokens or 0)
 end
 
+local carries_on: { [Step]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+
 local function text_of(steps: { Step }): string
 	local chunks = {}
 	for _, step in steps do
@@ -1326,7 +1333,9 @@ local function text_of(steps: { Step }): string
 					table.insert(parts, part.text)
 				end
 			end
-			if #parts > 0 then
+			if #parts > 0 and carries_on[step] and #chunks > 0 then
+				chunks[#chunks] ..= table.concat(parts)
+			elseif #parts > 0 then
 				table.insert(chunks, table.concat(parts))
 			end
 		end
@@ -1400,27 +1409,25 @@ local function read_reply(text: string): Reply
 		local detail = detail_of(first) or detail_of(answer.error) or non_empty(answer.message)
 		error(("the model request failed (%s): %s"):format(tostring(status), detail or "unknown error"), 0)
 	end
-	return { steps = answer.steps, status = status, usage = type(answer.usage) == "table" and answer.usage or nil }
+	local token = answer.continuation_token
+	return {
+		steps = answer.steps,
+		status = status,
+		usage = type(answer.usage) == "table" and answer.usage or nil,
+		continuation = if answer.status == "requires_continuation" and type(token) == "string" and token ~= ""
+			then token
+			else nil,
+	}
 end
 
-function M.request(system: string, steps: { Step }, model: string?): Reply
-	local name = model or M.model
-	local level = if M.effort == "xhigh" and not M.xhigh[name] then "high" else M.effort
-	local body = json.encode({
-		model = name,
-		store = false,
-		system_instruction = system,
-		generation_config = level and { thinking_level = level },
-		input = steps,
-		tools = tool_specs(),
-	})
+local function post(body: string, model: string): Reply
 	local attempts = 5
 	for attempt = 1, attempts do
 		local status, text, retry_after = host.post("session", body, { timeout = M.request_seconds })
 		if status == 200 then
 			local reply = read_reply(text)
-			count_usage(reply, name)
-			if has_content(reply) then
+			count_usage(reply, model)
+			if reply.continuation or has_content(reply) then
 				return reply
 			end
 			status, text = "empty reply", "the model sent a reply with nothing in it"
@@ -1437,7 +1444,105 @@ function M.request(system: string, steps: { Step }, model: string?): Reply
 	error("unreachable")
 end
 
+local most_segments = 32
+
+local function said_at_end(steps: { Step }, last: boolean): Step?
+	local from, to, by = 1, #steps, 1
+	if last then
+		from, to, by = #steps, 1, -1
+	end
+	for i = from, to, by do
+		if steps[i].type ~= "thought" then
+			return steps[i]
+		end
+	end
+	return nil
+end
+
+local function continued(reply: Reply, segment: Reply)
+	local before, after = said_at_end(reply.steps, true), said_at_end(segment.steps, false)
+	if before and after and before.type == "model_output" and after.type == "model_output" then
+		carries_on[after] = true
+	end
+	table.move(segment.steps, 1, #segment.steps, #reply.steps + 1, reply.steps)
+	local sum: Usage, more: Usage = reply.usage or {}, segment.usage or {}
+	reply.usage = {
+		initial_input_tokens = sum.initial_input_tokens,
+		total_input_tokens = (sum.total_input_tokens or 0) + (more.total_input_tokens or 0),
+		total_cached_tokens = (sum.total_cached_tokens or 0) + (more.total_cached_tokens or 0),
+		total_output_tokens = (sum.total_output_tokens or 0) + (more.total_output_tokens or 0),
+		total_thought_tokens = (sum.total_thought_tokens or 0) + (more.total_thought_tokens or 0),
+	}
+	reply.status, reply.continuation = segment.status, segment.continuation
+end
+
+function M.request(system: string, steps: { Step }, model: string?): Reply
+	local name = model or M.model
+	local level = if M.effort == "xhigh" and not M.xhigh[name] then "high" else M.effort
+	local config = if level or M.max_output_tokens
+		then { thinking_level = level, max_output_tokens = M.max_output_tokens }
+		else nil
+	local request: { [string]: any } = {
+		model = name,
+		store = false,
+		system_instruction = system,
+		generation_config = config,
+		input = steps,
+		tools = tool_specs(),
+	}
+	local reply = post(json.encode(request), name)
+	local usage: Usage = reply.usage or {}
+	usage.initial_input_tokens = usage.initial_input_tokens or usage.total_input_tokens
+	reply.usage = usage
+	for _ = 2, most_segments do
+		local token = reply.continuation
+		if not token then
+			break
+		end
+		request.continuation_token = token
+		continued(reply, post(json.encode(request), name))
+	end
+	if reply.continuation then
+		reply.status, reply.continuation = "incomplete", nil
+	end
+	return reply
+end
+
 local started_on = os.date("%Y-%m-%d")
+
+local kit_rules: string? = nil
+
+local function judged_paths(): string
+	if kit_rules then
+		return kit_rules
+	end
+	local asked, lines = pcall(host.judge, json.encode({ rules = true }))
+	local rules = if asked and #lines == 1 then json.decode(lines[1]) else nil
+	if type(rules) ~= "table" then
+		return ""
+	end
+	local function listed(patterns: { string }): string
+		local shown = {}
+		for _, pattern in patterns do
+			table.insert(shown, "`" .. pattern .. "`")
+		end
+		return table.concat(shown, ", ")
+	end
+	local limits = {}
+	if type(rules.allow) == "table" then
+		table.insert(limits, "only paths that match " .. listed(rules.allow))
+	end
+	if type(rules.deny) == "table" then
+		table.insert(limits, "no path that matches " .. listed(rules.deny))
+	end
+	local text = if #limits == 0
+		then ""
+		else " A submission may change " .. table.concat(limits, ", and ") .. "; a pattern without a slash matches "
+			.. "a name at any depth, and ** spans directories. Every file in the project counts, ones git ignores "
+			.. "too, so keep build and test output in $TMPDIR, or delete it before you submit."
+	kit_rules = text
+	return text
+end
 
 function M.system_prompt(): string
 	local ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0
@@ -1504,6 +1609,7 @@ function M.system_prompt(): string
 			.. "next idea, unless you mean to build on this one. Work that was never submitted does not count, so do "
 			.. "not finish without a verdict on your best change. Keep going while you have ideas with a real chance, "
 			.. "then report each verdict and what the champion holds."
+			.. judged_paths()
 			.. (if host.judge_pinned
 				then " The judge has CPUs of its own, so agents given copy = true can try ideas while you submit and "
 					.. "while it measures; their patches still go to it one at a time."
@@ -1718,15 +1824,18 @@ function Conversation.abandon(self: Conversation, reason: string)
 	end
 end
 
-function Conversation.restart(self: Conversation, text: string)
+function Conversation.restart(self: Conversation, text: string, tail: { Step }?)
 	expect(self, "restart", "idle", "ready")
 	table.clear(self.steps)
 	self:say(text)
+	if tail then
+		table.move(tail, 1, #tail, 2, self.steps)
+	end
 end
 
-function Conversation.fork(self: Conversation): Conversation
+function Conversation.fork(self: Conversation, upto: number?): Conversation
 	local copy = Conversation.new(self.model)
-	copy.steps = table.clone(self.steps)
+	copy.steps = table.move(self.steps, 1, upto or #self.steps, 1, {})
 	local last = copy.steps[#copy.steps]
 	if last and last.type == "user_input" then
 		copy.steps[#copy.steps] = { type = "user_input", content = table.clone(last.content :: { Part }) }
@@ -1808,10 +1917,15 @@ M.compact_prompt = table.concat({
 
 M.resume_prompt = "Earlier turns were replaced by the checkpoint above, written by you. Treat it as established "
 	.. "and continue the work from it directly, without restating or acknowledging it."
+M.resume_kept_prompt = "Earlier turns were replaced by the checkpoint above, written by you; the newest turns follow "
+	.. "it as they were. Treat the checkpoint as established and continue the work from the last turn, without "
+	.. "restating or acknowledging it."
+M.compact_keep = 0.3
 M.globals_listed = 40
 M.link_hops = 40
 
-function M.resume_text(): string
+function M.resume_text(kept: boolean?): string
+	local prompt = if kept then M.resume_kept_prompt else M.resume_prompt
 	local names = {}
 	for name in pairs(scratch :: { [any]: any }) do
 		if type(name) == "string" and name ~= "print" then
@@ -1819,19 +1933,42 @@ function M.resume_text(): string
 		end
 	end
 	if #names == 0 then
-		return M.resume_prompt
+		return prompt
 	end
 	table.sort(names)
 	local listed = table.move(names, 1, math.min(#names, M.globals_listed), 1, {})
 	local more = if #names > #listed then (" and %d more"):format(#names - #listed) else ""
 	return ("%s The globals your Luau code set before the checkpoint are still set: %s%s. The checkpoint may not "
-		.. "say what is in them, so look at one before you rely on it."):format(M.resume_prompt,
+		.. "say what is in them, so look at one before you rely on it."):format(prompt,
 		table.concat(listed, ", "), more)
+end
+
+local function said_to_model(step: Step): boolean
+	return step.type == "user_input" or step.type == "function_result"
+end
+
+local function kept_from(steps: { Step }): (number?, number)
+	local sizes, total = {}, 0
+	for i, step in steps do
+		sizes[i] = #json.encode(step)
+		total += sizes[i]
+	end
+	local kept, start: number?, replaced = 0, nil, total
+	for i = #steps, 2, -1 do
+		kept += sizes[i]
+		if kept > total * M.compact_keep then
+			break
+		elseif not said_to_model(steps[i]) and said_to_model(steps[i - 1]) then
+			start, replaced = i, total - kept
+		end
+	end
+	return start, replaced
 end
 
 function M.compact(system: string, talk: Conversation)
 	progress("  compacting the conversation")
-	local asking = talk:fork()
+	local start, replaced = kept_from(talk.steps)
+	local asking = talk:fork(if start then start - 1 else nil)
 	asking:say(M.compact_prompt)
 	local ok, reply = pcall(ask, system, asking)
 	if not ok then
@@ -1843,7 +1980,12 @@ function M.compact(system: string, talk: Conversation)
 		progress("  no summary came back; keeping the conversation as it is")
 		return
 	end
-	talk:restart(summary .. "\n\n" .. M.resume_text())
+	local text = summary .. "\n\n" .. M.resume_text(start ~= nil)
+	if #text >= replaced then
+		progress("  the summary is no shorter than what it would replace; keeping the conversation as it is")
+		return
+	end
+	talk:restart(text, if start then table.move(talk.steps, start, #talk.steps, 1, {}) else nil)
 end
 
 function M.repeat_reminder(call: string, count: number, first: boolean): string
@@ -1905,7 +2047,7 @@ local function turn(system: string, talk: Conversation)
 				reminded = M.repeat_reminders[due]
 				talk:say(M.repeat_reminder(worst.call, worst.count, due == 1))
 			end
-			if ((reply.usage or {}).total_input_tokens or 0) > M.compact_at then
+			if reply.usage and (reply.usage.initial_input_tokens or 0) > M.compact_at then
 				M.compact(system, talk)
 			end
 		elseif cut_off then
@@ -1921,7 +2063,11 @@ local function turn(system: string, talk: Conversation)
 				talk:say(M.agents_reminder(busy))
 				continue
 			end
-			local feedback = if before_finish then before_finish(reply) else nil
+			local feedback = if before_finish then before_finish(reply, text_of(reply.steps)) else nil
+			if feedback ~= nil and (type(feedback) ~= "string" or feedback == "") then
+				error(("before_finish must return nil or the text to send back, not %s"):format(
+					if feedback == "" then "an empty string" else "a " .. type(feedback)), 0)
+			end
 			if feedback == nil then
 				show_text(reply)
 				return
@@ -1930,7 +2076,7 @@ local function turn(system: string, talk: Conversation)
 				error("before_finish rejected the reply and no retries remain: " .. M.printable(feedback), 0)
 			end
 			retries -= 1
-			talk:say(feedback)
+			talk:say(M.finish_feedback:format(feedback))
 		end
 	end
 	talk:say(("You have used all %d replies this task allows. Do not call any more tools. Write your final "
@@ -2006,7 +2152,9 @@ M.agent_copy_prompt = "# Working in a copy\n\nYou are one of several agents, eac
 	.. "directory is your own copy of the lead's project, made fresh for this task. No one else sees it and you see "
 	.. "no one else's, so build and test as fully as the task needs. The lead's project is out of your reach, to "
 	.. "read or write: change only what your task gives you, here. When you finish, your changes go to the lead as "
-	.. "a patch, which it may take or leave; files git ignores are left out of it, and the report names them. A "
+	.. "a patch, which it may take or leave; files git ignores are left out of it, and the report names them. The "
+	.. "copy holds an empty git repository so that tools read .gitignore; leave it alone, since the patch is made "
+	.. "apart from it. A "
 	.. "tool set up before the copy, such as a build directory, a virtualenv's scripts or an editable install, may "
 	.. "still point at the lead's project and fail with Permission denied: then set it up again here. If the task cannot "
 	.. "be done as given, or needs a change outside it, stop and say so in your report rather than work around it. "
@@ -2021,6 +2169,7 @@ type Agent = {
 	copy: boolean,
 	dir: string?,
 	base: string?,
+	forced: string?,
 	runs: number,
 	id: number?,
 	started: number,
@@ -2081,6 +2230,7 @@ local function agent_named(name: string): Agent
 		copy = false,
 		dir = nil,
 		base = nil,
+		forced = nil,
 		runs = 0,
 		id = nil,
 		started = 0,
@@ -2130,6 +2280,9 @@ end
 
 local function copy_tree(agent: Agent): string
 	copy_git(agent, "add", "--all", "--", ".", ":!.hx")
+	if agent.forced then
+		copy_git(agent, "add", "--all", "--force", "--pathspec-from-file=" .. agent.forced, "--pathspec-file-nul")
+	end
 	return trim(copy_git(agent, "write-tree"))
 end
 
@@ -2150,17 +2303,39 @@ local function make_copy(agent: Agent)
 	local own = if host.list(host.cwd .. "/.hx") then entries(host.cwd .. "/.hx", { log = true }) else nil
 	local made = host.sh(("copy() { cp -a --reflink=auto -- \"$@\" 2>/dev/null || cp -a -- \"$@\"; }; "
 		.. "mkdir -p %s && { [ -d %s/git ] || git init --quiet --bare %s/git; } && { [ -z %s ] || copy %s %s/; } && "
-		.. "%s find %s -mindepth 2 -name .git -prune -exec rm -rf {} + && : > %s.since"):format(quoted(dir),
-		quoted(host.copies), quoted(host.copies), quoted(top), top, quoted(dir),
-		if own then ("mkdir %s/.hx && { [ -z %s ] || copy %s %s/.hx/; } &&"):format(quoted(dir), quoted(own), own,
-			quoted(dir)) else "", quoted(dir), quoted(dir)), { timeout = 600 })
+		.. "%s find %s -mindepth 2 -name .git -prune -exec rm -rf {} + && git init --quiet %s && : > %s.since")
+		:format(quoted(dir), quoted(host.copies), quoted(host.copies), quoted(top), top, quoted(dir),
+			if own then ("mkdir %s/.hx && { [ -z %s ] || copy %s %s/.hx/; } &&"):format(quoted(dir), quoted(own), own,
+				quoted(dir)) else "", quoted(dir), quoted(dir), quoted(dir)), { timeout = 600 })
 	if made.code ~= 0 then
 		error(trim(made.out), 0)
+	end
+	local listed = host.sh({ "git", "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" },
+		{ cwd = host.cwd, timeout = 60, split = true })
+	local forced, tracked_ignored = {}, if listed.code == 0 then listed.out :: string else ""
+	for path in tracked_ignored:gmatch("[^%z]+") do
+		if host.stat(dir .. "/" .. path) then
+			table.insert(forced, path .. "\0")
+		end
+	end
+	agent.forced = if #forced > 0 then dir .. ".forced" else nil
+	if agent.forced then
+		host.write(agent.forced, table.concat(forced))
 	end
 	local seed, index = host.copies .. "/seed.index", ("%s/%s.index"):format(host.copies, agent.name)
 	host.sh({ "cp", "-f", seed, index })
 	agent.base = copy_tree(agent)
 	host.sh({ "cp", "-f", index, seed })
+end
+
+local function moved(seen: { [string]: string }, from: string, to: string): { [string]: string }
+	local rebased: { [string]: string } = {}
+	for path, revision in seen do
+		if path:sub(1, #from + 1) == from .. "/" then
+			rebased[to .. path:sub(#from + 1)] = revision
+		end
+	end
+	return rebased
 end
 
 local function some(names: { string }): string
@@ -2170,7 +2345,7 @@ end
 
 local function left_out(agent: Agent, patched: { string }): { string }
 	local dir = agent.dir :: string
-	local found = host.sh({ "find", ".", "-newer", dir .. ".since", "(", "-type", "f", "-o", "-type", "l", ")",
+	local found = host.sh({ "find", ".", "-cnewer", dir .. ".since", "(", "-type", "f", "-o", "-type", "l", ")",
 		"-print0" }, { cwd = dir, timeout = 600, split = true })
 	local in_patch: { [string]: boolean } = {}
 	for _, file in patched do
@@ -2182,7 +2357,9 @@ local function left_out(agent: Agent, patched: { string }): { string }
 		if in_patch[path] then
 			continue
 		end
-		table.insert(if path:sub(1, 4) == ".hx/" then left else asked, path)
+		if path:sub(1, 5) ~= ".git/" then
+			table.insert(if path:sub(1, 4) == ".hx/" then left else asked, path)
+		end
 	end
 	if #asked > 0 then
 		local ignored = git_in(agent, { "check-ignore", "-z", "--stdin" }, table.concat(asked, "\0") .. "\0")
@@ -2217,8 +2394,9 @@ local function take_patch(agent: Agent): string
 		table.insert(lines, ("[left out of the patch, since git ignores them or they are hx's own: %s]"):format(
 			some(left)))
 	end
-	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s %s.since"):format(quoted(dir), quoted(dir), quoted(dir)))
-	agent.dir, agent.base = nil, nil
+	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s %s.since %s.forced"):format(quoted(dir), quoted(dir), quoted(dir),
+		quoted(dir)))
+	agent.dir, agent.base, agent.forced = nil, nil, nil
 	return table.concat(lines, "\n")
 end
 
@@ -2227,7 +2405,8 @@ local function work(agent: Agent, shared_system: string?): string
 	local system = shared_system or agent_system(true)
 	live.agent = { name = agent.name, run = agent.runs, copy = agent.copy }
 	live.usage = {}
-	live.seen, live.wrote, live.shared_since = agent.seen, {}, if agent.copy then nil else file_clock()
+	live.seen = if agent.copy then moved(agent.seen, "", host.cwd) else agent.seen
+	live.wrote, live.shared_since = {}, if agent.copy then nil else file_clock()
 	agent.talk.model = agent_model()
 	agent.talk:say(agent.task)
 	local ok, err = host.timed(M.agent_seconds, M.turn, system, agent.talk)
@@ -2289,7 +2468,7 @@ end
 
 local function finish(agent: Agent, returned: boolean, text: string)
 	agent.state, agent.id = "idle", nil
-	local change: string? = nil
+	local change: string?, copied = nil, agent.dir
 	if agent.copy then
 		local taken, patch = pcall(take_patch, agent)
 		change = if taken then patch
@@ -2329,7 +2508,8 @@ local function finish(agent: Agent, returned: boolean, text: string)
 		save(done.system, done.steps, sub_log(agent.talk))
 	end
 	agent.talk.steps = done.steps
-	agent.seen = if type(done.seen) == "table" then done.seen else {}
+	local seen = if type(done.seen) == "table" then done.seen else {}
+	agent.seen = if copied then moved(seen, copied, "") else seen
 	for _, count in done.usage do
 		local mine = count_of(count.model)
 		mine.replies += count.replies
@@ -2352,7 +2532,7 @@ local function finish(agent: Agent, returned: boolean, text: string)
 		if words ~= "" then words else "(it said nothing)")
 end
 
-local function checked_tasks(tasks: any): { { name: string, task: string?, stop: boolean?, copy: boolean } }
+local function checked_tasks(tasks: any): { { name: string, task: string?, stop: boolean?, copy: boolean? } }
 	check("agents", tasks, 1, "tasks", "table", true)
 	if not tasks then
 		return {}
@@ -2389,6 +2569,10 @@ local function checked_tasks(tasks: any): { { name: string, task: string?, stop:
 		local busy = false
 		for _, agent in fleet.agents do
 			busy = busy or agent.name == name and agent.state ~= "idle"
+			if agent.name == name and agent.runs > 0 and item.copy ~= nil and item.copy ~= agent.copy then
+				error(("agents: %s works %s, as its first task set; an agent keeps that, so give the other way of "
+					.. "working to a new name"):format(name, if agent.copy then "in a copy" else "in the project"), 0)
+			end
 		end
 		if busy and not stop then
 			error(("agents: %s is still at work on its last task. Wait for its report, with agents() and no "
@@ -2396,7 +2580,7 @@ local function checked_tasks(tasks: any): { { name: string, task: string?, stop:
 		elseif stop and not busy then
 			error(("agents: %s is not at work, so there is nothing to stop"):format(name), 0)
 		end
-		table.insert(sends, { name = name, task = task, stop = stop, copy = item.copy == true })
+		table.insert(sends, { name = name, task = task, stop = stop, copy = item.copy })
 	end
 	return sends
 end
@@ -2410,7 +2594,9 @@ table.insert(M.functions, {
 		.. "conversation: its task has to say all it needs, the files to change, what to leave alone and how to "
 		.. "check the work. Agents at work together must not write the same files. With copy = true in a task, its "
 		.. "agent works alone in a fresh copy of the project, and its report gives its changes as a patch you take "
-		.. "with git apply or leave: for ideas that compete, or that would write the same files. A task for a name that already "
+		.. "with git apply or leave: for ideas that compete, or that would write the same files. The copy goes when "
+		.. "it reports, and the agent's next task starts from a fresh copy of the project as it then is, so apply a "
+		.. "patch before you send work on it back; an agent keeps working in a copy, or not, as its first task set. A task for a name that already "
 		.. "has an agent goes to that agent as your next message to it, with all it did still in its "
 		.. "conversation: that is how work goes back to be fixed. The call returns after a few minutes at most, "
 		.. "with the reports so far and the names of the agents still at work; agents() with no tasks waits for "
@@ -2435,7 +2621,8 @@ table.insert(M.functions, {
 			local agent = agent_named(send.name)
 			local waiting = table.find(fleet.waiting, agent)
 			if send.task then
-				agent.task, agent.copy, agent.state, agent.report = send.task, send.copy, "waiting", nil
+				agent.task, agent.state, agent.report = send.task, "waiting", nil
+				agent.copy = if agent.runs == 0 then send.copy == true else agent.copy
 				agent.runs += 1
 				table.insert(fleet.waiting, agent)
 			elseif waiting then
@@ -2614,8 +2801,11 @@ end
 local function lead_turn(system: string, talk: Conversation, task: string)
 	local before_turn = M.before_turn
 	local context = if before_turn then before_turn(task) else nil
+	if context ~= nil and type(context) ~= "string" then
+		error(("before_turn must return nil or text to add, not a %s"):format(type(context)), 0)
+	end
 	talk:say(task)
-	if context ~= nil then
+	if context and context ~= "" then
 		talk:say(context)
 	end
 	M.turn(system, talk)

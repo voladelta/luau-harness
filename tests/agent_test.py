@@ -542,8 +542,8 @@ end
 
     def test_before_finish_sends_feedback_without_printing_the_rejected_reply(self):
         self.overlay("""
-function M.before_finish(reply)
-    if reply.steps[1].content[1].text == "draft" then
+function M.before_finish(reply, words)
+    if reply.steps[1].content[1].text == "draft" and words == "draft" then
         return "Run the checks before reporting."
     end
 end
@@ -552,8 +552,28 @@ end
         self.assertEqual((done.returncode, done.stdout), (0, "checked\n"), done.stderr)
         self.assertEqual([request["input"] for request in self.model.requests], [
             [said("go")],
-            [said("go"), text("draft"), said("Run the checks before reporting.")],
+            [said("go"), text("draft"), said(
+                "Your last reply was not shown to the user: a check this project runs on a final reply sent it back, "
+                "saying:\n\nRun the checks before reporting.\n\nDeal with that, then write your final reply again "
+                "in full, since the user has seen none of the last one.")],
         ])
+
+    def test_stage_hooks_must_return_nil_or_text(self):
+        for hook, body, message in [
+            ("before_finish", "return false", "before_finish must return nil or the text to send back, not a boolean"),
+            ("before_finish", 'return ""', "before_finish must return nil or the text to send back, not an empty string"),
+            ("before_turn", "return 5", "before_turn must return nil or text to add, not a number"),
+        ]:
+            with self.subTest(hook=hook, body=body):
+                self.overlay(f"function M.{hook}() {body} end")
+                done = self.run_hx("go", script=[say("draft")])
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn(message, done.stderr)
+                self.assertEqual(done.stdout, "")
+        self.overlay('function M.before_turn() return "" end')
+        done = self.run_hx("go", script=[say("fine")])
+        self.assertEqual((done.returncode, done.stdout), (0, "fine\n"), done.stderr)
+        self.assertEqual(self.model.requests[-1]["input"], [said("go")])
 
     def test_before_finish_cannot_retry_past_its_cap(self):
         self.overlay("""
@@ -679,7 +699,8 @@ end
         self.model.answer = agent_answers({
             "change it": [call("bash", {"command": f"pwd; echo new > src.txt; echo add > added.txt; mkdir build; "
                                                    f"echo junk > build/out; echo no > {lead_file} || echo refused; "
-                                                   f"cat {lead_file} || echo unreadable"}, "x1"),
+                                                   f"cat {lead_file} || echo unreadable; echo git lists:; "
+                                                   f"git ls-files --others --exclude-standard"}, "x1"),
                           say("changed")],
         })
         apply = ('local patch = host.copies .. "/x-1.patch"; local before = host.read("src.txt"); '
@@ -708,6 +729,9 @@ end
         self.assertIn("Permission denied", ran)
         self.assertIn("refused", ran)
         self.assertIn("unreadable", ran)
+        listed = ran.split("git lists:")[1]
+        self.assertIn("added.txt", listed)
+        self.assertNotIn("build/out", listed)
         self.assertNotRegex(ran, r"(?m)^old$")
         self.assertIn(f"You are a coding agent working in {copy}.", agent[0]["system_instruction"])
         self.assertIn("# Working in a copy", agent[0]["system_instruction"])
@@ -723,20 +747,62 @@ end
             with open(path, "w") as f:
                 f.write(body)
         os.symlink(project, os.path.join(outer, "link"))
+        os.symlink(outer, os.path.join(outer, "up"))
         with open(os.path.join(project, "drive.luau"), "w") as f:
             f.write(f"""
 local apart = host.env("TMPDIR") .. "/apart"
 host.sh({{ "mkdir", "-p", apart }})
 host.spawn({{ cwd = apart }}, function()
     return table.concat({{ tostring(host.read("{outer}/beside.txt")), tostring(host.read("{project}/secret.txt")),
-        tostring(host.read("{outer}/link/secret.txt")) }}, "|")
+        tostring(host.read("{outer}/link/secret.txt")), tostring(host.read("{outer}/up/inner/secret.txt")) }}, "|")
 end)
 print(select(3, host.wait(10)))
 """)
         done = subprocess.run([HX, "--ro", outer, "--run", "drive.luau"], cwd=project, env=self.env(),
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout, "beside|nil|nil\n")
+        self.assertEqual(done.stdout, "beside|nil|nil|nil\n")
+
+    def test_a_copy_agent_keeps_its_way_of_working_and_rereads_what_its_new_copy_holds(self):
+        with open(os.path.join(self.project, "src.txt"), "w") as f:
+            f.write("one\n")
+        self.model.answer = agent_answers({
+            "look": [call("read", {"path": "src.txt"}, "x1"), say("read it"),
+                     call("write", {"path": "src.txt", "content": "three\n"}, "x2"), say("tried")],
+        })
+        switch = ('host.write("src.txt", "two\\n"); local _, why = pcall(agents, { { name = "x", task = "again", '
+                  'copy = false } }); return tostring(why)')
+        done = self.run_hx("go", script=[
+            call("lua", {"code": 'return agents({ { name = "x", task = "look", copy = true } })'}, "c1"),
+            call("lua", {"code": switch}, "c2"),
+            call("lua", {"code": 'return agents({ { name = "x", task = "write it" } })'}, "c3"),
+            say("ok"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lead = self.tool_results([r for r in self.model.requests if task_of(r) == "go"])
+        self.assertIn("agents: x works in a copy, as its first task set", lead[1])
+        self.assertIn("[it changed nothing in its copy that a patch carries]", lead[2])
+        agent = self.tool_results([r for r in self.model.requests if task_of(r) == "look"])
+        self.assertIn("one", agent[0])
+        self.assertIn("write: src.txt has changed since you last read or wrote it", agent[-1])
+        self.assertEqual(read(self.project, "src.txt"), "two\n")
+
+    def test_a_copy_agents_patch_carries_a_file_git_tracks_though_it_is_ignored(self):
+        for name, body in [(".gitignore", "*.cfg\n"), ("app.cfg", "old\n")]:
+            with open(os.path.join(self.project, name), "w") as f:
+                f.write(body)
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        subprocess.run(["git", "add", "-f", ".gitignore", "app.cfg"], cwd=self.project, check=True)
+        self.model.answer = agent_answers({"tune": [call("bash", {"command": "echo new > app.cfg"}, "x1"),
+                                                    say("tuned")]})
+        done = self.run_hx("go", script=[
+            call("lua", {"code": 'return agents({ { name = "x", task = "tune", copy = true } })'}, "c1"),
+            say("ok"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        report = self.tool_results([r for r in self.model.requests if task_of(r) == "go"])[0]
+        self.assertIn("[its change, as a patch to app.cfg: ", report)
+        self.assertNotIn("left out of the patch", report)
 
     def test_copies_left_by_a_session_that_died_are_swept(self):
         copies = os.path.join(self.home, ".cache", "hx", "copies")
@@ -751,6 +817,19 @@ print(select(3, host.wait(10)))
         done = self.run_hx("go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(sorted(os.listdir(copies)), ["fresh", "live"])
+
+    def test_copies_go_in_the_temporary_directory_when_the_cache_cannot_hold_them(self):
+        blocked = os.path.join(self.root, "not-a-directory")
+        open(blocked, "w").close()
+        with open(os.path.join(self.project, "where.luau"), "w") as f:
+            f.write("print(host.copies)\n")
+        done = self.run_hx("--run", "where.luau", XDG_CACHE_HOME=blocked)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("hx: note: agents' copies of the project go in the temporary directory, since cannot create a "
+                      f"directory in {blocked}/hx/copies", done.stderr)
+        self.assertRegex(os.path.basename(done.stdout.strip()), r"^hx-copies-\w{6}$")
+        quiet = self.run_hx("-q", "--run", "where.luau", XDG_CACHE_HOME=blocked)
+        self.assertEqual((quiet.returncode, quiet.stderr), (0, ""))
 
     def test_agents_work_side_by_side_and_report_to_the_lead(self):
         os.makedirs(os.path.join(self.project, ".hx"))
@@ -1046,6 +1125,47 @@ end
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("cut off by the output limit", self.tool_results()[0])
         self.assertFalse(os.path.exists(os.path.join(self.project, "ran.txt")))
+
+    def test_a_reply_that_runs_past_one_segment_is_continued_where_it_stopped(self):
+        thought = {"type": "thought", "signature": "c2ln", "summary": []}
+        status, first = reply([thought, text("Let me lo")], status="requires_continuation")
+        first["continuation_token"] = "more"
+        done = self.run_hx("go", script=[(status, first), reply([thought, text("ok."), use("bash", {"command": "touch ran.txt"})]),
+                                         say("done")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "Let me look.\ndone\n")
+        self.assertTrue(os.path.exists(os.path.join(self.project, "ran.txt")))
+        first_request, continued, after = self.model.requests
+        self.assertEqual(continued.pop("continuation_token"), "more")
+        self.assertEqual(continued, first_request)
+        self.assertEqual([step["type"] for step in after["input"][1:]],
+                         ["thought", "model_output", "thought", "model_output", "function_call", "function_result"])
+        self.assertNotIn("cut off", json.dumps(after["input"]))
+
+    def test_compaction_keeps_the_newest_turns_as_they_were(self):
+        self.overlay("M.compact_at = 50")
+        script = [call("bash", {"command": f"echo {i}"}, call_id=f"call_{i}") for i in range(1, 4)]
+        script += [call("bash", {"command": "echo 4"}, call_id="call_4", input_tokens=100), say("SUMMARY"), say("done")]
+        done = self.run_hx("go", script=script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        before, asked, after = self.model.requests[3:]
+        self.assertEqual(asked["input"][:-1], before["input"])
+        self.assertIn("## Next step", asked["input"][-1]["content"][0]["text"])
+        resumed = after["input"][0]["content"][0]["text"]
+        self.assertTrue(resumed.startswith("SUMMARY\n\nEarlier turns were replaced by the checkpoint above, written "
+                                           "by you; the newest turns follow it as they were."), resumed)
+        self.assertEqual([(step["type"], step.get("id") or step.get("call_id")) for step in after["input"][1:]],
+                         [("function_call", "call_4"), ("function_result", "call_4")])
+
+    def test_compaction_that_would_not_shrink_the_conversation_is_dropped(self):
+        self.overlay("M.compact_at = 50")
+        done = self.run_hx("go", script=[call("bash", {"command": "echo 1"}, input_tokens=100), say("x" * 5000),
+                                         say("done")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("the summary is no shorter than what it would replace", done.stderr)
+        before, _, after = self.model.requests
+        self.assertEqual(after["input"], before["input"] + after["input"][len(before["input"]):])
+        self.assertEqual(len(after["input"]), 3)
 
     def test_a_failed_request_is_retried(self):
         done = self.run_hx("go", script=[(500, {"error": "busy"}), say("ok")])
@@ -3377,6 +3497,17 @@ say(submit("a permitted change, with what git does not record"))
         self.assertTrue(lines[3].startswith("Trial 4. win:"), lines[3])
         self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "invalid", "invalid", "invalid", "win"])
 
+    def test_judge_says_which_side_the_check_scored_when_it_scores_one(self):
+        kit = self.make_kit(config='{"runs": 1}', prog="echo 1\n",
+                            check='#!/bin/sh\n[ -z "$2" ] || cat "$1/.judge/stdout"\n')
+        done = self.drive(kit, """
+host.write("prog.sh", "echo 2\\n")
+say(submit("scored only beside a reference"))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Trial 1. invalid: the check scored your run and not the champion's, so the two cannot be "
+                      "compared", done.stdout)
+
     def test_judge_names_paths_outside_the_rules_even_when_blind(self):
         kit = self.make_kit(config=json.dumps({"runs": 1, "blind": True, "allow": ["prog.sh"]}), prog="echo 1\n",
                             check='#!/bin/sh\ncat "$1/.judge/stdout"\n')
@@ -3438,12 +3569,37 @@ say(submit("copy the champion's answer"))
             '{"deny": ["../escape"]}',
             '{"allow": [123]}',
             '{"allow": ["src//a"]}',
+            '{"allow": ["src/**.c"]}',
+            '{"deny": ["a**/b"]}',
         ):
             with self.subTest(bad=bad):
                 kit = self.make_kit(config=bad)
                 done = self.run_hx("--judge", kit, "hi", script=[say("never")])
                 self.assertEqual(done.returncode, 2, done.stderr)
                 self.assertEqual(len(self.model.requests), 0)
+                if "**" in bad:
+                    self.assertIn("** stands alone between slashes, as in src/**/*.c", done.stderr)
+
+    def test_judge_rules_match_a_bare_name_at_any_depth_and_reach_the_prompt(self):
+        kit = self.make_kit(config=json.dumps({"runs": 1, "allow": ["prog.sh", "notes.txt", "src/"], "deny": ["*.log"]}),
+                            prog="echo 1\n", check='#!/bin/sh\ncat "$1/.judge/stdout"\n')
+        done = self.drive(kit, """
+host.write("src/deep/run.log", "")
+say(submit("a log deep down"))
+host.sh({ "rm", "src/deep/run.log" })
+host.write("docs/notes.txt", "")
+host.write("prog.sh", "echo 2\\n")
+say(submit("notes deep down"))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertIn("invalid: it changes paths the kit does not permit: src/deep/run.log.", lines[0])
+        self.assertTrue(lines[1].startswith("Trial 2. win:"), lines[1])
+        done = self.run_hx("--judge", kit, "hi", XDG_STATE_HOME="", script=[say("done")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("A submission may change only paths that match `prog.sh`, `notes.txt`, `src/`, and no path that "
+                      "matches `*.log`; a pattern without a slash matches a name at any depth",
+                      self.model.requests[0]["system_instruction"])
 
     def test_judge_cpus_give_the_judge_cores_of_its_own(self):
         usable = len(os.sched_getaffinity(0))
@@ -3470,34 +3626,51 @@ say(submit("copy the champion's answer"))
         self.assertIn(f"kit.json: cpus is {usable}, but hx may use {usable} CPUs", done.stderr)
         self.assertEqual(len(self.model.requests), 0)
 
-    def test_judge_plans_its_cpus_by_core_and_by_l3_cache(self):
+    def test_judge_plans_its_cpus_by_core_kind_and_l3_cache(self):
         source = read(os.path.dirname(os.path.abspath(__file__)), "..", "lua", "judge.luau")
-        planner = source[source.index("local function grouped("):source.index("local function cpu_file(")]
+        planner = source[source.index("local function grouped<T>("):source.index("local function cpu_file(")]
         with open(os.path.join(self.project, "plan.luau"), "w") as f:
             f.write(planner + """
-local function run(n, core, cache, wanted)
+local function unknown() return nil end
+local function run(n, core, cache, speed, wanted)
     local usable = {}
     for cpu = 0, n - 1 do table.insert(usable, cpu) end
-    local chosen, why = plan(usable, core, cache, wanted)
+    local chosen, why = plan(usable, { core = core, cache = cache, speed = speed }, wanted)
     if not chosen then return "error: " .. why end
     table.sort(chosen.judge)
     return table.concat(chosen.judge, ",") .. " | " .. table.concat(chosen.session, ",") .. " | "
-        .. tostring(chosen.own_cache)
+        .. chosen.cache .. " | " .. tostring(chosen.mixed)
 end
-print(run(16, function(c) return tostring(c % 8) end, function(c) return if c % 8 < 4 then "low" else "high" end, 1))
-print(run(8, tostring, function(c) return if c < 4 then "a" else "b" end, 2))
-print(run(8, tostring, function() return "" end, 2))
-print(run(4, tostring, function(c) return if c < 2 then "a" else "b" end, 3))
-print(run(4, tostring, function() return "" end, 4))
+local function one() return "" end
+local function halves(c) return if c < 4 then "a" else "b" end
+local function hybrid(c) return if c < 4 then 5000 else 3000 end
+print(run(16, function(c) return tostring(c % 8) end, function(c) return if c % 8 < 4 then "low" else "high" end,
+    unknown, 1))
+print(run(8, tostring, halves, unknown, 2))
+print(run(8, tostring, one, unknown, 2))
+print(run(4, tostring, halves, unknown, 3))
+print(run(4, tostring, one, unknown, 4))
+print(run(8, tostring, function(c) return if c == 0 then nil else halves(c) end, unknown, 2))
+print(run(8, tostring, one, hybrid, 4))
+print(run(8, tostring, one, hybrid, 5))
+print(run(8, tostring, one, function(c) return if c < 2 then 5000 else 3000 end, 3))
+print(run(8, tostring, one, function(c) return 5000 + c * 100 end, 5))
+print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c) end, 5))
 """)
         done = self.run_hx("-q", "--run", "plan.luau")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines(), [
-            "7,15 | 0,1,2,3,8,9,10,11 | true",
-            "6,7 | 0,1,2,3 | true",
-            "6,7 | 0,1,2,3,4,5 | false",
-            "1,2,3 | 0 | false",
+            "7,15 | 0,1,2,3,8,9,10,11 | own | false",
+            "6,7 | 0,1,2,3 | own | false",
+            "6,7 | 0,1,2,3,4,5 | shared | false",
+            "1,2,3 | 0 | shared | false",
             "error: kit.json: cpus is 4, but hx may use 4 CPUs in 4 cores here, and the session needs a core of its own",
+            "6,7 | 0,1,2,3,4,5 | unknown | false",
+            "0,1,2,3 | 4,5,6,7 | shared | false",
+            "3,4,5,6,7 | 0,1,2 | shared | true",
+            "5,6,7 | 0,1,2,3,4 | shared | false",
+            "3,4,5,6,7 | 0,1,2 | shared | false",
+            "3,4,5,6,7 | 0,1,2 | shared | false",
         ])
 
     def test_judge_with_cpus_lets_copy_agents_work_while_it_measures(self):

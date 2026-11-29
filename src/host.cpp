@@ -439,6 +439,7 @@ int Host::spawn(lua_State* L) {
         luaL_error(L, "host.spawn: cannot spawn while the judge owes a verdict");
     }
     std::string cwd;
+    std::string tmp;
     std::optional<Wall> wall;
     if (lua_istable(L, 1)) {
         lua_getfield(L, 1, "cwd");
@@ -456,9 +457,14 @@ int Host::spawn(lua_State* L) {
         cwd = dir.string();
         lua_pop(L, 1);
         lua_remove(L, 1);
+        tmp = (std::filesystem::path(env_or("TMPDIR", "/tmp")) / "spawn-XXXXXX").string();
+        if (mkdtemp(tmp.data()) == nullptr) {
+            luaL_error(L, "host.spawn: cannot make the child's TMPDIR: %s", error_text().c_str());
+        }
         if (host.sandboxed_) {
             std::vector<Rule> rules = host.config_.confined_rules;
             rules.push_back({.path = cwd, .access = Access::Write, .required = true});
+            rules.push_back({.path = tmp, .access = Access::Write, .required = true});
             try {
                 wall = Wall::prepare(rules);
             } catch (const SandboxError& error) {
@@ -476,6 +482,7 @@ int Host::spawn(lua_State* L) {
                 if (chdir(cwd.c_str()) != 0 || (wall && !wall->enter())) {
                     throw std::runtime_error("host.spawn: cannot move the child into its cwd");
                 }
+                setenv("TMPDIR", tmp.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
                 lua_getfield(L, LUA_GLOBALSINDEX, "host");
                 lua_setreadonly(L, -1, 0);
                 set_text(L, "cwd", cwd);
