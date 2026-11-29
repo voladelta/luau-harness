@@ -2284,15 +2284,15 @@ local function copy_tree(agent: Agent): string
 	if agent.forced then
 		local present = {}
 		for _, path in agent.forced do
-			if host.stat(dir .. "/" .. path) then
+			local st = host.stat(dir .. "/" .. path)
+			if st and st.type ~= "dir" then
 				table.insert(present, path .. "\0")
 			end
 		end
 		if #present > 0 then
-			local result = git_in(agent, { "--literal-pathspecs", "add", "--all", "--force", "--pathspec-from-file=-",
-				"--pathspec-file-nul" }, table.concat(present))
+			local result = git_in(agent, { "update-index", "--add", "-z", "--stdin" }, table.concat(present))
 			if result.code ~= 0 then
-				error("git add: " .. trim(result.err), 0)
+				error("git update-index: " .. trim(result.err), 0)
 			end
 		end
 	end

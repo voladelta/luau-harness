@@ -817,7 +817,7 @@ print(select(3, host.wait(10)))
             with open(os.path.join(self.project, name), "w") as f:
                 f.write(body)
         subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
-        subprocess.run(["git", "--literal-pathspecs", "add", "-f", ".gitignore", "app.cfg", ":draft.cfg", "tên.txt"],
+        subprocess.run(["git", "update-index", "--add", ".gitignore", "app.cfg", ":draft.cfg", "tên.txt"],
                        cwd=self.project, check=True)
         self.model.answer = agent_answers({
             "first": [call("bash", {"command": "rm app.cfg && echo after > tên.txt"}, "x1"), say("done")],
@@ -825,7 +825,7 @@ print(select(3, host.wait(10)))
                        say("done")],
         })
         untrack = ('host.write("app.cfg", "edited\\n"); '
-                   'host.sh({"git", "--literal-pathspecs", "rm", "--cached", "-f", "app.cfg", ":draft.cfg"}); '
+                   'host.sh({"git", "update-index", "--force-remove", "app.cfg", ":draft.cfg"}); '
                    'return agents({ { name = "y", task = "second", copy = true } })')
         done = self.run_hx("go", script=[
             call("lua", {"code": 'return agents({ { name = "x", task = "first", copy = true } })'}, "c1"),
