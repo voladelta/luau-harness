@@ -1004,8 +1004,11 @@ M.functions = {
 			local crlf_file = text:find("\r\n", 1, true) ~= nil and text:byte(1) ~= 10 and text:find("[^\r]\n") == nil
 			for i, change in changes do
 				local from_text: string, to_text: string = change.old, change.new
-				local pieces, count = replace(from_text,
-					if crlf_file or from_text:find("\r\n", 1, true) ~= nil then crlf(to_text) else to_text)
+				local replacement = if crlf_file or from_text:find("\r\n", 1, true) ~= nil then crlf(to_text) else to_text
+				if replacement == from_text then
+					replacement = to_text
+				end
+				local pieces, count = replace(from_text, replacement)
 				if count == 0 and text:find("\r\n", 1, true) and from_text:find("\n", 1, true) then
 					pieces, count = replace(crlf(from_text), crlf(to_text))
 				end

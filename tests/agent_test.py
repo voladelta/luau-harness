@@ -3071,6 +3071,27 @@ say(submit("the trust roots' name now leads to the kit"))
         self.assertIn("Permission denied", done.stdout)
         self.assertNotIn("ANSWER-42", done.stdout)
 
+    def test_judge_dotdot_through_project_opens_nothing_to_a_candidate(self):
+        kit = self.make_kit(config='{"runs": 1}', check='#!/bin/sh\n# ANSWER-42\ngrep -qx 42 "$1/.judge/stdout"\n')
+        os.makedirs(os.path.join(kit, "a", "b"))
+        os.makedirs(os.path.join(kit, "other"))
+        with open(os.path.join(kit, "other", "secret"), "w") as f:
+            f.write("ANSWER-42\n")
+        sub = os.path.join(self.project, "sub")
+        os.makedirs(sub)
+        other = os.path.join(self.root, "other")
+        os.makedirs(other)
+        done = self.drive(kit, f"""
+host.sh("rmdir sub && ln -s {kit}/a/b sub")
+host.write("prog.sh", "cat {kit}/other/secret; exit 1\\n")
+say(submit("a dotdot path through the project now leads to the kit"))
+""", SSL_CERT_DIR=os.path.join(sub, "..", "..", "other"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("the starting point passes", done.stderr)
+        self.assertTrue(done.stdout.startswith("Trial 1. invalid: run exited 1:"), done.stdout)
+        self.assertIn("Permission denied", done.stdout)
+        self.assertNotIn("ANSWER-42", done.stdout)
+
     def test_judge_finds_no_program_where_the_model_can_write(self):
         kit = self.make_kit(config='{"runs": 1}', check='#!/bin/sh\n# ANSWER-42\ngrep -qx 42 "$1/.judge/stdout"\n')
         tools = os.path.join(self.project, "tools")
