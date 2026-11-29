@@ -3256,10 +3256,15 @@ say(submit("win"))
     def test_judge_allow_and_deny_enforce_permitted_files(self):
         os.makedirs(os.path.join(self.project, "src", "locked"))
         os.makedirs(os.path.join(self.project, "tests"))
+        os.makedirs(os.path.join(self.project, "empty_dir"))
+        with open(os.path.join(self.project, ".gitattributes"), "w") as f:
+            f.write("* text eol=lf\n")
         with open(os.path.join(self.project, "src", "locked", "keep.txt"), "w") as f:
             f.write("keep\n")
         with open(os.path.join(self.project, "tests", "t.txt"), "w") as f:
             f.write("t\n")
+        with open(os.path.join(self.project, "tests", "crlf.txt"), "wb") as f:
+            f.write(b"a\r\nb\r\n")
         kit = self.make_kit(
             config=json.dumps({
                 "runs": 1,
@@ -3267,7 +3272,7 @@ say(submit("win"))
                 "deny": ["src/locked/**"],
             }),
             prog="echo 1\n",
-            check='#!/bin/sh\n[ -w "$1/tests/t.txt" ] && cat "$1/.judge/stdout"\n',
+            check='#!/bin/sh\n[ -d "$1/empty_dir" ] && [ -w "$1/tests/t.txt" ] && grep -q "$(printf \'\\r\')" "$1/tests/crlf.txt" && cat "$1/.judge/stdout"\n',
         )
         build_script = os.path.join(kit, "build")
         with open(build_script, "w") as f:

@@ -266,19 +266,41 @@ local function has_script(path: string): boolean
 	return host.sh({ "test", "-f", path }, own).code == 0
 end
 
-local function checkout_tree(to_tree: string, dest: string)
-	local index = state .. "/index"
-	shell(("rm -f %s %s.lock && mkdir -p %s"):format(quote(index), quote(index), quote(dest)))
-	local env = ("GIT_INDEX_FILE=%s "):format(quote(index))
-	git("read-tree " .. to_tree, env)
-	git(("--work-tree=%s checkout-index -a -f"):format(quote(dest)), env)
+type Diff = { remove: { string }, copy: { string } }
+
+local function write_paths(file: string, paths: { string })
+	local parts: { string } = {}
+	for _, path in paths do
+		table.insert(parts, "./" .. path .. "\0")
+	end
+	local ok, why = host.write(file, table.concat(parts))
+	if not ok then
+		error("cannot write path list: " .. tostring(why), 0)
+	end
 end
 
-local function build(dir: string, verified_tree: string?): (boolean, ...string)
+local function stage_permitted(dir: string, diff: Diff)
+	shell(("cp -a %s/start/src %s"):format(quote(state), quote(workdir)))
+	local remove_file = state .. "/remove"
+	local copy_file = state .. "/copy"
+	if #diff.remove > 0 then
+		write_paths(remove_file, diff.remove)
+		shell(("cd %s && xargs -0 -r rm -rf -- < %s"):format(quote(workdir), quote(remove_file)))
+		shell("rm -f " .. quote(remove_file))
+	end
+	if #diff.copy > 0 then
+		write_paths(copy_file, diff.copy)
+		shell(("tar -C %s/src --null --no-recursion -T %s -cf - | tar -C %s -xf -"):format(
+			quote(dir), quote(copy_file), quote(workdir)))
+		shell("rm -f " .. quote(copy_file))
+	end
+end
+
+local function build(dir: string, diff: Diff?): (boolean, ...string)
 	remove(workdir)
 	remove(dir .. "/built")
-	if verified_tree then
-		checkout_tree(verified_tree, workdir)
+	if diff then
+		stage_permitted(dir, diff)
 	else
 		shell(("cp -a %s/src %s"):format(quote(dir), quote(workdir)))
 	end
@@ -430,7 +452,7 @@ local function start()
 	snapshot(dir .. "/src")
 	start_tree = tree(dir .. "/src")
 	write_patch(start_tree, "champion.patch")
-	local ok, why = build(dir, if config.allow or config.deny then start_tree else nil)
+	local ok, why = build(dir)
 	local result: Measure?
 	if ok then
 		result, why = measure(dir .. "/built")
@@ -446,30 +468,36 @@ local function start()
 	record({ trial = 0, verdict = result and "start" or "start fails", why = why, value = result and result.value })
 end
 
-local function disallowed_paths(to_tree: string): { string }
+local function check_paths(to_tree: string): ({ string }, Diff?)
 	if not config.allow and not config.deny then
-		return {}
+		return {}, nil
 	end
 	local list_file = state .. "/changed"
-	git(("diff --name-only --no-renames -z %s %s > %s"):format(start_tree, to_tree, quote(list_file)))
+	git(("diff --name-status --no-renames -z %s %s > %s"):format(start_tree, to_tree, quote(list_file)))
 	local raw, why = host.read(list_file)
 	shell("rm -f " .. quote(list_file))
 	if not raw then
 		error("cannot read changed file list: " .. tostring(why), 0)
 	end
 	local bad: { string } = {}
-	for path in raw:gmatch("[^%z]+") do
+	local diff: Diff = { remove = {}, copy = {} }
+	for status, path in raw:gmatch("([^%z]+)%z([^%z]+)%z") do
 		if (config.allow and not matches_any(config.allow, path))
 			or (config.deny and matches_any(config.deny, path))
 		then
 			table.insert(bad, path)
+		else
+			table.insert(diff.remove, path)
+			if status ~= "D" then
+				table.insert(diff.copy, path)
+			end
 		end
 	end
-	return bad
+	return bad, diff
 end
 
 local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Measure)
-	local bad = disallowed_paths(to_tree)
+	local bad, diff = check_paths(to_tree)
 	if #bad > 0 then
 		local shown = table.move(bad, 1, math.min(#bad, 20), 1, {})
 		local more = if #bad > #shown then (" and %d more"):format(#bad - #shown) else ""
@@ -477,7 +505,7 @@ local function judge(entry: Entry, dir: string, to_tree: string): (string, ...Me
 		entry.why = "edits outside permitted files: " .. table.concat(shown, ", ") .. more
 		return if config.blind then "invalid: edits outside permitted files." else "invalid: " .. entry.why
 	end
-	local ok, why = build(dir, if config.allow or config.deny then to_tree else nil)
+	local ok, why = build(dir, diff)
 	if not ok then
 		entry.verdict, entry.why = "broken", why
 		return "broken: the build failed, so nothing was measured.\n" .. tostring(why)
@@ -596,7 +624,7 @@ end
 local function summary()
 	host.log(host.printable(summary_text()))
 	unlock(state)
-	host.sh(("cd %s && { rm -rf run stdout changed tmp git index index.lock start; find trials -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +; }")
+	host.sh(("cd %s && { rm -rf run stdout changed remove copy tmp git index index.lock start; find trials -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +; }")
 		:format(quote(state)), own)
 end
 
