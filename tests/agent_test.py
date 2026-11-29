@@ -3253,46 +3253,22 @@ say(submit("win"))
         self.assertTrue(os.path.exists(os.path.join(state, "champion.patch")))
         self.assertTrue(os.path.exists(os.path.join(state, "ledger.jsonl")))
 
-    def test_judge_allow_and_deny_enforce_permitted_files(self):
-        os.makedirs(os.path.join(self.project, "src", "locked"))
-        os.makedirs(os.path.join(self.project, "src", "opt"))
-        os.makedirs(os.path.join(self.project, "tests"))
-        os.makedirs(os.path.join(self.project, "empty_dir"))
-        with open(os.path.join(self.project, ".gitattributes"), "w") as f:
-            f.write("* text eol=lf\n")
-        with open(os.path.join(self.project, "src", "locked", "keep.txt"), "w") as f:
-            f.write("keep\n")
-        with open(os.path.join(self.project, "src", "opt", "a.txt"), "w") as f:
-            f.write("a\n")
-        t_path = os.path.join(self.project, "tests", "t.txt")
-        with open(t_path, "w") as f:
-            f.write("t\n")
-        os.chmod(t_path, 0o644)
-        with open(os.path.join(self.project, "tests", "crlf.txt"), "wb") as f:
-            f.write(b"a\r\nb\r\n")
-        kit = self.make_kit(
-            config=json.dumps({
-                "runs": 1,
-                "allow": ["prog.sh", "src/"],
-                "deny": ["src/locked/**"],
-            }),
-            prog="echo 1\n",
-            check='#!/bin/sh\n'
-                  '[ -d "$1/empty_dir" ] || exit 1\n'
-                  '[ "$(stat -c %a "$1/tests/t.txt")" = "644" ] || exit 1\n'
-                  'grep -q "$(printf \'\\r\')" "$1/tests/crlf.txt" || exit 1\n'
-                  'v=$(cat "$1/.judge/stdout") || exit 1\n'
-                  'if [ "$v" = "3" ] && [ -d "$1/src/opt" ]; then exit 1; fi\n'
-                  'echo "$v"\n',
-        )
-        build_script = os.path.join(kit, "build")
-        with open(build_script, "w") as f:
-            f.write("#!/bin/sh\nif [ -f tests/bad.txt ]; then echo BUILD_RAN; exit 1; fi\n")
-        os.chmod(build_script, 0o755)
+    def test_judge_allow_and_deny_limit_the_patch_and_leave_the_build_as_submitted(self):
+        for path, body in [("src/locked/keep.txt", "keep\n"), ("src/old/a.txt", "a\n"), ("src/ro/data.txt", "old\n")]:
+            os.makedirs(os.path.dirname(os.path.join(self.project, path)), exist_ok=True)
+            with open(os.path.join(self.project, path), "w") as f:
+                f.write(body)
+        os.makedirs(os.path.join(self.project, "src", "old", "empty"))
+        os.chmod(os.path.join(self.project, "src", "ro"), 0o500)
+        kit = self.make_kit(config=json.dumps({"runs": 1, "allow": ["prog.sh", "src/"], "deny": ["src/locked/**"]}),
+                            prog="echo 1\n", check='#!/bin/sh\ncat "$1/.judge/stdout"\n')
+        with open(os.path.join(kit, "build"), "w") as f:
+            f.write("#!/bin/sh\n[ ! -e tests/bad.txt ] || { echo BUILD_RAN; exit 1; }\n")
+        os.chmod(os.path.join(kit, "build"), 0o755)
         done = self.drive(kit, """
 host.write("tests/bad.txt", "no\\n")
 say(submit("outside allow"))
-host.sh({ "rm", "tests/bad.txt" })
+host.sh({ "rm", "-r", "tests" })
 
 host.write("src/locked/keep.txt", "tampered\\n")
 say(submit("inside deny"))
@@ -3302,43 +3278,38 @@ host.sh({ "mv", "prog.sh", "other.sh" })
 say(submit("renamed out"))
 host.sh({ "mv", "other.sh", "prog.sh" })
 
-host.sh({ "chmod", "0444", "tests/t.txt" })
-host.write("src/helper.txt", "ok\\n")
-host.write("prog.sh", "echo 2\\n")
-say(submit("permitted win"))
-host.sh({ "chmod", "0644", "tests/t.txt" })
-
-host.sh({ "rm", "-rf", "src/opt" })
-host.write("prog.sh", "echo 3\\n")
-say(submit("second win after removing dir"))
+host.sh({ "mkdir", "src/cache" })
+host.sh({ "rm", "-r", "src/old" })
+assert(host.write("src/ro/data.txt", "new\\n"))
+host.write("prog.sh", "[ -d src/cache ] && [ ! -e src/old ] && grep -qx new src/ro/data.txt && echo 2\\n")
+say(submit("a permitted change, with what git does not record"))
 """)
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
-        self.assertEqual(len(lines), 5, done.stdout)
-        self.assertIn("invalid: edits outside permitted files: tests/bad.txt", lines[0])
+        self.assertEqual(len(lines), 4, done.stdout)
+        self.assertIn("invalid: it changes paths the kit does not permit: tests/bad.txt. Put them back", lines[0])
         self.assertNotIn("BUILD_RAN", lines[0])
-        self.assertIn("invalid: edits outside permitted files: src/locked/keep.txt", lines[1])
-        self.assertIn("invalid: edits outside permitted files: other.sh", lines[2])
+        self.assertIn("invalid: it changes paths the kit does not permit: src/locked/keep.txt.", lines[1])
+        self.assertIn("invalid: it changes paths the kit does not permit: other.sh.", lines[2])
         self.assertTrue(lines[3].startswith("Trial 4. win:"), lines[3])
-        self.assertTrue(lines[4].startswith("Trial 5. win:"), lines[4])
-        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "invalid", "invalid", "invalid", "win", "win"])
+        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "invalid", "invalid", "invalid", "win"])
 
-    def test_judge_allow_deny_blind_hides_paths(self):
-        kit = self.make_kit(
-            config=json.dumps({"runs": 1, "blind": True, "allow": ["prog.sh"]}),
-            prog="echo 1\n",
-            check='#!/bin/sh\ncat "$1/.judge/stdout"\n',
-        )
+    def test_judge_names_paths_outside_the_rules_even_when_blind(self):
+        kit = self.make_kit(config=json.dumps({"runs": 1, "blind": True, "allow": ["prog.sh"]}), prog="echo 1\n",
+                            check='#!/bin/sh\ncat "$1/.judge/stdout"\n')
         done = self.drive(kit, """
-host.write("secret.txt", "nope\\n")
+for i = 1, 21 do host.write("out/" .. i .. ".txt", "") end
 say(submit("disallowed"))
 """)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), "Trial 1. invalid: edits outside permitted files. | The champion is still the starting point.")
-        self.assertEqual(self.ledger()[1]["why"], "edits outside permitted files: secret.txt")
+        self.assertIn("Trial 1. invalid: it changes paths the kit does not permit: out/1.txt, out/10.txt,", done.stdout)
+        self.assertIn("out/8.txt and 1 more.", done.stdout)
+        self.assertNotIn("out/9.txt", done.stdout)
+        self.assertEqual(self.ledger()[1]["verdict"], "invalid")
 
     def test_judge_invalid_allow_or_deny_stops_before_agent(self):
         for bad in (
+            '{"allow": "src/"}',
             '{"allow": []}',
             '{"allow": ["/abs"]}',
             '{"deny": ["../escape"]}',
@@ -3352,39 +3323,31 @@ say(submit("disallowed"))
                 self.assertEqual(len(self.model.requests), 0)
 
     def test_judge_and_agents_are_mutually_exclusive(self):
-        kit = self.make_kit(
-            config='{"runs": 1}',
-            prog="sleep 0.8\necho 42\n",
-            check='#!/bin/sh\n[ "$(cat "$1/.judge/stdout")" = "42" ]\n',
-        )
-        os.makedirs(os.path.join(self.project, ".hx"))
-        with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
-            f.write("""local M = host.load(host.default_loop, "=loop")()
-M.agent_wait = 0.2
-M.call_seconds = 2.3
-return M
-""")
-        self.model.answer = agent_answers({
-            "sleep": [call("lua", {"code": 'return host.sh({ "sleep", "10" })'})],
-        })
-        done = self.run_hx("--judge", kit, "test mutual exclusion", XDG_STATE_HOME="", script=[
+        flags = os.path.join(self.root, "flags")
+        os.makedirs(flags)
+        hold = os.path.join(flags, "hold")
+        kit = self.make_kit(config='{"runs": 1}', prog=f"while [ -e {hold} ]; do sleep 0.05; done\necho 42\n")
+        self.overlay("M.agent_wait = 0.2\nM.call_seconds = 4")
+        self.model.answer = agent_answers({"sleep": [call("lua", {"code": 'return host.sh({ "sleep", "10" })'})]})
+        refusals = 'local _, a = pcall({}); local _, b = pcall({}); return tostring(a) .. " | " .. tostring(b)'
+        done = self.run_hx("--rw", flags, "--judge", kit, "test mutual exclusion", XDG_STATE_HOME="", script=[
             call("lua", {"code": 'return agents({ { name = "worker", task = "sleep" } })'}),
-            call("lua", {"code": 'local ok1, e1 = pcall(submit, "while busy"); local ok2, e2 = pcall(host.judge, "{\\"note\\":\\"direct\\"}"); return tostring(ok1) .. ": " .. tostring(e1) .. " | " .. tostring(ok2) .. ": " .. tostring(e2)'}, call_id="call_2"),
+            call("lua", {"code": refusals.format('submit, "while busy"', 'host.judge, "{}"')}, call_id="call_2"),
             call("lua", {"code": 'return agents({ { name = "worker", stop = true } })'}, call_id="call_3"),
-            call("lua", {"code": 'return submit("slow")'}, call_id="call_4"),
-            call("lua", {"code": 'local ok1, e1 = pcall(agents, { { name = "w2", task = "hi" } }); local ok2, e2 = pcall(host.spawn, function() return "x" end); return tostring(ok1) .. ": " .. tostring(e1) .. " | " .. tostring(ok2) .. ": " .. tostring(e2)'}, call_id="call_5"),
-            call("lua", {"code": 'host.sleep(2.0); return "waited"'}, call_id="call_6"),
-            call("lua", {"code": 'return submit()'}, call_id="call_7"),
+            call("lua", {"code": f'host.write("{hold}", ""); return submit("held")'}, call_id="call_4"),
+            call("lua", {"code": refusals.format('agents, { { name = "w2", task = "hi" } }',
+                                                 'host.spawn, function() return "x" end')}, call_id="call_5"),
+            call("lua", {"code": f'host.sh({{ "rm", "{hold}" }}); return submit()'}, call_id="call_6"),
             say("done"),
         ])
         self.assertEqual(done.returncode, 0, done.stderr)
         results = self.tool_results()
         self.assertIn("submit: agents are still at work (worker)", results[1])
-        self.assertIn("host.judge: cannot submit while spawned children are running", results[1])
-        self.assertIn("still measuring", results[3])
-        self.assertIn("agents: the judge is still measuring a submission", results[4])
+        self.assertIn("host.judge: cannot submit while a spawned child has not been waited for", results[1])
+        self.assertIn("The judge is still measuring 1 submission", results[3])
+        self.assertIn("agents: the judge still owes a verdict", results[4])
         self.assertIn("host.spawn: cannot spawn while the judge owes a verdict", results[4])
-        self.assertIn("Trial 1.", results[6])
+        self.assertIn("Trial 1.", results[5])
 
 
 JOBS = int(os.environ.get("HX_TEST_JOBS") or 2 * (os.cpu_count() or 1))

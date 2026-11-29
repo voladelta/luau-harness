@@ -2232,11 +2232,11 @@ table.insert(M.functions, {
 			error("agents: an agent has no agents of its own", 0)
 		end
 		local sends = checked_tasks(tasks)
-		if host.judged and host.judge_owed() > 0 then
+		if host.judge_owed() > 0 then
 			for _, send in sends do
 				if send.task then
-					error("agents: the judge is still measuring a submission. Call submit() with no note to collect "
-						.. "its verdict before starting agents.", 0)
+					error("agents: the judge still owes a verdict. Call submit() with no note to collect it before "
+						.. "starting agents.", 0)
 				end
 			end
 		end

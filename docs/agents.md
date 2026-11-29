@@ -52,7 +52,8 @@ the agents' steps, which is what keeps a long job inside its context.
   conversation is saved in. The lead reads that file when a report leaves out what it needs, rather than
   sending the agent back to say it again.
 - **What an agent lacks.** It has no `agents` function, so agents do not multiply, and no `submit` under
-  `--judge`: the lead submits. Its words go to stderr as progress lines headed by its name, `[parser] bash make
+  `--judge`: the lead submits, and only while no agent is at work, so that their edits and CPU use stay out of
+  the measure; while a verdict is owed, `agents` starts no task. Its words go to stderr as progress lines headed by its name, `[parser] bash make
   test-parse`, and only the lead's words are the answer on stdout.
 - **Stopping.** `agents({ { name = "parser", stop = true } })` stops one agent's run (`host.stop`): what it
   started is killed, its report says it was stopped, and it has the conversation it had before that task. One

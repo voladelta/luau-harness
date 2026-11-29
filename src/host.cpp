@@ -371,8 +371,8 @@ int Host::write_file(lua_State* L) {
 
 int Host::judge(lua_State* L) {
     Host& host = of(L);
-    if (!lua_isnoneornil(L, 1) && host.spawn_->busy()) {
-        luaL_error(L, "host.judge: cannot submit while spawned children are running");
+    if (host.judge_->valid() && !lua_isnoneornil(L, 1) && !host.spawn_->empty()) {
+        luaL_error(L, "host.judge: cannot submit while a spawned child has not been waited for");
     }
     return host.judge_->exchange(L, host.deadline_);
 }

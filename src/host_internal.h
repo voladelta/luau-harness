@@ -109,7 +109,7 @@ class SpawnPool {
     SpawnPool& operator=(const SpawnPool&) = delete;
     ~SpawnPool() = default;
 
-    [[nodiscard]] bool busy() const noexcept { return !spawned_.empty(); }
+    [[nodiscard]] bool empty() const noexcept { return spawned_.empty(); }
     int spawn(lua_State* L, const std::function<void()>& before_fork, const std::function<void()>& in_child);
     int wait(lua_State* L, double deadline);
     int stop(lua_State* L);
