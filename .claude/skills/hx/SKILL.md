@@ -171,6 +171,9 @@ owns. Change these through `M`:
   `M.output_limit` (30000 bytes of a result), `M.call_seconds` (600), `M.layout_lines` (60), `M.skill_dirs`.
 - Parts to replace or wrap: `M.system_prompt`, `M.layout`, `M.request`, `M.turn`, `M.compact`,
   `M.compact_prompt`, `M.functions`, `M.tools`.
+- Lead-turn hooks: `M.before_turn(task)` can return context for the first request. `M.before_finish(reply)`
+  returns `nil` to accept a final reply or a string to send the model for another attempt before printing it.
+  `M.finish_retries` (2) caps those retries.
 
 A function the model's code can call, here one that hands a task to a sub-agent with a conversation of its own:
 
