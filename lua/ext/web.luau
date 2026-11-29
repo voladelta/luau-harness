@@ -34,7 +34,6 @@ local function call(name: string, what: string, request: { [string]: unknown }):
 		label = what:match("%.(.*)$") :: string,
 		what = what,
 		sender = "Exa",
-		top_message = true,
 	})
 end
 

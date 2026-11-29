@@ -25,7 +25,6 @@ using JudgeRunner = std::function<int(std::vector<std::string> args, const Sandb
 
 class Judge {
   public:
-    Judge() = default;
     Judge(pid_t pid, UniqueFd channel, std::filesystem::path state) noexcept
         : pid_(pid), channel_(std::move(channel)), state_(std::move(state)) {}
     Judge(const Judge&) = delete;
@@ -35,16 +34,7 @@ class Judge {
           channel_(std::move(other.channel_)),
           state_(std::move(other.state_)),
           pinned_(other.pinned_) {}
-    Judge& operator=(Judge&& other) noexcept {
-        if (this != &other) {
-            static_cast<void>(stop());
-            pid_ = std::exchange(other.pid_, -1);
-            channel_ = std::move(other.channel_);
-            state_ = std::move(other.state_);
-            pinned_ = other.pinned_;
-        }
-        return *this;
-    }
+    Judge& operator=(Judge&&) = delete;
     ~Judge() { static_cast<void>(stop()); }
 
     [[nodiscard]] UniqueFd share_channel() const;

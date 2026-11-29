@@ -71,78 +71,21 @@ void sweep_unheld(const fs::path& base) noexcept {
     }
 }
 
-class SessionDir {
-  public:
-    SessionDir(const fs::path& base, std::string_view prefix) {
-        std::error_code ec;
-        fs::create_directories(base, ec);
-        std::string pattern = (base / fmt::format("{}-XXXXXX", prefix)).string();
-        if (mkdtemp(pattern.data()) == nullptr) {
-            throw UsageError(fmt::format("cannot create a directory in {}: {}", base.string(), hx::error_text()));
-        }
-        path_ = fs::canonical(pattern, ec);
-        if (ec) {
-            const std::string why = ec.message();
-            fs::remove_all(pattern, ec);
-            throw UsageError(fmt::format("cannot resolve {}: {}", pattern, why));
-        }
-        held_ = hx::UniqueFd(open(path_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (!held_.valid() || flock(held_.get(), LOCK_EX | LOCK_NB) != 0) {
-            throw UsageError(fmt::format("cannot hold {}: {}", path_.string(), hx::error_text()));
-        }
-        remover_ = start_remover(path_.parent_path().c_str(), path_.filename().c_str());
+fs::path make_dir(const fs::path& base, std::string_view prefix) {
+    std::error_code ec;
+    fs::create_directories(base, ec);
+    std::string pattern = (base / fmt::format("{}-XXXXXX", prefix)).string();
+    if (mkdtemp(pattern.data()) == nullptr) {
+        throw UsageError(fmt::format("cannot create a directory in {}: {}", base.string(), hx::error_text()));
     }
-    SessionDir(const SessionDir&) = delete;
-    SessionDir& operator=(const SessionDir&) = delete;
-    ~SessionDir() {
-        remove_tree(path_);
-        if (shutdown(remover_.get(), SHUT_WR) == 0) {
-            pollfd gone{.fd = remover_.get(), .events = POLLIN, .revents = 0};
-            static_cast<void>(poll(&gone, 1, kRemoverWaitMs));
-        }
+    fs::path resolved = fs::canonical(pattern, ec);
+    if (ec) {
+        const std::string why = ec.message();
+        fs::remove_all(pattern, ec);
+        throw UsageError(fmt::format("cannot resolve {}: {}", pattern, why));
     }
-
-    [[nodiscard]] const fs::path& path() const noexcept { return path_; }
-
-  private:
-    static constexpr int kRemoverWaitMs = 1000;
-
-    static hx::UniqueFd start_remover(const char* parent, const char* name) noexcept {
-        std::array<int, 2> ends{};
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends.data()) != 0) {
-            return {};
-        }
-        hx::UniqueFd ours(ends[0]);
-        const hx::UniqueFd theirs(ends[1]);
-        const pid_t pid = fork();
-        if (pid == 0) {
-            const pid_t remover = chdir(parent) == 0 ? fork() : -1;
-            if (remover != 0) {
-                _exit(remover > 0 ? 0 : 1);
-            }
-            setsid();
-            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-            prctl(PR_SET_NAME, "hx-tmpdir", 0, 0, 0);
-            dup2(theirs.get(), STDIN_FILENO);
-            static_cast<void>(close_range(STDIN_FILENO + 1, ~0U, 0));
-            char byte = 0;
-            ssize_t got = 0;
-            do {
-                got = read(STDIN_FILENO, &byte, 1);
-            } while (got > 0 || (got < 0 && errno == EINTR));
-            remove_tree(name);
-            _exit(0);
-        }
-        int status = -1;
-        while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-        }
-        return status == 0 ? std::move(ours) : hx::UniqueFd();
-    }
-
-    fs::path path_;
-    hx::UniqueFd held_;
-    hx::UniqueFd remover_;
-};
+    return resolved;
+}
 
 fs::path temp_base() {
     std::error_code ec;
@@ -165,20 +108,113 @@ std::optional<fs::path> cached_copies() {
     return fs::path(cache) / "hx" / "copies";
 }
 
-SessionDir make_copies_dir(const fs::path& project, bool quiet) {
-    if (const std::optional<fs::path> base = cached_copies()) {
-        sweep_unheld(*base);
+hx::UniqueFd hold_dir(const fs::path& dir) {
+    hx::UniqueFd fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!fd.valid() || flock(fd.get(), LOCK_EX | LOCK_NB) != 0) {
+        const std::string why = hx::error_text();
+        remove_tree(dir);
+        throw UsageError(fmt::format("cannot hold {}: {}", dir.string(), why));
+    }
+    return fd;
+}
+
+class SessionDirs {
+  public:
+    SessionDirs(const fs::path& project, bool quiet) : tmp_(make_dir(temp_base(), "hx")) {
+        held_[0] = hold_dir(tmp_);
+        setenv("TMPDIR", tmp_.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
         try {
-            return {*base, project.filename().string()};
-        } catch (const UsageError& error) {
-            if (!quiet) {
-                fmt::print(stderr, "hx: note: agents' copies of the project go in the temporary directory, since {}\n",
-                           error.what());
+            if (const std::optional<fs::path> base = cached_copies()) {
+                sweep_unheld(*base);
+                try {
+                    copies_ = make_dir(*base, project.filename().string());
+                    held_[1] = hold_dir(copies_);
+                } catch (const UsageError& error) {
+                    copies_.clear();
+                    if (!quiet) {
+                        fmt::print(stderr,
+                                   "hx: note: agents' copies of the project go in the temporary directory, since {}\n",
+                                   error.what());
+                    }
+                }
             }
+            if (copies_.empty()) {
+                copies_ = make_dir(temp_base(), "hx-copies");
+            }
+        } catch (...) {
+            remove_tree(tmp_);
+            throw;
+        }
+        remover_ = start_remover({tmp_, copies_});
+    }
+    SessionDirs(const SessionDirs&) = delete;
+    SessionDirs& operator=(const SessionDirs&) = delete;
+    ~SessionDirs() {
+        remove_tree(copies_);
+        remove_tree(tmp_);
+        held_[1].reset();
+        held_[0].reset();
+        if (shutdown(remover_.get(), SHUT_WR) == 0) {
+            pollfd gone{.fd = remover_.get(), .events = POLLIN, .revents = 0};
+            static_cast<void>(poll(&gone, 1, kRemoverWaitMs));
         }
     }
-    return {temp_base(), "hx-copies"};
-}
+
+    [[nodiscard]] const fs::path& tmp() const noexcept { return tmp_; }
+    [[nodiscard]] const fs::path& copies() const noexcept { return copies_; }
+
+  private:
+    static constexpr int kRemoverWaitMs = 1000;
+
+    static hx::UniqueFd start_remover(const std::array<fs::path, 2>& dirs) noexcept {
+        std::array<hx::UniqueFd, 2> parents = {
+            hx::UniqueFd(open(dirs[0].parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)),
+            hx::UniqueFd(open(dirs[1].parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)),
+        };
+        std::array<int, 2> ends{};
+        if (!parents[0].valid() || !parents[1].valid() ||
+            socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends.data()) != 0) {
+            return {};
+        }
+        hx::UniqueFd ours(ends[0]);
+        const hx::UniqueFd theirs(ends[1]);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            const pid_t remover = chdir("/") == 0 ? fork() : -1;
+            if (remover != 0) {
+                _exit(remover > 0 ? 0 : 1);
+            }
+            setsid();
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+            prctl(PR_SET_NAME, "hx-tmpdir", 0, 0, 0);
+            dup2(theirs.get(), 0);
+            dup2(parents[0].get(), 1);
+            dup2(parents[1].get(), 2);
+            static_cast<void>(close_range(3, ~0U, 0));
+            char byte = 0;
+            ssize_t got = 0;
+            do {
+                got = read(STDIN_FILENO, &byte, 1);
+            } while (got > 0 || (got < 0 && errno == EINTR));
+            if (fchdir(2) == 0) {
+                remove_tree(dirs[1].filename());
+            }
+            if (fchdir(1) == 0) {
+                remove_tree(dirs[0].filename());
+            }
+            _exit(0);
+        }
+        int status = -1;
+        while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        return status == 0 ? std::move(ours) : hx::UniqueFd();
+    }
+
+    fs::path tmp_;
+    fs::path copies_;
+    std::array<hx::UniqueFd, 2> held_;
+    hx::UniqueFd remover_;
+};
 
 class CurlGlobal {
   public:
@@ -246,18 +282,16 @@ int run(const std::vector<std::string_view>& argv) {
         throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
     }
     const hx::WallPolicy policy(project, options.read_paths, options.write_paths, options.unix_sockets);
-    const SessionDir tmp(temp_base(), "hx");
-    setenv("TMPDIR", tmp.path().c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
-    const SessionDir copies = make_copies_dir(project, options.quiet);
+    const SessionDirs dirs(project, options.quiet);
 
     static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
     if (options.judge) {
         policy.check();
     }
     std::optional<hx::Judge> judge =
-        options.judge ? std::optional(spawn_judge(policy, options, *options.judge, project, tmp.path())) : std::nullopt;
+        options.judge ? std::optional(spawn_judge(policy, options, *options.judge, project, dirs.tmp())) : std::nullopt;
     const CurlGlobal curl;
-    const hx::Sandbox sandbox = options.sandbox ? policy.confine(tmp.path(), copies.path()) : hx::Sandbox::none();
+    const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), dirs.copies()) : hx::Sandbox::none();
     if (sandbox.confined() && !sandbox.blocks_unix_sockets()) {
         fmt::print(stderr,
                    "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from connecting to unix sockets "
@@ -268,7 +302,7 @@ int run(const std::vector<std::string_view>& argv) {
     config.system_rules = policy.system_rules();
     config.confined_rules = policy.confined_rules();
     config.project = project;
-    config.copies = copies.path();
+    config.copies = dirs.copies();
     if (judge) {
         config.judge = judge->share_channel();
         config.judge_pinned = judge->pinned();

@@ -174,6 +174,10 @@ raises("zero timeout", "timeout must be a positive finite number", http.request,
 raises("negative timeout", "timeout must be a positive finite number", http.request, base .. "/ok", { timeout = -1 })
 raises("nan timeout", "timeout must be a positive finite number", http.request, base .. "/ok", { timeout = 0 / 0 })
 raises("infinite timeout", "timeout must be a positive finite number", http.request, base .. "/ok", { timeout = math.huge })
+local timed_ok, timed_err = host.timed(0.1, http.request, base .. "/slow", { timeout = 5 })
+check("a host.timed deadline stops the request", timed_ok, false)
+check("with timeout", timed_err, "timeout")
+check("a later request cleans up any temp files left by a timed-out one", http.request(base .. "/ok").status, 200)
 check("nothing is left in TMPDIR", #host.walk(dir, { glob = "tmp.*" }), 0)
 check("no hx-http temp files left in TMPDIR", #host.walk(dir, { glob = "hx-http-*" }), 0)
 
