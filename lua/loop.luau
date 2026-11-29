@@ -2289,8 +2289,8 @@ local function copy_tree(agent: Agent): string
 			end
 		end
 		if #present > 0 then
-			local result = git_in(agent, { "add", "--all", "--force", "--pathspec-from-file=-", "--pathspec-file-nul" },
-				table.concat(present))
+			local result = git_in(agent, { "--literal-pathspecs", "add", "--all", "--force", "--pathspec-from-file=-",
+				"--pathspec-file-nul" }, table.concat(present))
 			if result.code ~= 0 then
 				error("git add: " .. trim(result.err), 0)
 			end
@@ -2336,10 +2336,9 @@ local function make_copy(agent: Agent)
 	host.sh({ "cp", "-f", seed, index })
 	local stale = git_in(agent, { "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" })
 	if stale.code == 0 and stale.out ~= "" then
-		local result = git_in(agent, { "rm", "--cached", "-q", "--ignore-unmatch", "--pathspec-from-file=-",
-			"--pathspec-file-nul" }, stale.out)
+		local result = git_in(agent, { "update-index", "--force-remove", "-z", "--stdin" }, stale.out)
 		if result.code ~= 0 then
-			error("git rm: " .. trim(result.err), 0)
+			error("git update-index: " .. trim(result.err), 0)
 		end
 	end
 	agent.base = copy_tree(agent)

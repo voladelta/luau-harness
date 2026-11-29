@@ -812,16 +812,21 @@ print(select(3, host.wait(10)))
         self.assertNotIn("left out of the patch", report)
 
     def test_a_copy_agent_deletes_tracked_ignored_drops_untracked_and_keeps_utf8_names(self):
-        for name, body in [(".gitignore", "*.cfg\n"), ("app.cfg", "old\n"), ("tên.txt", "before\n")]:
+        for name, body in [(".gitignore", "*.cfg\n"), ("app.cfg", "old\n"), (":draft.cfg", "old\n"),
+                           ("tên.txt", "before\n")]:
             with open(os.path.join(self.project, name), "w") as f:
                 f.write(body)
         subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
-        subprocess.run(["git", "add", "-f", ".gitignore", "app.cfg", "tên.txt"], cwd=self.project, check=True)
+        subprocess.run(["git", "--literal-pathspecs", "add", "-f", ".gitignore", "app.cfg", ":draft.cfg", "tên.txt"],
+                       cwd=self.project, check=True)
         self.model.answer = agent_answers({
             "first": [call("bash", {"command": "rm app.cfg && echo after > tên.txt"}, "x1"), say("done")],
-            "second": [call("bash", {"command": "echo changed > app.cfg"}, "y1"), say("done")],
+            "second": [call("bash", {"command": "echo changed > app.cfg && echo changed > :draft.cfg"}, "y1"),
+                       say("done")],
         })
-        untrack = 'host.sh({"git", "rm", "--cached", "app.cfg"}); return agents({ { name = "y", task = "second", copy = true } })'
+        untrack = ('host.write("app.cfg", "edited\\n"); '
+                   'host.sh({"git", "--literal-pathspecs", "rm", "--cached", "-f", "app.cfg", ":draft.cfg"}); '
+                   'return agents({ { name = "y", task = "second", copy = true } })')
         done = self.run_hx("go", script=[
             call("lua", {"code": 'return agents({ { name = "x", task = "first", copy = true } })'}, "c1"),
             call("lua", {"code": untrack}, "c2"),
@@ -833,7 +838,8 @@ print(select(3, host.wait(10)))
         self.assertNotIn("could not be read", lead[0])
         self.assertNotIn("left out of the patch", lead[0])
         self.assertIn("[it changed nothing in its copy that a patch carries]", lead[1])
-        self.assertIn("[left out of the patch, since git ignores them or they are hx's own: app.cfg]", lead[1])
+        self.assertIn("[left out of the patch, since git ignores them or they are hx's own: :draft.cfg, app.cfg]",
+                      lead[1])
 
     def test_copies_left_by_a_session_that_died_are_swept(self):
         copies = os.path.join(self.home, ".cache", "hx", "copies")
