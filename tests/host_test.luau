@@ -87,4 +87,8 @@ check("clip falls back to bytes when a line is too wide", parts, '["a\\nbbbb","b
 count, parts = clipped(host.clip(string.rep("\u{e9}", 10), 7))
 check("clip stays on a character boundary", parts, '["é","é"]')
 
+raises("host.cpus rejects non-number entries", "is not a CPU this process may run on", host.cpus, { "foo" })
+raises("host.cpus rejects boolean entries", "is not a CPU this process may run on", host.cpus, { false })
+raises("host.cpus rejects numeric strings", "is not a CPU this process may run on", host.cpus, { "0" })
+
 checks.done("host")

@@ -2169,7 +2169,7 @@ type Agent = {
 	copy: boolean,
 	dir: string?,
 	base: string?,
-	forced: string?,
+	forced: { string }?,
 	runs: number,
 	id: number?,
 	started: number,
@@ -2279,9 +2279,22 @@ local function copy_git(agent: Agent, ...: string): string
 end
 
 local function copy_tree(agent: Agent): string
+	local dir = agent.dir :: string
 	copy_git(agent, "add", "--all", "--", ".", ":!.hx")
 	if agent.forced then
-		copy_git(agent, "add", "--all", "--force", "--pathspec-from-file=" .. agent.forced, "--pathspec-file-nul")
+		local present = {}
+		for _, path in agent.forced do
+			local st = host.stat(dir .. "/" .. path)
+			if st and st.type ~= "dir" then
+				table.insert(present, path .. "\0")
+			end
+		end
+		if #present > 0 then
+			local result = git_in(agent, { "update-index", "--add", "-z", "--stdin" }, table.concat(present))
+			if result.code ~= 0 then
+				error("git update-index: " .. trim(result.err), 0)
+			end
+		end
 	end
 	return trim(copy_git(agent, "write-tree"))
 end
@@ -2315,15 +2328,19 @@ local function make_copy(agent: Agent)
 	local forced, tracked_ignored = {}, if listed.code == 0 then listed.out :: string else ""
 	for path in tracked_ignored:gmatch("[^%z]+") do
 		if host.stat(dir .. "/" .. path) then
-			table.insert(forced, path .. "\0")
+			table.insert(forced, path)
 		end
 	end
-	agent.forced = if #forced > 0 then dir .. ".forced" else nil
-	if agent.forced then
-		host.write(agent.forced, table.concat(forced))
-	end
+	agent.forced = if #forced > 0 then forced else nil
 	local seed, index = host.copies .. "/seed.index", ("%s/%s.index"):format(host.copies, agent.name)
 	host.sh({ "cp", "-f", seed, index })
+	local stale = git_in(agent, { "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" })
+	if stale.code == 0 and stale.out ~= "" then
+		local result = git_in(agent, { "update-index", "--force-remove", "-z", "--stdin" }, stale.out)
+		if result.code ~= 0 then
+			error("git update-index: " .. trim(result.err), 0)
+		end
+	end
 	agent.base = copy_tree(agent)
 	host.sh({ "cp", "-f", index, seed })
 end
@@ -2377,9 +2394,9 @@ end
 local function take_patch(agent: Agent): string
 	local dir = agent.dir :: string
 	local final = copy_tree(agent)
-	local files = copy_git(agent, "diff", "--name-only", "--no-renames", agent.base :: string, final):split("\n")
-	if files[#files] == "" then
-		table.remove(files)
+	local files = {}
+	for path in copy_git(agent, "diff", "--name-only", "--no-renames", "-z", agent.base :: string, final):gmatch("[^%z]+") do
+		table.insert(files, path)
 	end
 	local lines = { "[it changed nothing in its copy that a patch carries]" }
 	if #files > 0 then
@@ -2394,8 +2411,7 @@ local function take_patch(agent: Agent): string
 		table.insert(lines, ("[left out of the patch, since git ignores them or they are hx's own: %s]"):format(
 			some(left)))
 	end
-	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s %s.since %s.forced"):format(quoted(dir), quoted(dir), quoted(dir),
-		quoted(dir)))
+	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s %s.since"):format(quoted(dir), quoted(dir), quoted(dir)))
 	agent.dir, agent.base, agent.forced = nil, nil, nil
 	return table.concat(lines, "\n")
 end
