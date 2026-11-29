@@ -6,6 +6,7 @@ local M = {}
 local largest_body = 64 * 1024 * 1024
 local too_large = "larger than 64 MiB"
 local seq = 0
+local stale: { string } = {}
 
 type Options = {
 	method: string?,
@@ -100,6 +101,8 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	seq += 1
 	local prefix = ("%s/hx-http-%d-%x"):format(temp_dir(), seq, math.random(0, 0x7fffffff))
 	local head_file, body_file = prefix .. ".head", prefix .. ".body"
+	table.insert(stale, head_file)
+	table.insert(stale, body_file)
 	local command: { string | number } = {
 		"curl",
 		"-sS",
@@ -154,7 +157,11 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 		end
 		return ran, h, herr, d, derr
 	end)
-	pcall(host.sh, { "rm", "-f", "--", head_file, body_file })
+	local rm_cmd: { string | number } = { "rm", "-f", "--", table.unpack(stale) }
+	local rm_ok, rm_result = pcall(host.sh, rm_cmd)
+	if rm_ok and type(rm_result) == "table" and rm_result.code == 0 then
+		stale = {}
+	end
 	if not ok then
 		error(result, 0)
 	end
