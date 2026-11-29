@@ -16,6 +16,9 @@ local M = host.load(host.default_loop, "=loop")()
 -- M.agent_model = "gemini-4-hydrogen"
 -- M.workflow = "rpi"
 
+-- M.before_turn = function(task) return host.read(".hx/context.txt") end
+-- M.before_finish = function(reply) return if host.sh("make check").code ~= 0 then "Fix the failing checks." else nil end
+
 -- A function of this project's own, which the model's code can call. `usage` is what the model reads about it;
 -- run returns what the code gets back, and raising reports an error to the model.
 -- table.insert(M.functions, {

@@ -57,6 +57,32 @@ starts as `host.model`, the model `--model` or `HX_MODEL` chose with its alias r
 `M.Conversation.new(model)` is asked on that model instead, through the same endpoint;
 `M.request(system, steps, model)` takes the model as its last argument, and a replacement has to pass it on.
 
+The built-in loop offers two optional hooks for the lead, not subagents:
+
+- `M.before_turn(task)` runs once per accepted task or interactive message, before the first model request. A
+  returned string is appended to that message as context; return `nil` to add nothing.
+- `M.before_finish(reply)` runs when a complete reply without tool calls would end the turn, before it is
+  printed. Return `nil` to accept it, or return a string to send back to the model as a new message. The rejected
+  reply stays in the conversation but is not printed. `M.finish_retries` (2 by default) limits how many such
+  retries a turn gets, within `M.max_replies`. A rejection with no retries left fails the turn and reports the
+  last feedback instead of printing the draft. The hook does not run on interruption, errors, the reply-limit
+  fallback, or end of input.
+
+For example, a project can require its checks to pass before accepting the model's final answer:
+
+```lua
+function M.before_finish(reply)
+    local check = host.sh("make check", { timeout = 60 })
+    if check.code ~= 0 then
+        return "Run make check, fix the failures, and then report."
+    end
+    return nil
+end
+```
+
+Hook errors fail the turn. Commands in hooks run through `host.sh` under the same wall as other commands;
+their output is not sent to the model unless the hook returns it.
+
 The system prompt shows the project's layout, so the model's first call need not be a listing: the files git
 lists, tracked or new and not ignored, as a tree of at most `M.layout_lines` (60) lines, directories first. With
 `M.layout_lines = 20`, this repository is:

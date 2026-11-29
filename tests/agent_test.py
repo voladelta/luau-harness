@@ -259,6 +259,11 @@ class AgentTest(unittest.TestCase):
         return subprocess.run([HX, *args], cwd=self.project, env=self.env(**env), input=stdin,
                               capture_output=True, text=True, timeout=60)
 
+    def overlay(self, source):
+        os.makedirs(os.path.join(self.project, ".hx"), exist_ok=True)
+        with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
+            f.write("local M = host.load(host.default_loop, '=loop')()\n" + source + "\nreturn M\n")
+
     def shell(self, command):
         path = os.path.dirname(HX) + ":" + os.environ["PATH"]
         return subprocess.run(["bash", "-c", command], cwd=self.project, env=self.env(PATH=path),
@@ -521,6 +526,65 @@ end
         self.assertIn("stopped after 2 model replies", done.stderr)
         self.assertIn("Write your final report now", self.model.requests[2]["input"][-1]["content"][-1]["text"])
 
+    def test_before_turn_adds_context_once_before_the_first_request(self):
+        self.overlay("""
+function M.before_turn(task)
+    host.log("starting " .. task)
+    return "Context for " .. task
+end
+""")
+        done = self.run_hx("go", script=[call("lua", {"code": "return 1"}), say("done")])
+        self.assertEqual((done.returncode, done.stdout), (0, "done\n"), done.stderr)
+        self.assertEqual(done.stderr.count("starting go"), 1)
+        self.assertEqual(self.model.requests[0]["input"], [said("go", "Context for go")])
+        self.assertEqual(self.model.requests[1]["input"][0], said("go", "Context for go"))
+
+    def test_before_finish_sends_feedback_without_printing_the_rejected_reply(self):
+        self.overlay("""
+function M.before_finish(reply)
+    if reply.steps[1].content[1].text == "draft" then
+        return "Run the checks before reporting."
+    end
+end
+""")
+        done = self.run_hx("go", script=[say("draft"), say("checked")])
+        self.assertEqual((done.returncode, done.stdout), (0, "checked\n"), done.stderr)
+        self.assertEqual([request["input"] for request in self.model.requests], [
+            [said("go")],
+            [said("go"), text("draft"), said("Run the checks before reporting.")],
+        ])
+
+    def test_before_finish_cannot_retry_past_its_cap(self):
+        self.overlay("""
+M.finish_retries = 1
+function M.before_finish(reply)
+    local draft = reply.steps[1].content[1].text
+    if draft ~= "unneeded" then
+        return "Fix: " .. draft
+    end
+end
+""")
+        done = self.run_hx("go", script=[say("draft"), say("still wrong"), say("unneeded")])
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn("before_finish rejected the reply and no retries remain: Fix: still wrong", done.stderr)
+        self.assertEqual(len(self.model.requests), 2)
+
+    def test_before_finish_is_not_called_for_the_reply_limit_report(self):
+        self.overlay("""
+M.max_replies = 1
+function M.before_turn(task)
+    return "Checked turns only."
+end
+function M.before_finish(reply)
+    error("unexpected completion check")
+end
+""")
+        done = self.run_hx("go", script=[call("lua", {"code": "return 1"}), say("fallback report")])
+        self.assertEqual((done.returncode, done.stdout), (1, "fallback report\n"), done.stderr)
+        self.assertIn("stopped after 1 model replies", done.stderr)
+        self.assertNotIn("unexpected completion check", done.stderr)
+        self.assertEqual(self.model.requests[0]["input"], [said("go", "Checked turns only.")])
+
     def test_effort_is_sent_when_set_and_refused_when_it_is_no_effort(self):
         done = self.run_hx("go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -670,6 +734,25 @@ end
         self.assertEqual(asked[1]["input"], [said("make a.txt"), text("made it"), said("it is empty: fill it")])
         self.assertIn("[5 replies, 50 tokens in", done.stderr)
 
+    def test_stage_hooks_run_for_the_lead_but_not_for_subagents(self):
+        self.overlay("""
+function M.before_turn(task)
+    return "Hook context for " .. task
+end
+function M.before_finish(reply)
+    host.log("Completion check: " .. reply.steps[1].content[1].text)
+end
+""")
+        self.model.answer = agent_answers({"subtask": [say("agent done")]})
+        tasks = 'return agents({ { name = "a", task = "subtask" } })'
+        done = self.run_hx("go", script=[call("lua", {"code": tasks}), say("lead done")])
+        self.assertEqual((done.returncode, done.stdout), (0, "lead done\n"), done.stderr)
+        lead, agent, _ = self.model.requests
+        self.assertEqual(lead["input"], [said("go", "Hook context for go")])
+        self.assertEqual(agent["input"], [said("subtask")])
+        self.assertIn("Completion check: lead done", done.stderr)
+        self.assertNotIn("Completion check: agent done", done.stderr)
+
     def test_a_lead_that_answers_while_its_agents_work_is_told_to_wait(self):
         os.makedirs(os.path.join(self.project, ".hx"))
         with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
@@ -703,6 +786,23 @@ end
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, "Stopping.\nStopping without it.\n")
         self.assert_gone(int(read(self.project, "agent.pid")))
+
+    def test_before_finish_withholds_a_draft_while_agents_work(self):
+        self.overlay("""
+M.agent_wait = 0
+function M.before_finish(reply)
+    host.log("Completion check: " .. reply.steps[1].content[1].text)
+end
+""")
+        self.model.answer = agent_answers({"wait": [("hang", 30)]})
+        done = self.run_hx("go", script=[
+            call("lua", {"code": 'return agents({ { name = "slow", task = "wait" } })'}),
+            say("Unchecked draft."), say("Accepted reply.")])
+        self.assertEqual((done.returncode, done.stdout), (0, "Accepted reply.\n"), done.stderr)
+        self.assertIn("Completion check: Accepted reply.", done.stderr)
+        self.assertNotIn("Completion check: Unchecked draft.", done.stderr)
+        lead = [request for request in self.model.requests if task_of(request) == "go"]
+        self.assertIn("Your agents are still at work: slow.", lead[-1]["input"][-1]["content"][0]["text"])
 
     def test_a_stop_ends_the_agents_and_what_they_run(self):
         self.model.answer = agent_answers({
@@ -1472,6 +1572,27 @@ end
             os.close(master)
         self.assertEqual(self.model.requests[1]["input"], [said("hello", "again")])
 
+    def test_before_finish_is_not_called_on_an_interrupted_turn(self):
+        self.overlay("""
+function M.before_finish(reply)
+    host.log("Completion check ran")
+end
+""")
+        self.model.script = [("hang", 30)]
+        with subprocess.Popen([HX, "go"], cwd=self.project, env=self.env(), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertTrue(self.model.hanging.wait(timeout=10))
+                process.send_signal(signal.SIGINT)
+                out, err = process.communicate(timeout=20)
+                self.assertEqual((process.returncode, out), (130, ""), err)
+                self.assertNotIn("Completion check ran", err)
+            finally:
+                process.kill()
+        done = self.run_hx("go again", script=[say("done")])
+        self.assertEqual((done.returncode, done.stdout), (0, "done\n"), done.stderr)
+        self.assertIn("Completion check ran", done.stderr)
+
     def test_a_failed_turn_returns_to_the_prompt(self):
         self.model.script = [call("bash", {"command": "echo ran"}), (400, {"error": {"message": "no such model"}}),
                              say("after the failure")]
@@ -1496,6 +1617,31 @@ end
         steps = self.model.requests[2]["input"]
         self.assertEqual([s["type"] for s in steps], ["user_input", "function_call", "function_result", "user_input"])
         self.assertEqual(steps[2:], [{"type": "function_result", "call_id": "call_1", "name": "lua", "result": [part("ran\n[exit 0]")]}, said("again")])
+
+    def test_a_failed_before_turn_leaves_the_task_out_of_history(self):
+        self.overlay("""
+function M.before_turn(task)
+    if task == "rejected task" then
+        error("startup check failed")
+    end
+    return "Context for " .. task
+end
+""")
+        self.model.script = [say("done")]
+        master, slave = pty.openpty()
+        with subprocess.Popen([HX], cwd=self.project, env=self.env(), stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            os.close(slave)
+            try:
+                os.write(master, b"rejected task\naccepted task\n\x04")
+                out, err = process.communicate(timeout=20)
+                self.assertEqual((process.returncode, out), (0, "done\n"), err)
+                self.assertIn("startup check failed", err)
+            finally:
+                process.kill()
+                os.close(master)
+        self.assertEqual([request["input"] for request in self.model.requests],
+                         [[said("accepted task", "Context for accepted task")]])
 
     def test_a_pasted_message_is_one_message(self):
         self.model.script = [say("one"), say("two"), say("three")]

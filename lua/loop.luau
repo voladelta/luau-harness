@@ -32,6 +32,9 @@ local M = {}
 
 M.model = host.model
 M.max_replies = 200
+M.finish_retries = 2
+M.before_turn = nil :: ((string) -> string?)?
+M.before_finish = nil :: ((Reply) -> string?)?
 M.compact_at = 150000
 M.output_limit = 30000
 M.call_seconds = 600
@@ -1861,15 +1864,18 @@ function M.agents_reminder(names: { string }): string
 		.. "your answer."):format(table.concat(names, ", "))
 end
 
-local function turn(system: string, talk: Conversation): Reply
+local function turn(system: string, talk: Conversation)
 	local reminded = 0
 	local waited = false
-	for _ = 1, M.max_replies do
+	local max_replies = M.max_replies
+	local retries = M.finish_retries
+	local before_finish = if live.turns == 1 and not live.agent then M.before_finish else nil
+	for count = 1, max_replies do
 		local reply = ask(system, talk)
 		local cut_off = reply.status == "incomplete"
-		show_text(reply)
 		local calls = talk:reply(reply.steps)
 		if #calls > 0 then
+			show_text(reply)
 			talk:answer(function(call)
 				if cut_off then
 					return "error: this call was cut off by the output limit and did not run. Send it again, smaller.", true
@@ -1890,24 +1896,38 @@ local function turn(system: string, talk: Conversation): Reply
 				M.compact(system, talk)
 			end
 		elseif cut_off then
+			show_text(reply)
 			talk:say("Your reply was cut off by the output limit. Continue.")
 		else
 			local busy = if live.turns == 1 and not live.agent and not waited then at_work() else {}
-			if #busy == 0 then
-				return reply
+			if #busy > 0 then
+				if not before_finish then
+					show_text(reply)
+				end
+				waited = true
+				talk:say(M.agents_reminder(busy))
+				continue
 			end
-			waited = true
-			talk:say(M.agents_reminder(busy))
+			local feedback = if before_finish then before_finish(reply) else nil
+			if feedback == nil then
+				show_text(reply)
+				return
+			end
+			if retries <= 0 or count == max_replies then
+				error("before_finish rejected the reply and no retries remain: " .. M.printable(feedback), 0)
+			end
+			retries -= 1
+			talk:say(feedback)
 		end
 	end
 	talk:say(("You have used all %d replies this task allows. Do not call any more tools. Write your final "
-		.. "report now: what you changed, what you checked, what is left."):format(M.max_replies))
+		.. "report now: what you changed, what you checked, what is left."):format(max_replies))
 	local reply = ask(system, talk)
 	show_text(reply)
 	if #talk:reply(reply.steps) > 0 then
 		talk:abandon("the reply limit was reached")
 	end
-	error(("stopped after %d model replies without a final answer"):format(M.max_replies), 0)
+	error(("stopped after %d model replies without a final answer"):format(max_replies), 0)
 end
 
 local started_at, started_ns = host.wall_time()
@@ -2385,6 +2405,16 @@ function M.resumed(talk: Conversation, named: string)
 	progress(("hx: going on from %s, %d steps"):format(path, #talk.steps))
 end
 
+local function lead_turn(system: string, talk: Conversation, task: string)
+	local before_turn = M.before_turn
+	local context = if before_turn then before_turn(task) else nil
+	talk:say(task)
+	if context ~= nil then
+		talk:say(context)
+	end
+	M.turn(system, talk)
+end
+
 function M.main(): number
 	local system = M.system_prompt()
 	local lead = M.lead_prompt()
@@ -2411,8 +2441,7 @@ function M.main(): number
 		if task:match("^%s*$") then
 			error('no task: give it as arguments, as in hx "fix the tests", or on stdin', 0)
 		end
-		talk:say(task)
-		local ok, err = host.try(M.turn, system, talk)
+		local ok, err = host.try(lead_turn, system, talk, task)
 		save(system, talk.steps, log_path)
 		report()
 		if not ok then
@@ -2437,8 +2466,7 @@ function M.main(): number
 			break
 		end
 		if not line:match("^%s*$") then
-			talk:say(line)
-			local ok, err = host.try(M.turn, system, talk)
+			local ok, err = host.try(lead_turn, system, talk, line)
 			if not ok then
 				if err == "terminated" then
 					save(system, talk.steps, log_path)
