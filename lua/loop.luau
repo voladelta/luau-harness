@@ -2404,9 +2404,9 @@ function M.resumed(talk: Conversation, named: string)
 end
 
 local function lead_turn(system: string, talk: Conversation, task: string)
-	talk:say(task)
 	local before_turn = M.before_turn
 	local context = if before_turn then before_turn(task) else nil
+	talk:say(task)
 	if context ~= nil then
 		talk:say(context)
 	end

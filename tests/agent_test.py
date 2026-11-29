@@ -1601,6 +1601,31 @@ end
         self.assertEqual([s["type"] for s in steps], ["user_input", "function_call", "function_result", "user_input"])
         self.assertEqual(steps[2:], [{"type": "function_result", "call_id": "call_1", "name": "lua", "result": [part("ran\n[exit 0]")]}, said("again")])
 
+    def test_a_failed_before_turn_leaves_the_task_out_of_history(self):
+        self.overlay("""
+function M.before_turn(task)
+    if task == "rejected task" then
+        error("startup check failed")
+    end
+    return "Context for " .. task
+end
+""")
+        self.model.script = [say("done")]
+        master, slave = pty.openpty()
+        with subprocess.Popen([HX], cwd=self.project, env=self.env(), stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            os.close(slave)
+            try:
+                os.write(master, b"rejected task\naccepted task\n\x04")
+                out, err = process.communicate(timeout=20)
+                self.assertEqual((process.returncode, out), (0, "done\n"), err)
+                self.assertIn("startup check failed", err)
+            finally:
+                process.kill()
+                os.close(master)
+        self.assertEqual([request["input"] for request in self.model.requests],
+                         [[said("accepted task", "Context for accepted task")]])
+
     def test_a_pasted_message_is_one_message(self):
         self.model.script = [say("one"), say("two"), say("three")]
         master, slave = pty.openpty()
