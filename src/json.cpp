@@ -100,7 +100,9 @@ int l_decode(lua_State* L) {
         if (frame.array) {
             lua_rawseti(L, -2, frame.index++);
         } else if (is_null(L, -1)) {
-            lua_pop(L, 2);
+            lua_pop(L, 1);
+            lua_pushnil(L);
+            lua_rawset(L, -3);
         } else {
             lua_rawset(L, -3);
         }

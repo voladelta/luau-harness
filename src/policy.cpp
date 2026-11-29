@@ -48,6 +48,10 @@ std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<
             continue;
         }
         if (part == "..") {
+            std::error_code ec;
+            if (within(resolved, writable) || !fs::is_directory(resolved, ec)) {
+                return std::nullopt;
+            }
             resolved = resolved.parent_path();
             continue;
         }
@@ -246,12 +250,17 @@ std::vector<Rule> WallPolicy::system_rules() const {
         }
     }
     const std::vector<fs::path> writable = writable_roots();
-    std::erase_if(rules, [&](const Rule& rule) {
+    std::vector<Rule> settled;
+    settled.reserve(rules.size());
+    for (Rule& rule : rules) {
         const std::optional<fs::path> whole = resolve_trusted(rule.path, writable);
-        return !whole || within(*whole, writable);
-    });
-    add_path_rules(rules, writable);
-    return rules;
+        if (whole && !within(*whole, writable)) {
+            rule.path = whole->string();
+            settled.push_back(std::move(rule));
+        }
+    }
+    add_path_rules(settled, writable);
+    return settled;
 }
 
 std::vector<Rule> WallPolicy::user_rules() const {
@@ -332,8 +341,8 @@ std::string WallPolicy::unwritable_path() const {
         const std::string_view entry(part.begin(), part.end());
         const std::optional<fs::path> whole = entry.starts_with('/') ? resolve_trusted(entry, writable) : std::nullopt;
         std::error_code ec;
-        if (whole && !within(*whole, writable) && fs::is_directory(entry, ec)) {
-            kept.append(kept.empty() ? "" : ":").append(entry);
+        if (whole && !within(*whole, writable) && fs::is_directory(entry, ec) && fs::is_directory(*whole, ec)) {
+            kept.append(kept.empty() ? "" : ":").append(whole->string());
         }
     }
     if (kept.empty()) {
