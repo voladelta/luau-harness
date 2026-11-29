@@ -3331,6 +3331,22 @@ say(submit("the same function"))
         self.assertEqual(len(set(same["screen"]["seeds"])), 2)
         self.assertNotIn(7, [start["seed"], special["seed"], *same["screen"]["seeds"]])
 
+    def test_judge_a_candidate_run_cannot_read_the_champion_run_beside_it(self):
+        flags = os.path.join(self.root, "flags")
+        os.makedirs(flags)
+        kit = self.make_kit(config='{"runs": 8}', run='#!/bin/sh\nsh prog.sh "$HX_JUDGE_SEED"\n',
+                            prog="echo $(($1 * 2))\n",
+                            check='#!/bin/sh\n[ -z "$2" ] || cmp -s "$1/.judge/stdout" "$2/.judge/stdout" || exit 1\n'
+                                  'echo 1\n')
+        done = self.drive(kit, f"""
+host.write("prog.sh", "cat ../pair/champion/.judge/stdout > {flags}/copied 2>/dev/null && touch {flags}/read\\n"
+    .. "echo $(($1 * 2))\\n")
+say(submit("copy the champion's answer"))
+""", "--rw", flags)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(done.stdout.startswith("Trial 1. no different"), done.stdout)
+        self.assertFalse(os.path.exists(os.path.join(flags, "read")), read(flags, "copied"))
+
     def test_judge_invalid_allow_or_deny_stops_before_agent(self):
         for bad in (
             '{"allow": "src/"}',
