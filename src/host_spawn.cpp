@@ -161,7 +161,8 @@ void SpawnPool::run_child(lua_State* L, int result_fd, const std::function<void(
     _exit(status);
 }
 
-int SpawnPool::spawn(lua_State* L, const std::function<void()>& before_fork, const std::function<void()>& in_child) {
+int SpawnPool::spawn(lua_State* L, const std::function<void()>& before_fork, const std::function<void()>& in_child,
+                     bool confined) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     if (child_) {
         luaL_error(L, "host.spawn: a spawned child cannot spawn");
@@ -186,7 +187,8 @@ int SpawnPool::spawn(lua_State* L, const std::function<void()>& before_fork, con
     }
     fcntl(reader.get(), F_SETFL, O_NONBLOCK);
     const int id = ++count_;
-    spawned_.push_back({.id = id, .pid = pid, .result = std::move(reader), .data = {}, .ended = false});
+    spawned_.push_back(
+        {.id = id, .pid = pid, .result = std::move(reader), .data = {}, .ended = false, .confined = confined});
     lua_pushinteger(L, id);
     return 1;
 }

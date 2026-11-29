@@ -2,7 +2,7 @@
 
 | | Allowed |
 |---|---|
-| Write | the project directory (where you start `hx`), a private `$TMPDIR` that is removed when `hx` ends, killed or not, `--rw` paths |
+| Write | the project directory (where you start `hx`), a private `$TMPDIR` and a private directory for copies of the project (`host.copies`, under `~/.cache/hx/copies`), both removed when `hx` ends, killed or not, `--rw` paths |
 | Read | the above, plus `/usr /bin /sbin /lib* /etc /opt /proc /sys /nix/store`, the directories on your `PATH` (below), your git configuration (below), trust roots (below), `--ro` paths |
 | Devices | `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` |
 | Everything else | cannot be opened: the rest of your home directory, other terminals, other projects |
@@ -41,6 +41,9 @@ Also in force:
 - `hx` refuses to start in `/`, in your home directory or in any directory that contains it, such as `/home`,
   where the wall would leave your home directory open. It refuses a `--ro` or `--rw` path of that kind too.
 - No setuid program can raise privileges (`no_new_privs`), so `sudo` does not work inside.
+- Under a judge whose kit sets `cpus`, a seccomp filter answers `sched_setaffinity` with success and does
+  nothing, in the session and in the judge, so neither can step onto the other's CPUs: `taskset`, `numactl` and
+  thread pinning run, and everything stays on the CPUs its side was given.
 - On Linux 6.12 or later, confined processes cannot signal processes outside the sandbox or reach their
   abstract unix sockets.
 - Unix sockets by path are walled off too. From Landlock ABI 9 the kernel refuses a connection to a socket whose

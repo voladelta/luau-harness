@@ -2,6 +2,7 @@
 #define HX_HOST_H_
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -46,7 +47,11 @@ struct HostConfig {
     std::vector<std::pair<std::string, std::string>> extensions;
     std::vector<std::pair<std::string, std::string>> skills;
     std::vector<Rule> system_rules;
+    std::vector<Rule> confined_rules;
+    std::filesystem::path project;
+    std::filesystem::path copies;
     UniqueFd judge;
+    bool judge_pinned = false;
     std::string workflow;
     std::string resume;
 };

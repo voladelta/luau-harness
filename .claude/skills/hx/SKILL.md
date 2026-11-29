@@ -100,6 +100,10 @@ return agents({
   read it first; commands are not checked.
 - A report names the files the agent wrote and the log its conversation is in.
   `agents({ { name = "parser", stop = true } })` stops an agent at work.
+- `copy = true` in a task: the agent works alone in a fresh copy of the project (on disk in `host.copies`,
+  reflinked where the filesystem can), with the project itself out of its reach, and its report gives its
+  change as a patch to take with `git apply` or leave, and names what it changed that the patch leaves out: for
+  ideas that compete or touch the same files.
 - A task for a name that already has an agent goes on in that agent's conversation: send work back to be fixed
   under the name that did it. A new name starts a new agent.
 - The call returns after `M.agent_wait` seconds at most (270), with the reports so far and a line for each
@@ -109,7 +113,7 @@ return agents({
   implement): the lead, Carbon unless `--model` names another, researches and plans, agents implement, and it
   verifies and sends back what fails. Inside any session, `skill("rpi")` is the same procedure.
 - In `.hx/loop.luau`: `M.agent_model`, `M.agent_limit` (8 at once), `M.agent_wait`, `M.agent_seconds` (1800 a
-  run) and `M.agent_prompt`. `M.workflow = "NAME"` starts every session under that skill, as `--rpi` does under
+  run), `M.agent_prompt` and `M.agent_copy_prompt`. `M.workflow = "NAME"` starts every session under that skill, as `--rpi` does under
   `rpi`, and a project's own `.hx/skills/rpi/SKILL.md` takes the built-in one's place.
 
 ## Extensions
@@ -245,14 +249,15 @@ with a `main` function is a module: `main()` runs, and the number it returns is 
 | `host.walk(dir, {glob=, depth=})`, `host.stat(path)` | every path under `dir`, sorted, `.git` left out, `"**/*.luau"`; `{type, size, mtime, mode, target, revision}` of a path, a link not followed (`revision` tracks file identity, size and timestamps). Or `nil, error` |
 | `host.load(source, name, env?)` | a function, or `nil, error` |
 | `host.try(fn, ...)`, `host.timed(seconds, fn, ...)` | `true, ...` or `false, error` |
-| `host.spawn(fn, ...)` | an id: forks hx, and the child runs `fn(...)` in a copy of the VM while the parent goes on. Only files and the string `fn` returns reach the parent |
+| `host.spawn(fn, ...)` | an id: forks hx, and the child runs `fn(...)` in a copy of the VM while the parent goes on. Only files and the string `fn` returns reach the parent. `host.spawn({ cwd = DIR }, fn, ...)` runs it in `DIR`, outside the project, which is then out of its reach |
+| `host.cpus(list?)` | the CPUs this process may use; with a list, pins it and all it starts to those for good (a later request for others changes nothing) |
 | `host.wait(seconds?)` | `id, ok, text` for the first child that has ended (`text` is what `fn` returned or raised), or `nil, running` when none ends in time |
 | `host.stop(id)` | asks child `id` to stop (SIGTERM); `host.wait` then returns it as `false, "terminated"` |
 | `host.clip(text, limit)` | `text`, or `head, tail` when it is longer |
 | `host.log(text)`, `host.input(prompt)` | a line to stderr; a line from stdin, or `nil` at its end |
 | `host.sleep(seconds)`, `host.env(name)` | |
 | `host.wall_time()`, `host.printable(text)` | epoch `seconds, nanoseconds`; `text` without terminal control characters (other than tab and newline) or reordering marks |
-| `host.args`, `host.cwd`, `host.model`, `host.sandboxed`, `host.quiet`, `host.tty`, `host.interactive`, `host.judged`, `host.workflow`, `host.resume`, `host.default_loop` | values, not calls (`tty` for stdout, `interactive` for a prompt, `judged` for `--judge`, `workflow` for `"rpi"` or `nil`, `resume` for `--resume` or `nil`) |
+| `host.args`, `host.cwd`, `host.model`, `host.sandboxed`, `host.quiet`, `host.tty`, `host.interactive`, `host.judged`, `host.judge_pinned`, `host.copies`, `host.workflow`, `host.resume`, `host.default_loop` | values, not calls (`tty` for stdout, `interactive` for a prompt, `judged` for `--judge`, `judge_pinned` when its kit gave it CPUs of its own, `copies` for the session's copies of the project, `workflow` for `"rpi"` or `nil`, `resume` for `--resume` or `nil`) |
 | `host.endpoints`, `host.extensions`, `host.skills` | read-only tables: reachable endpoints (`true` when keyed or keyless), built-in extension sources and built-in `SKILL.md` texts |
 | `json.encode(value, {indent=})`, `json.decode(text)`, `json.array(t)`, `json.null` | keys are written sorted; `indent` puts a member on each line |
 
@@ -269,9 +274,14 @@ could otherwise make the number only look better.
 - A kit is a directory outside the wall: `run` (required, executable, exits 0 when it worked, timed by hx),
   optional `build`, optional `check DIR` (runs in the kit's directory, exits 0 when the output in
   `DIR/.judge/stdout` is right; a number on its last line is the score, higher is better), optional `kit.json`
-  (`{"runs": 5, "margin": 0.02, "timeout": 600, "blind": false}`).
-- Keep the answers in `check`: the candidate's code can read `run`. Before trusting a kit, try it on the
-  unchanged project and on a change known to be bad.
+  (`{"runs": 5, "margin": 0.02, "timeout": 600, "blind": false}`, plus `allow` and `deny` path patterns that
+  limit what a submission may change, and `cpus`, which gives the judge that many CPUs of its own so that agents
+  given `copy = true` can work while it measures).
+- Keep the answers in `check`: the candidate's code can read `run`. Better, need none: `run` and `check` see
+  `HX_JUDGE_SEED`, new for each pair and the same for both of its runs, and a candidate is checked as
+  `check DIR REF`, with the champion's run of that pair in `REF`. A `run` that makes its inputs from the seed and
+  a `check` that compares `DIR` with `REF` meet inputs no submission was written for. Before trusting a kit, try
+  it on the unchanged project and on a change known to be bad.
 - `check` runs no file the model can write, in the project, the run's copy or a `--rw` path, and reads no `--rw`
   path: a toolchain it needs goes in a `--ro` path of its own, one that holds neither.
 - Verdicts, patches and `ledger.jsonl` go to `~/.local/state/hx/judge/PROJECT-TIME-XXXXXX`; `champion.patch`

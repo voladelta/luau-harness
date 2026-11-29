@@ -15,6 +15,7 @@
 #include <ctime>
 #include <exception>
 #include <filesystem>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -116,7 +117,7 @@ void check_kit(const fs::path& kit) {
     }
 }
 
-void await_judge(int channel) {
+std::vector<int> await_judge(int channel) {
     std::string line;
     char c = 0;
     while (line.size() < 4096) {
@@ -129,9 +130,17 @@ void await_judge(int channel) {
         }
         line += c;
     }
-    if (line != "ready") {
+    std::vector<int> session_cpus;
+    std::istringstream words(line);
+    std::string first;
+    words >> first;
+    for (int cpu = 0; words >> cpu;) {
+        session_cpus.push_back(cpu);
+    }
+    if (first != "ready" || !words.eof()) {
         throw UsageError(line.empty() ? "the judge did not start" : fmt::format("the judge cannot start: {}", line));
     }
+    return session_cpus;
 }
 
 }  // namespace
@@ -174,8 +183,15 @@ Judge spawn_judge(const std::string& kit_dir, const fs::path& project, const Jud
     child_end.reset();
     const int channel = parent_end.get();
     Judge judge(pid, std::move(parent_end), std::move(state));
-    await_judge(channel);
+    if (const std::vector<int> session_cpus = await_judge(channel); !session_cpus.empty()) {
+        judge.pin(session_cpus);
+    }
     return judge;
+}
+
+void Judge::pin(const std::vector<int>& session_cpus) {
+    pin_cpus(session_cpus);
+    pinned_ = true;
 }
 
 UniqueFd Judge::share_channel() const {

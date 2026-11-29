@@ -183,4 +183,31 @@ check("and keeps arguments intact", prefix, "left:right")
 check("and still reseeds child PRNG without _G.math",
 	child_draw ~= parent_without_math and child_draw ~= done[without_math_two].text, true)
 
+local project = host.cwd
+local apart = dir .. "apart"
+host.sh({ "mkdir", "-p", apart })
+host.write("kept.txt", "the project's\n")
+local moved = host.spawn({ cwd = apart }, function()
+	local inside = host.write("here.txt", "mine\n")
+	local outside, why = host.write(project .. "/kept.txt", "the child's\n")
+	local pwd = host.sh("pwd").out:gsub("\n$", "")
+	return table.concat({ host.cwd, pwd, tostring(inside), tostring(outside), tostring(why),
+		tostring(host.read(project .. "/kept.txt")) }, "|")
+end)
+done = wait_all(10)
+local real = host.sh({ "realpath", apart }).out:gsub("\n$", "")
+local cwd, pwd, inside, outside, why, kept = table.unpack(done[moved].text:split("|"))
+check("a child given a cwd has it as host.cwd", cwd, real)
+check("and as its directory", pwd, real)
+check("where it writes", inside, "true")
+check("and finds it there", host.read(apart .. "/here.txt"), "mine\n")
+check("but it cannot write the project", outside, "nil")
+has("refused by the wall", why, "Permission denied")
+check("nor read it", kept, "nil")
+check("and which stays as it was", host.read("kept.txt"), "the project's\n")
+raises("a cwd inside the project", "cwd must be outside the project", host.spawn, { cwd = "." }, function() end)
+raises("a cwd that is not a directory", "is not a directory", host.spawn, { cwd = apart .. "/here.txt" },
+	function() end)
+raises("options other than cwd", "the options are { cwd = DIR }", host.spawn, {}, function() end)
+
 checks.done("spawn")

@@ -127,6 +127,29 @@ void add_path_rules(std::vector<Rule>& rules, const std::vector<fs::path>& writa
     }
 }
 
+void keep_off(std::vector<Rule>& rules, Rule rule, const fs::path& project) {
+    std::error_code ec;
+    const fs::path whole = fs::weakly_canonical(rule.path, ec);
+    if (ec || beneath(whole, project)) {
+        return;
+    }
+    if (!beneath(project, whole)) {
+        rules.push_back(std::move(rule));
+        return;
+    }
+    fs::path dir = whole;
+    for (const fs::path& part : project.lexically_relative(whole)) {
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code link_ec;
+            const fs::path real = fs::canonical(it->path(), link_ec);
+            if (it->path().filename() != part && !link_ec && !beneath(real, project)) {
+                rules.push_back({.path = real.string(), .access = rule.access, .required = false, .inert = rule.inert});
+            }
+        }
+        dir /= part;
+    }
+}
+
 }  // namespace
 
 WallPolicy::WallPolicy(fs::path project, std::vector<std::string> read_paths, std::vector<std::string> write_paths,
@@ -270,10 +293,25 @@ std::vector<Rule> WallPolicy::agent_rules(const fs::path& tmp) const {
     return rules;
 }
 
-Sandbox WallPolicy::confine(const fs::path& tmp) const {
+std::vector<Rule> WallPolicy::confined_rules(const fs::path& tmp) const {
+    std::vector<Rule> rules;
+    for (std::vector<Rule> given : {system_rules(), user_rules()}) {
+        for (Rule& rule : given) {
+            keep_off(rules, std::move(rule), project_);
+        }
+    }
+    rules.push_back({.path = tmp.string(), .access = Access::Write, .required = true});
+    return rules;
+}
+
+Sandbox WallPolicy::confine(const fs::path& tmp, const std::optional<fs::path>& copies) const {
     check();
+    std::vector<Rule> rules = agent_rules(tmp);
+    if (copies) {
+        rules.push_back({.path = copies->string(), .access = Access::Write, .required = true});
+    }
     try {
-        return Sandbox::confine(agent_rules(tmp), unix_sockets_);
+        return Sandbox::confine(rules, unix_sockets_);
     } catch (const SandboxError& error) {
         throw UsageError(fmt::format("no sandbox: {}. Pass --no-sandbox to run without one.", error.what()));
     }
