@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <span>
@@ -110,7 +111,9 @@ class SpawnPool {
     ~SpawnPool() = default;
 
     [[nodiscard]] bool empty() const noexcept { return spawned_.empty(); }
-    int spawn(lua_State* L, const std::function<void()>& before_fork, const std::function<void()>& in_child);
+    [[nodiscard]] bool all_confined() const noexcept { return std::ranges::all_of(spawned_, &Spawned::confined); }
+    int spawn(lua_State* L, const std::function<void()>& before_fork, const std::function<void()>& in_child,
+              bool confined);
     int wait(lua_State* L, double deadline);
     int stop(lua_State* L);
 
@@ -121,6 +124,7 @@ class SpawnPool {
         UniqueFd result;
         std::string data;
         bool ended = false;
+        bool confined = false;
     };
 
     static void drain(Spawned& child);

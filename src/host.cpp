@@ -1,11 +1,13 @@
 #include "host.h"
 
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <csignal>
 #include <cstddef>
 #include <cstdio>
@@ -15,6 +17,8 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -308,6 +312,46 @@ int l_wall_time(lua_State* L) {
     return 2;
 }
 
+int l_cpus(lua_State* L) {
+    std::vector<int> usable;
+    try {
+        usable = usable_cpus();
+    } catch (const SandboxError& error) {
+        luaL_error(L, "host.cpus: %s", error.what());
+    }
+    if (lua_isnoneornil(L, 1)) {
+        lua_createtable(L, static_cast<int>(usable.size()), 0);
+        for (std::size_t i = 0; i < usable.size(); ++i) {
+            lua_pushinteger(L, usable[i]);
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+        return 1;
+    }
+    luaL_checktype(L, 1, LUA_TTABLE);
+    std::vector<int> cpus;
+    const int count = lua_objlen(L, 1);
+    for (int i = 1; i <= count; ++i) {
+        lua_rawgeti(L, 1, i);
+        const double value = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        const bool whole = value >= 0 && value < CPU_SETSIZE && value == std::floor(value);
+        const int cpu = whole ? static_cast<int>(value) : -1;
+        if (std::ranges::find(usable, cpu) == usable.end()) {
+            luaL_error(L, "host.cpus: cpus[%d] is not a CPU this process may run on", i);
+        }
+        cpus.push_back(cpu);
+    }
+    if (cpus.empty()) {
+        luaL_error(L, "host.cpus: name at least one CPU");
+    }
+    try {
+        pin_cpus(cpus);
+    } catch (const SandboxError& error) {
+        luaL_error(L, "host.cpus: %s", error.what());
+    }
+    return 0;
+}
+
 }  // namespace
 
 Host::Host(HostConfig config, const Sandbox& sandbox, bool* memory_refused)
@@ -371,8 +415,15 @@ int Host::write_file(lua_State* L) {
 
 int Host::judge(lua_State* L) {
     Host& host = of(L);
-    if (host.judge_->valid() && !lua_isnoneornil(L, 1) && !host.spawn_->empty()) {
-        luaL_error(L, "host.judge: cannot submit while a spawned child has not been waited for");
+    if (host.judge_->valid() && !lua_isnoneornil(L, 1)) {
+        if (!host.config_.judge_pinned && !host.spawn_->empty()) {
+            luaL_error(L, "host.judge: cannot submit while a spawned child has not been waited for");
+        }
+        if (!host.spawn_->all_confined()) {
+            luaL_error(L,
+                       "host.judge: cannot submit while a spawned child that can write the project has not been "
+                       "waited for");
+        }
     }
     return host.judge_->exchange(L, host.deadline_);
 }
@@ -384,8 +435,36 @@ int Host::judge_owed(lua_State* L) {
 
 int Host::spawn(lua_State* L) {
     Host& host = of(L);
-    if (host.judge_->owed() > 0) {
+    if (!host.config_.judge_pinned && host.judge_->owed() > 0) {
         luaL_error(L, "host.spawn: cannot spawn while the judge owes a verdict");
+    }
+    std::string cwd;
+    std::optional<Wall> wall;
+    if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "cwd");
+        if (lua_type(L, -1) != LUA_TSTRING) {
+            luaL_error(L, "host.spawn: the options are { cwd = DIR }");
+        }
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::canonical(lua_tostring(L, -1), ec);
+        if (ec || !std::filesystem::is_directory(dir, ec)) {
+            luaL_error(L, "host.spawn: cwd %s is not a directory", lua_tostring(L, -1));
+        }
+        if (beneath(dir, host.config_.project)) {
+            luaL_error(L, "host.spawn: cwd must be outside the project, which a child given one cannot write");
+        }
+        cwd = dir.string();
+        lua_pop(L, 1);
+        lua_remove(L, 1);
+        if (host.sandboxed_) {
+            std::vector<Rule> rules = host.config_.confined_rules;
+            rules.push_back({.path = cwd, .access = Access::Write, .required = true});
+            try {
+                wall = Wall::prepare(rules);
+            } catch (const SandboxError& error) {
+                luaL_error(L, "host.spawn: %s", error.what());
+            }
+        }
     }
     return host.spawn_->spawn(
         L, [&] { host.http_->reset_handle(); },
@@ -393,7 +472,18 @@ int Host::spawn(lua_State* L) {
             host.judge_->close();
             host.deadline_ = 0;
             ++host.tries_;
-        });
+            if (!cwd.empty()) {
+                if (chdir(cwd.c_str()) != 0 || (wall && !wall->enter())) {
+                    throw std::runtime_error("host.spawn: cannot move the child into its cwd");
+                }
+                lua_getfield(L, LUA_GLOBALSINDEX, "host");
+                lua_setreadonly(L, -1, 0);
+                set_text(L, "cwd", cwd);
+                lua_setreadonly(L, -1, 1);
+                lua_pop(L, 1);
+            }
+        },
+        wall.has_value());
 }
 
 int Host::wait(lua_State* L) {
@@ -485,6 +575,7 @@ void Host::open(lua_State* L) {
         {.name = "sleep", .func = sleep},
         {.name = "env", .func = l_env},
         {.name = "wall_time", .func = l_wall_time},
+        {.name = "cpus", .func = l_cpus},
         {.name = "judge", .func = judge},
         {.name = "judge_owed", .func = judge_owed},
         {.name = "clip", .func = l_clip},
@@ -528,6 +619,7 @@ void Host::open(lua_State* L) {
     lua_setreadonly(L, -1, 1);
     lua_setfield(L, -2, "endpoints");
     set_flag(L, "judged", judge_->valid());
+    set_flag(L, "judge_pinned", config_.judge_pinned);
     if (!config_.workflow.empty()) {
         set_text(L, "workflow", config_.workflow);
     }

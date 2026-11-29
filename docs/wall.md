@@ -41,6 +41,8 @@ Also in force:
 - `hx` refuses to start in `/`, in your home directory or in any directory that contains it, such as `/home`,
   where the wall would leave your home directory open. It refuses a `--ro` or `--rw` path of that kind too.
 - No setuid program can raise privileges (`no_new_privs`), so `sudo` does not work inside.
+- Under a judge whose kit sets `cpus`, a seccomp filter refuses `sched_setaffinity` in the session and in the
+  judge, so neither can step onto the other's CPUs: `taskset`, `numactl` and thread pinning fail with EPERM.
 - On Linux 6.12 or later, confined processes cannot signal processes outside the sandbox or reach their
   abstract unix sockets.
 - Unix sockets by path are walled off too. From Landlock ABI 9 the kernel refuses a connection to a socket whose

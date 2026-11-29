@@ -270,6 +270,21 @@ std::vector<Rule> WallPolicy::agent_rules(const fs::path& tmp) const {
     return rules;
 }
 
+std::vector<Rule> WallPolicy::confined_rules(const fs::path& tmp) const {
+    std::vector<Rule> rules = system_rules();
+    rules.push_back({.path = project_.string(), .access = Access::Read, .required = true});
+    rules.push_back({.path = tmp.string(), .access = Access::Write, .required = true});
+    for (Rule rule : user_rules()) {
+        std::error_code ec;
+        const fs::path whole = fs::weakly_canonical(rule.path, ec);
+        if (rule.access == Access::Write && (ec || beneath(whole, project_) || beneath(project_, whole))) {
+            rule.access = Access::Read;
+        }
+        rules.push_back(std::move(rule));
+    }
+    return rules;
+}
+
 Sandbox WallPolicy::confine(const fs::path& tmp) const {
     check();
     try {

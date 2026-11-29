@@ -19,6 +19,7 @@ class WallPolicy {
     [[nodiscard]] std::vector<Rule> system_rules() const;
     [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp) const;
     [[nodiscard]] JudgeWalls judge_walls(const std::filesystem::path& tmp) const;
+    [[nodiscard]] std::vector<Rule> confined_rules(const std::filesystem::path& tmp) const;
     [[nodiscard]] std::string unwritable_path() const;
 
   private:

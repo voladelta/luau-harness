@@ -669,6 +669,44 @@ end
         model.answer = agent_answers(scripts)
         return model
 
+    def test_a_copy_agent_works_apart_and_hands_back_a_patch(self):
+        os.makedirs(os.path.join(self.project, ".hx"))
+        for name, body in [("src.txt", "old\n"), (".gitignore", "build/\n")]:
+            with open(os.path.join(self.project, name), "w") as f:
+                f.write(body)
+        lead_file = os.path.join(self.project, "src.txt")
+        self.model.answer = agent_answers({
+            "change it": [call("bash", {"command": f"pwd; echo new > src.txt; echo add > added.txt; mkdir build; "
+                                                   f"echo junk > build/out; echo no > {lead_file} || echo refused"}, "x1"),
+                          say("changed")],
+        })
+        apply = ('local patch = host.env("TMPDIR") .. "/copies/x-1.patch"; local before = host.read("src.txt"); '
+                 'local applied = host.sh({ "git", "apply", patch }); '
+                 'return before .. "|" .. applied.code .. "|" .. host.read("src.txt")')
+        done = self.run_hx("--rw", os.path.join(self.root, "home", "..", "project"), "go", script=[
+            call("lua", {"code": 'return agents({ { name = "x", task = "change it", copy = true } })'}, "c1"),
+            call("lua", {"code": apply}, "c2"),
+            say("taken"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        report, applied = self.tool_results([r for r in self.model.requests if task_of(r) == "go"])[:2]
+        self.assertRegex(report, r"\[its change, as a patch to added\.txt, src\.txt: (\S+/copies/x-1\.patch); "
+                                 r"git apply \1 takes it into the project\]\n\[its conversation: \.hx/log/")
+        self.assertEqual(applied, "old\n|0|new\n")
+        self.assertEqual(read(self.project, "added.txt"), "add\n")
+        self.assertFalse(os.path.exists(os.path.join(self.project, "build")))
+        agent = [r for r in self.model.requests if task_of(r) == "change it"]
+        ran = self.tool_results(agent)[0]
+        copy = ran.splitlines()[0]
+        self.assertRegex(copy, r"/copies/x-1$")
+        self.assertIn("Permission denied", ran)
+        self.assertIn("refused", ran)
+        self.assertIn(f"You are a coding agent working in {copy}.", agent[0]["system_instruction"])
+        self.assertIn("# Working in a copy", agent[0]["system_instruction"])
+        self.assertFalse(os.path.exists(copy))
+        logged = re.search(r"its conversation: (\S+)\]", report).group(1)
+        self.assertIn("change it", read(self.project, logged))
+
     def test_agents_work_side_by_side_and_report_to_the_lead(self):
         os.makedirs(os.path.join(self.project, ".hx"))
         self.model.answer = agent_answers({
@@ -3362,6 +3400,64 @@ say(submit("copy the champion's answer"))
                 self.assertEqual(done.returncode, 2, done.stderr)
                 self.assertEqual(len(self.model.requests), 0)
 
+    def test_judge_cpus_give_the_judge_cores_of_its_own(self):
+        usable = len(os.sched_getaffinity(0))
+        if usable < 2:
+            self.skipTest("needs two CPUs")
+        flags = os.path.join(self.root, "flags")
+        os.makedirs(flags)
+        probe = ("python3 -c 'import os; print(len(os.sched_getaffinity(0)))' > {0}/cpus; python3 -c 'import os; "
+                 "os.sched_setaffinity(0, os.sched_getaffinity(0))' 2>/dev/null || touch {0}/held\n").format(flags)
+        kit = self.make_kit(config='{"runs": 1, "cpus": 1}', run="#!/bin/sh\n" + probe + "sh prog.sh\n")
+        done = self.drive(kit, "print(host.judge_pinned, #host.cpus(), (pcall(host.cpus, host.cpus())))", "--rw", flags)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        pinned, session, moved = done.stdout.split()
+        judge = int(read(flags, "cpus"))
+        self.assertEqual((pinned, moved), ("true", "false"))
+        self.assertGreaterEqual(judge, 1)
+        self.assertEqual(int(session) + judge, usable)
+        self.assertTrue(os.path.exists(os.path.join(flags, "held")), "a judged run changed its CPUs")
+        with open(os.path.join(kit, "kit.json"), "w") as f:
+            f.write(json.dumps({"cpus": usable}))
+        done = self.run_hx("--judge", kit, "hi", script=[say("never")])
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn(f"kit.json: cpus is {usable}, but hx may use {usable} CPUs", done.stderr)
+        self.assertEqual(len(self.model.requests), 0)
+
+    def test_judge_with_cpus_lets_copy_agents_work_while_it_measures(self):
+        if len(os.sched_getaffinity(0)) < 2:
+            self.skipTest("needs two CPUs")
+        flags = os.path.join(self.root, "flags")
+        os.makedirs(flags)
+        hold = os.path.join(flags, "hold")
+        kit = self.make_kit(config='{"runs": 1, "cpus": 1}',
+                            prog=f"while [ -e {hold} ]; do sleep 0.05; done\necho 42\n")
+        self.overlay("M.agent_wait = 0.2\nM.call_seconds = 30")
+        self.model.answer = agent_answers({"sleep": [call("lua", {"code": 'return host.sh({ "sleep", "10" })'})]})
+        tried = ('local _, a = pcall(submit, "with an agent in the project"); local _, b = pcall(host.judge, "{}"); '
+                 'return tostring(a) .. " | " .. tostring(b)')
+        held = f'host.write("{hold}", ""); return select(2, host.timed(2.5, submit, "beside a copy agent"))'
+        done = self.run_hx("--rw", flags, "--judge", kit, "test", XDG_STATE_HOME="", script=[
+            call("lua", {"code": 'return agents({ { name = "apart", task = "sleep", copy = true } })'}),
+            call("lua", {"code": held}, call_id="call_2"),
+            call("lua", {"code": 'return agents({ { name = "inside", task = "sleep" } })'}, call_id="call_3"),
+            call("lua", {"code": tried}, call_id="call_4"),
+            call("lua", {"code": 'return agents({ { name = "apart", stop = true }, { name = "inside", stop = true } })'},
+                 call_id="call_5"),
+            call("lua", {"code": f'host.sh({{ "rm", "{hold}" }}); return submit()'}, call_id="call_6"),
+            say("done"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        results = self.tool_results()
+        self.assertIn("[agent apart: still at work", results[0])
+        self.assertIn("The judge is still measuring 1 submission", results[1])
+        self.assertIn("[agent inside: still at work", results[2])
+        self.assertIn("submit: agents are still at work in the project (inside)", results[3])
+        self.assertIn("Agents given copy = true work apart and may go on.", results[3])
+        self.assertIn("host.judge: cannot submit while a spawned child that can write the project", results[3])
+        self.assertIn("Trial 1.", results[5])
+        self.assertIn("The judge has CPUs of its own", self.model.requests[0]["system_instruction"])
+
     def test_judge_and_agents_are_mutually_exclusive(self):
         flags = os.path.join(self.root, "flags")
         os.makedirs(flags)
@@ -3382,7 +3478,8 @@ say(submit("copy the champion's answer"))
         ])
         self.assertEqual(done.returncode, 0, done.stderr)
         results = self.tool_results()
-        self.assertIn("submit: agents are still at work (worker)", results[1])
+        self.assertIn("submit: agents are still at work in the project (worker)", results[1])
+        self.assertIn("so that their edits and CPU use do not affect the judge", results[1])
         self.assertIn("host.judge: cannot submit while a spawned child has not been waited for", results[1])
         self.assertIn("The judge is still measuring 1 submission", results[3])
         self.assertIn("agents: the judge still owes a verdict", results[4])

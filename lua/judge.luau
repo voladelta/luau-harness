@@ -1,6 +1,14 @@
 --!strict
 
-type Config = { runs: number, margin: number, timeout: number, blind: boolean, allow: { string }?, deny: { string }? }
+type Config = {
+	runs: number,
+	margin: number,
+	timeout: number,
+	blind: boolean,
+	allow: { string }?,
+	deny: { string }?,
+	cpus: number?,
+}
 
 type Measure = { kind: string, value: number }
 
@@ -73,8 +81,12 @@ local function read_config(): (Config?, ...string)
 			if problem then
 				return nil, problem
 			end
+		elseif key == "cpus" then
+			if type(value) ~= "number" or value < 1 or value % 1 ~= 0 then
+				return nil, "kit.json: cpus must be a whole number, 1 or more"
+			end
 		elseif defaults[key] == nil then
-			return nil, ("kit.json: unknown key %s; the keys are runs, margin, timeout, blind, allow and deny")
+			return nil, ("kit.json: unknown key %s; the keys are runs, margin, timeout, blind, allow, deny and cpus")
 				:format(tostring(key))
 		elseif type(value) ~= type(defaults[key]) then
 			return nil, ("kit.json: %s must be a %s"):format(key, type(defaults[key]))
@@ -611,6 +623,44 @@ local function summary()
 		:format(quote(state)), own)
 end
 
+local function core_of(cpu: number): string
+	local siblings = host.read(("/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list"):format(cpu))
+	return if siblings then (siblings:gsub("%s+$", "")) else tostring(cpu)
+end
+
+local function reserve(wanted: number): ({ number }?, string?)
+	local usable: { number } = host.cpus()
+	local cores: { { number } }, by_key: { [string]: { number } } = {}, {}
+	for i = #usable, 1, -1 do
+		local key = core_of(usable[i])
+		if not by_key[key] then
+			by_key[key] = {}
+			table.insert(cores, by_key[key])
+		end
+		table.insert(by_key[key], usable[i])
+	end
+	local judge: { number }, held: { [number]: boolean }, taken = {}, {}, 0
+	while #judge < wanted and taken < #cores do
+		taken += 1
+		for _, cpu in cores[taken] do
+			table.insert(judge, cpu)
+			held[cpu] = true
+		end
+	end
+	if #judge < wanted or taken == #cores then
+		return nil, ("kit.json: cpus is %d, but hx may use %d CPUs in %d cores here, and the session needs a core of "
+			.. "its own"):format(wanted, #usable, #cores)
+	end
+	local session: { number } = {}
+	for _, cpu in usable do
+		if not held[cpu] then
+			table.insert(session, cpu)
+		end
+	end
+	host.cpus(judge)
+	return session, nil
+end
+
 local function main(): number
 	local given, why = read_config()
 	if not given then
@@ -618,6 +668,15 @@ local function main(): number
 		return 2
 	end
 	config = given
+	local ready = "ready"
+	if config.cpus then
+		local session, problem = reserve(config.cpus)
+		if not session then
+			print(problem)
+			return 2
+		end
+		ready ..= " " .. table.concat(session, " ")
+	end
 	local seconds, nanoseconds = host.wall_time()
 	math.randomseed(bit32.band(bit32.bxor(math.random(0, 0x7fffffff), seconds % 0x100000000, nanoseconds), 0x7fffffff))
 	local started, err = host.try(start)
@@ -625,7 +684,7 @@ local function main(): number
 		print((("cannot measure the starting point: " .. tostring(err)):gsub("\n", " ")))
 		return 1
 	end
-	print("ready")
+	print(ready)
 	while true do
 		local read, line = host.try(host.input)
 		if not read or not line then

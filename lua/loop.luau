@@ -53,7 +53,7 @@ local live: {
 	wrappers: { [Function]: (...any) -> ...any },
 	repeats: Repeats,
 	printed: { string }?,
-	agent: { name: string, run: number }?,
+	agent: { name: string, run: number, copy: boolean }?,
 	seen: { [string]: string },
 	wrote: { string },
 	shared_since: number?,
@@ -1088,7 +1088,7 @@ M.functions = {
 	},
 }
 
-local at_work: () -> { string }
+local at_work: (writers_only: boolean?) -> { string }
 
 if host.judged then
 	table.insert(M.functions, {
@@ -1101,11 +1101,14 @@ if host.judged then
 		run = function(note: any): string
 			check("submit", note, 1, "note", "string", true)
 			if note then
-				local busy = at_work()
+				local busy = at_work(host.judge_pinned)
 				if #busy > 0 then
-					error(("submit: agents are still at work (%s). Wait for them with agents() or stop them before "
-						.. "submitting, so their edits and CPU use do not affect the judge."):format(
-						table.concat(busy, ", ")), 0)
+					error(("submit: agents are still at work in the project (%s). Wait for them with agents() or "
+						.. "stop them before submitting, so that %s"):format(table.concat(busy, ", "),
+						if host.judge_pinned
+							then "their half-made edits stay out of the submission. Agents given copy = true work "
+								.. "apart and may go on."
+							else "their edits and CPU use do not affect the judge."), 0)
 				end
 				progress("  submit " .. headline(note))
 			end
@@ -1500,7 +1503,11 @@ function M.system_prompt(): string
 			.. "you can come back to it; after any other verdict, put the project back to the last win before the "
 			.. "next idea, unless you mean to build on this one. Work that was never submitted does not count, so do "
 			.. "not finish without a verdict on your best change. Keep going while you have ideas with a real chance, "
-			.. "then report each verdict and what the champion holds.")
+			.. "then report each verdict and what the champion holds."
+			.. (if host.judge_pinned
+				then " The judge has CPUs of its own, so agents given copy = true can try ideas while you submit and "
+					.. "while it measures; their patches still go to it one at a time."
+				else ""))
 	end
 	local extensions = extension_index()
 	if #extensions > 0 then
@@ -1940,7 +1947,7 @@ local started_at, started_ns = host.wall_time()
 local log_path = (".hx/log/%s-t%dn%09dx%s.json"):format(os.date("%Y%m%d-%H%M%S", started_at), started_at, started_ns,
 	(host.env("TMPDIR") :: string? or ""):match("([%w]+)/*$") or "0")
 local function save(system: string, steps: { Step }, path: string)
-	if host.list(".hx") then
+	if not (live.agent and live.agent.copy) and host.list(".hx") then
 		if not host.read(".hx/log/.gitignore") then
 			host.write(".hx/log/.gitignore", "*\n")
 		end
@@ -1995,12 +2002,24 @@ M.agent_prompt = "# Working beside other agents\n\nYou are one of several agents
 	.. "cannot be done as given, or needs a change outside it, stop and say so in your report rather than work "
 	.. "around it. Finish with the report: what you changed, file by file, what you ran to check it and what "
 	.. "that showed, and what is left."
+M.agent_copy_prompt = "# Working in a copy\n\nYou are one of several agents, each on a task from the lead agent, and this "
+	.. "directory is your own copy of the lead's project, made fresh for this task. No one else sees it and you see "
+	.. "no one else's, so build and test as fully as the task needs. The lead's project is read-only to you: change "
+	.. "only what your task gives you, here. When you finish, your changes go to the lead as a patch, which it may "
+	.. "take or leave; files git ignores are left out of it. A build directory or an editable install made before "
+	.. "the copy may still point at the lead's project: where that matters, make your own here. If the task cannot "
+	.. "be done as given, or needs a change outside it, stop and say so in your report rather than work around it. "
+	.. "Finish with the report: what you changed, file by file, what you ran to check it and what that showed, and "
+	.. "what is left."
 
 type Agent = {
 	name: string,
 	talk: Conversation,
 	state: "idle" | "waiting" | "working",
 	task: string,
+	copy: boolean,
+	dir: string?,
+	base: string?,
 	runs: number,
 	id: number?,
 	started: number,
@@ -2010,10 +2029,10 @@ type Agent = {
 }
 local fleet: { agents: { Agent }, waiting: { Agent }, system: string? } = { agents = {}, waiting = {}, system = nil }
 
-function at_work(): { string }
+function at_work(writers_only: boolean?): { string }
 	local names = {}
 	for _, agent in fleet.agents do
-		if agent.state ~= "idle" then
+		if agent.state ~= "idle" and not (writers_only and agent.copy) then
 			table.insert(names, agent.name)
 		end
 	end
@@ -2058,6 +2077,9 @@ local function agent_named(name: string): Agent
 		talk = Conversation.new(),
 		state = "idle",
 		task = "",
+		copy = false,
+		dir = nil,
+		base = nil,
 		runs = 0,
 		id = nil,
 		started = 0,
@@ -2070,11 +2092,82 @@ local function agent_named(name: string): Agent
 	return agent
 end
 
-local function work(agent: Agent, system: string): string
+local function agent_system(copy: boolean): string
+	return M.system_prompt() .. "\n\n" .. (if copy then M.agent_copy_prompt else M.agent_prompt)
+		.. (if host.judged then " The judge is the lead's to submit to, not yours: you submit nothing." else "")
+end
+
+local function quoted(text: string): string
+	return "'" .. text:gsub("'", "'\\''") .. "'"
+end
+
+local function copies(): string
+	return (host.env("TMPDIR") :: string) .. "/copies"
+end
+
+local function copy_git(agent: Agent, ...: string): string
+	local result = host.sh({ "git", "-c", "core.autocrlf=false", "-c", "core.fileMode=true", "-c", "core.symlinks=true",
+		... }, {
+		cwd = agent.dir,
+		env = {
+			GIT_DIR = copies() .. "/git",
+			GIT_WORK_TREE = agent.dir,
+			GIT_INDEX_FILE = ("%s/%s.index"):format(copies(), agent.name),
+			GIT_CONFIG_NOSYSTEM = 1,
+		},
+		timeout = 600,
+		split = true,
+	})
+	if result.code ~= 0 then
+		error(("git %s: %s"):format((...), trim(result.err)), 0)
+	end
+	return result.out
+end
+
+local function copy_tree(agent: Agent): string
+	copy_git(agent, "add", "--all", "--", ".", ":!.hx")
+	return trim(copy_git(agent, "write-tree"))
+end
+
+local function make_copy(agent: Agent)
+	agent.dir = ("%s/%s-%d"):format(copies(), agent.name, agent.runs)
+	local made = host.sh(("set -o pipefail; mkdir -p %s && { [ -d %s/git ] || git init --quiet --bare %s/git; } && "
+		.. "tar -C %s --exclude=.git --exclude=./.hx/log -cf - . | tar -C %s -xf -"):format(quoted(agent.dir :: string),
+		quoted(copies()), quoted(copies()), quoted(host.cwd), quoted(agent.dir :: string)), { timeout = 600 })
+	if made.code ~= 0 then
+		error(trim(made.out), 0)
+	end
+	agent.base = copy_tree(agent)
+end
+
+local function take_patch(agent: Agent): string
+	local dir = agent.dir :: string
+	local final = copy_tree(agent)
+	local files = copy_git(agent, "diff", "--name-only", "--no-renames", agent.base :: string, final):split("\n")
+	if files[#files] == "" then
+		table.remove(files)
+	end
+	local change = "[it changed nothing in its copy]"
+	if #files > 0 then
+		local patch = dir .. ".patch"
+		copy_git(agent, "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv",
+			"--src-prefix=a/", "--dst-prefix=b/", "--output=" .. patch, agent.base :: string, final)
+		local listed = table.concat(files, ", ", 1, math.min(#files, M.agent_wrote_listed))
+			.. (if #files > M.agent_wrote_listed then (" and %d more"):format(#files - M.agent_wrote_listed) else "")
+		change = ("[its change, as a patch to %s: %s; git apply %s takes it into the project]"):format(listed, patch,
+			patch)
+	end
+	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s"):format(quoted(dir), quoted(dir)))
+	agent.dir, agent.base = nil, nil
+	return change
+end
+
+local function work(agent: Agent, shared_system: string?): string
 	local began = os.clock()
-	live.agent = { name = agent.name, run = agent.runs }
+	local system = shared_system or agent_system(true)
+	live.agent = { name = agent.name, run = agent.runs, copy = agent.copy }
 	live.usage = {}
-	live.seen, live.wrote, live.shared_since = agent.seen, {}, file_clock()
+	live.seen, live.wrote, live.shared_since = agent.seen, {}, if agent.copy then nil else file_clock()
 	agent.talk.model = agent_model()
 	agent.talk:say(agent.task)
 	local ok, err = host.timed(M.agent_seconds, M.turn, system, agent.talk)
@@ -2092,24 +2185,37 @@ local function work(agent: Agent, system: string): string
 		seen = live.seen,
 		seconds = os.clock() - began,
 		error = if ok then nil else tostring(err),
+		system = if agent.copy then system else nil,
 	})
 end
 
-local function start(agent: Agent)
-	local system = fleet.system or (M.system_prompt() .. "\n\n" .. M.agent_prompt
-		.. (if host.judged then " The judge is the lead's to submit to, not yours: you submit nothing." else ""))
-	fleet.system = system
-	agent.id = host.spawn(work, agent, system)
+local function start(agent: Agent): boolean
+	if agent.copy then
+		local made, why = pcall(make_copy, agent)
+		if not made then
+			agent.state = "idle"
+			agent.report = ("[agent %s: not started, since its copy of the project could not be made: %s]"):format(
+				agent.name, tostring(why))
+			return false
+		end
+		agent.id = host.spawn({ cwd = agent.dir }, work, agent, nil)
+	else
+		fleet.system = fleet.system or agent_system(false)
+		agent.id = host.spawn(work, agent, fleet.system)
+	end
 	agent.state = "working"
 	agent.started = os.clock()
 	progress(("  agent %s: %s"):format(agent.name, headline(agent.task)))
+	return true
 end
 
 M.agent_wrote_listed = 20
 
-local function trail(agent: Agent, files: { string }): string
+local function trail(agent: Agent, files: { string }, change: string?): string
 	local lines = {}
-	if #files > 0 then
+	if change then
+		table.insert(lines, change)
+	elseif #files > 0 then
 		local listed = table.move(files, 1, math.min(#files, M.agent_wrote_listed), 1, {})
 		local more = if #files > #listed then (" and %d more"):format(#files - #listed) else ""
 		table.insert(lines, ("[wrote, with write and edit: %s%s]"):format(table.concat(listed, ", "), more))
@@ -2123,7 +2229,22 @@ end
 
 local function finish(agent: Agent, returned: boolean, text: string)
 	agent.state, agent.id = "idle", nil
-	local done: { steps: { Step }, usage: { Count }, wrote: { string }?, seen: any, seconds: number, error: string? }? = nil
+	local change: string? = nil
+	if agent.copy then
+		local taken, patch = pcall(take_patch, agent)
+		change = if taken then patch
+			else ("[its copy could not be read: %s; it is still in %s]"):format(tostring(patch), tostring(agent.dir))
+	end
+	local touched = if agent.copy then "" else ", and may have changed files"
+	local done: {
+		steps: { Step },
+		usage: { Count },
+		wrote: { string }?,
+		seen: any,
+		seconds: number,
+		error: string?,
+		system: string?,
+	}? = nil
 	if returned then
 		local decoded: any = json.decode(text)
 		if type(decoded) == "table" and type(decoded.steps) == "table" then
@@ -2134,15 +2255,18 @@ local function finish(agent: Agent, returned: boolean, text: string)
 	agent.stopping = false
 	if not done and stopping and text == "terminated" then
 		agent.report = ("[agent %s: stopped as you asked, after %.0f s. It has the conversation it had before this "
-			.. "task, and may have changed files.]\n%s"):format(agent.name, os.clock() - agent.started, trail(agent, {}))
+			.. "task%s.]\n%s"):format(agent.name, os.clock() - agent.started, touched, trail(agent, {}, change))
 			:gsub("\n$", "")
 		return
 	end
 	if not done then
-		agent.report = ("[agent %s: stopped after %.0f s (%s). It has the conversation it had before this task, "
-			.. "and may have changed files.]\n%s"):format(agent.name, os.clock() - agent.started,
-			if returned then "its result could not be read" else text, trail(agent, {})):gsub("\n$", "")
+		agent.report = ("[agent %s: stopped after %.0f s (%s). It has the conversation it had before this task%s.]\n%s")
+			:format(agent.name, os.clock() - agent.started, if returned then "its result could not be read" else text,
+				touched, trail(agent, {}, change)):gsub("\n$", "")
 		return
+	end
+	if done.system then
+		save(done.system, done.steps, sub_log(agent.talk))
 	end
 	agent.talk.steps = done.steps
 	agent.seen = if type(done.seen) == "table" then done.seen else {}
@@ -2164,11 +2288,11 @@ local function finish(agent: Agent, returned: boolean, text: string)
 	elseif failure then
 		how = ("failed after %.0f s: %s"):format(done.seconds, failure)
 	end
-	agent.report = ("[agent %s: %s]\n%s%s"):format(agent.name, how, trail(agent, done.wrote or {}),
+	agent.report = ("[agent %s: %s]\n%s%s"):format(agent.name, how, trail(agent, done.wrote or {}, change),
 		if words ~= "" then words else "(it said nothing)")
 end
 
-local function checked_tasks(tasks: any): { { name: string, task: string?, stop: boolean? } }
+local function checked_tasks(tasks: any): { { name: string, task: string?, stop: boolean?, copy: boolean } }
 	check("agents", tasks, 1, "tasks", "table", true)
 	if not tasks then
 		return {}
@@ -2188,6 +2312,10 @@ local function checked_tasks(tasks: any): { { name: string, task: string?, stop:
 			error(('agents: task %d must be a table { name = "...", task = "..." }'):format(i), 0)
 		end
 		local name: string, task: string? = item.name, item.task
+		if item.copy ~= nil and (type(item.copy) ~= "boolean" or stop) then
+			error(("agents: task %d: copy = true goes with a task, as in { name = %q, task = \"...\", copy = true }")
+				:format(i, name), 0)
+		end
 		if not name:match("^[%w_%-]+$") or #name > 40 then
 			error(("agents: task %d: a name is up to 40 letters, digits, _ and -, not %q"):format(i, name), 0)
 		end
@@ -2208,7 +2336,7 @@ local function checked_tasks(tasks: any): { { name: string, task: string?, stop:
 		elseif stop and not busy then
 			error(("agents: %s is not at work, so there is nothing to stop"):format(name), 0)
 		end
-		table.insert(sends, { name = name, task = task, stop = stop })
+		table.insert(sends, { name = name, task = task, stop = stop, copy = item.copy == true })
 	end
 	return sends
 end
@@ -2220,7 +2348,9 @@ table.insert(M.functions, {
 		.. "model with a conversation of its own, at work in this directory with these functions; all of them work "
 		.. 'at the same time. tasks is a list of { name = "...", task = "..." }. An agent knows nothing of your '
 		.. "conversation: its task has to say all it needs, the files to change, what to leave alone and how to "
-		.. "check the work. Agents at work together must not write the same files. A task for a name that already "
+		.. "check the work. Agents at work together must not write the same files. With copy = true in a task, its "
+		.. "agent works alone in a fresh copy of the project, and its report gives its changes as a patch you take "
+		.. "with git apply or leave: for ideas that compete, or that would write the same files. A task for a name that already "
 		.. "has an agent goes to that agent as your next message to it, with all it did still in its "
 		.. "conversation: that is how work goes back to be fixed. The call returns after a few minutes at most, "
 		.. "with the reports so far and the names of the agents still at work; agents() with no tasks waits for "
@@ -2232,7 +2362,7 @@ table.insert(M.functions, {
 			error("agents: an agent has no agents of its own", 0)
 		end
 		local sends = checked_tasks(tasks)
-		if host.judge_owed() > 0 then
+		if not host.judge_pinned and host.judge_owed() > 0 then
 			for _, send in sends do
 				if send.task then
 					error("agents: the judge still owes a verdict. Call submit() with no note to collect it before "
@@ -2245,7 +2375,7 @@ table.insert(M.functions, {
 			local agent = agent_named(send.name)
 			local waiting = table.find(fleet.waiting, agent)
 			if send.task then
-				agent.task, agent.state, agent.report = send.task, "waiting", nil
+				agent.task, agent.copy, agent.state, agent.report = send.task, send.copy, "waiting", nil
 				agent.runs += 1
 				table.insert(fleet.waiting, agent)
 			elseif waiting then
@@ -2275,8 +2405,9 @@ table.insert(M.functions, {
 			end
 			local working = #at_work() - #fleet.waiting
 			while #fleet.waiting > 0 and working < math.max(M.agent_limit, 1) do
-				start(table.remove(fleet.waiting, 1) :: Agent)
-				working += 1
+				if start(table.remove(fleet.waiting, 1) :: Agent) then
+					working += 1
+				end
 			end
 			local left = until_time - os.clock()
 			if working == 0 or left <= 0 then

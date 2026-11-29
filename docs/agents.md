@@ -47,13 +47,23 @@ the agents' steps, which is what keeps a long job inside its context.
   file first, so it costs a step and loses nothing. `edit` reads the file as it is and replaces one text in it,
   so it carries another's change along rather than undoing it. Commands and `host.write` are not checked: two
   agents that run a formatter over the same file still overwrite each other.
+- **Working apart.** `{ name = "x", task = "...", copy = true }` gives the task a fresh copy of the project,
+  `$TMPDIR/copies/NAME-N`, made as it starts: the files as they stand, without any `.git` and without `.hx/log`.
+  The agent runs there behind a narrower wall, `host.spawn` with a `cwd`: it reads the project but cannot write
+  it, and `M.agent_copy_prompt` tells it so. Its report ends with its change as a patch,
+  `$TMPDIR/copies/NAME-N.patch`, against the copy as it was made, with what git ignores and `.hx` left out; the
+  lead takes it with `git apply` or leaves it, so agents can try ideas that compete or write the same files. The
+  copy is then removed, and each task starts from a fresh one, so work sent back finds the agent's last change
+  only if the lead took it. A copy is whole, build outputs and all, which costs time and disk on a big project,
+  and a build directory or editable install made before it may still point at the project.
 - **The report.** Under its `[agent NAME: done in N s]` line a report names the files the agent wrote with
   `write` and `edit`, up to `M.agent_wrote_listed` (20), and, when the project has `.hx/`, the file its whole
   conversation is saved in. The lead reads that file when a report leaves out what it needs, rather than
   sending the agent back to say it again.
 - **What an agent lacks.** It has no `agents` function, so agents do not multiply, and no `submit` under
   `--judge`: the lead submits, and only while no agent is at work, so that their edits and CPU use stay out of
-  the measure; while a verdict is owed, `agents` starts no task. Its words go to stderr as progress lines headed by its name, `[parser] bash make
+  the measure; while a verdict is owed, `agents` starts no task. When the judge has CPUs of its own (`cpus` in
+  its kit), only agents in the project hold up a submission, and agents start while a verdict is owed. Its words go to stderr as progress lines headed by its name, `[parser] bash make
   test-parse`, and only the lead's words are the answer on stdout.
 - **Stopping.** `agents({ { name = "parser", stop = true } })` stops one agent's run (`host.stop`): what it
   started is killed, its report says it was stopped, and it has the conversation it had before that task. One

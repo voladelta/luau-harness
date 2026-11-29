@@ -60,6 +60,10 @@ class Wall {
     UniqueFd ruleset_;
 };
 
+[[nodiscard]] std::vector<int> usable_cpus();
+
+void pin_cpus(const std::vector<int>& cpus);
+
 }  // namespace hx
 
 #endif  // HX_SANDBOX_H_

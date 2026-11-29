@@ -4,6 +4,7 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -14,7 +15,10 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <fmt/format.h>
@@ -159,9 +163,36 @@ bool filter_unix_sockets() {
     return true;
 }
 
+bool forbid_affinity_changes() {
+    constexpr auto kArch = static_cast<uint32_t>(offsetof(seccomp_data, arch));
+    constexpr auto kNumber = static_cast<uint32_t>(offsetof(seccomp_data, nr));
+    std::array<sock_filter, 8> program{
+        stmt(BPF_LD | BPF_W | BPF_ABS, kArch),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, kAuditArch, 0, 5),
+        stmt(BPF_LD | BPF_W | BPF_ABS, kNumber),
+        jump(BPF_JMP | BPF_JGE | BPF_K, kX32Bit, 3, 0),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_sched_setaffinity, 1, 0),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+    };
+    const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()), .filter = program.data()};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        fail("PR_SET_NO_NEW_PRIVS");
+    }
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &fprog) != 0) {
+        fail("seccomp");
+    }
+    return true;
+}
+
 #else
 
 bool filter_unix_sockets() {
+    return false;
+}
+
+bool forbid_affinity_changes() {
     return false;
 }
 
@@ -244,6 +275,45 @@ Wall Wall::prepare(const std::vector<Rule>& rules) {
 
 bool Wall::enter() const noexcept {
     return restrict_self(ruleset_.get());
+}
+
+std::vector<int> usable_cpus() {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) {
+        fail("sched_getaffinity");
+    }
+    std::vector<int> cpus;
+    for (std::size_t cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) {
+            cpus.push_back(static_cast<int>(cpu));
+        }
+    }
+    return cpus;
+}
+
+void pin_cpus(const std::vector<int>& cpus) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (const int cpu : cpus) {
+        if (cpu < 0 || cpu >= CPU_SETSIZE) {
+            throw SandboxError(fmt::format("{} is not a CPU number", cpu));
+        }
+        CPU_SET(static_cast<std::size_t>(cpu), &set);
+    }
+    std::error_code ec;
+    for (const auto& task : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        const pid_t tid = static_cast<pid_t>(std::stol(task.path().filename().string()));
+        if (sched_setaffinity(tid, sizeof(set), &set) != 0 && errno != ESRCH) {
+            fail("sched_setaffinity");
+        }
+    }
+    if (ec) {
+        throw SandboxError(fmt::format("/proc/self/task: {}", ec.message()));
+    }
+    if (!forbid_affinity_changes()) {
+        throw SandboxError("CPUs cannot be held fixed on this architecture");
+    }
 }
 
 }  // namespace hx

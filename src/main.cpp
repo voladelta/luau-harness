@@ -207,8 +207,11 @@ int run(const std::vector<std::string_view>& argv) {
     }
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     config.system_rules = policy.system_rules();
+    config.confined_rules = policy.confined_rules(tmp.path());
+    config.project = project;
     if (judge) {
         config.judge = judge->share_channel();
+        config.judge_pinned = judge->pinned();
     }
     const auto finish_judge = [&] {
         if (judge) {
