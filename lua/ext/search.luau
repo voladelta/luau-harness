@@ -77,10 +77,13 @@ local function listed(args: { string }, dir: string?): { string }?
 	return paths
 end
 
-function M.files(glob: string?, dir: string?): { string }
-	check("files", glob, 1, "glob", "string", true)
-	check("files", dir, 2, "dir", "string", true)
-	ensure_dir("files", dir)
+local function note(text: string)
+	if not host.quiet then
+		host.log((text:sub(1, 100):gsub("\n", " ")))
+	end
+end
+
+local function find_files(glob: string?, dir: string?): { string }
 	local prefix = prefix_of(dir)
 	local where = if prefix == "" then nil else prefix
 	local git_glob = if glob and not glob:find("/", 1, true) then "**/" .. glob else glob
@@ -111,6 +114,21 @@ function M.files(glob: string?, dir: string?): { string }
 	end
 	table.sort(out)
 	return out
+end
+
+function M.files(glob: string?, dir: string?): { string }
+	check("files", glob, 1, "glob", "string", true)
+	check("files", dir, 2, "dir", "string", true)
+	ensure_dir("files", dir)
+	local parts = { "  files" }
+	if glob and glob ~= "" then
+		table.insert(parts, glob)
+	end
+	if dir and dir ~= "" and dir ~= "." then
+		table.insert(parts, dir)
+	end
+	note(table.concat(parts, " "))
+	return find_files(glob, dir)
 end
 
 local shown = {
@@ -279,7 +297,7 @@ local function with_ripgrep(pattern: string, options: Options, limit: number): {
 end
 
 local function with_grep(pattern: string, options: Options, limit: number): { Match }
-	local paths = M.files(options.glob, options.dir)
+	local paths = find_files(options.glob, options.dir)
 	if #paths == 0 then
 		return {}
 	end
@@ -317,6 +335,11 @@ function M.grep(pattern: string, options: Options?): { Match }
 	if limit < 0 or limit >= math.huge or limit % 1 ~= 0 then
 		error("search.grep: limit must be a nonnegative whole number", 0)
 	end
+	local label = "  grep " .. pattern
+	if chosen.dir and chosen.dir ~= "" and chosen.dir ~= "." then
+		label ..= " " .. chosen.dir
+	end
+	note(label)
 	local ripgrep = M.ripgrep
 	if ripgrep == nil then
 		ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0

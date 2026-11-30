@@ -129,6 +129,28 @@ end
 
 M.printable = host.printable :: (string) -> string
 
+local function headline(text: string): string
+	return M.printable((text:sub(1, 100):gsub("\n", " ")))
+end
+
+local function sh_headline(command: any): string?
+	if type(command) == "string" then
+		return headline(command)
+	end
+	if type(command) == "table" and #command > 0 then
+		local words = {}
+		for i = 1, #command do
+			local word = command[i]
+			if type(word) ~= "string" and type(word) ~= "number" then
+				return nil
+			end
+			table.insert(words, tostring(word))
+		end
+		return headline(table.concat(words, " "))
+	end
+	return nil
+end
+
 local ext_dir = ".hx/ext/"
 
 local function as_json(value: any): string?
@@ -224,9 +246,13 @@ local function read_only(name: string, real: { [any]: any }, own: { [string]: an
 	return table.freeze(view)
 end
 
-local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any): { [string]: any }
-	return {
+local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, trace: boolean): { [string]: any }
+	local parts: { [string]: any } = {
 		log = function(text: any, ...: any)
+			if not trace and type(text) == "string" and live.agent then
+				local head = ("[%s] "):format(live.agent.name)
+				text = head .. text:gsub("^%s+", ""):gsub("\n", "\n" .. head)
+			end
 			return real.log(if type(text) == "string" then M.printable(text) else text, ...)
 		end,
 		input = function(prompt: any, ...: any)
@@ -236,51 +262,99 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any): 
 			return real.load(source, name, if env == nil then fresh_globals() else env, ...)
 		end,
 	}
+	if trace then
+		parts.sh = function(command: any, ...: any)
+			local shown = sh_headline(command)
+			if shown then
+				progress("  sh " .. shown)
+			end
+			return real.sh(command, ...)
+		end
+		parts.read = function(path: any, ...: any)
+			if type(path) == "string" then
+				progress("  read " .. M.printable(path))
+			end
+			return real.read(path, ...)
+		end
+		parts.write = function(path: any, ...: any)
+			if type(path) == "string" then
+				progress("  write " .. M.printable(path))
+			end
+			return real.write(path, ...)
+		end
+		parts.walk = function(dir: any, opts: any, ...: any)
+			if type(dir) == "string" then
+				local glob = if type(opts) == "table" and type(opts.glob) == "string" then " " .. opts.glob else ""
+				progress("  walk " .. headline(dir .. glob))
+			end
+			return real.walk(dir, opts, ...)
+		end
+		parts.list = function(dir: any, ...: any)
+			if type(dir) == "string" then
+				progress("  list " .. M.printable(dir))
+			end
+			return real.list(dir, ...)
+		end
+	end
+	return parts
 end
 
 local views: { [any]: any } = {}
+local host_views: { [boolean]: any } = {}
 
 local function offered(fn: Function): boolean
 	return not (fn.lead and live.agent)
 end
 
-local function lookup(env: any, name: string): any
-	for _, fn in M.functions do
-		if fn.name == name and offered(fn) then
-			local wrapper = live.wrappers[fn] or counted(fn)
-			live.wrappers[fn] = wrapper
-			return wrapper
-		end
-	end
-	if name == "print" then
-		return capture_print
-	elseif name == "pairs" then
-		return function(value: any): ...any
-			if is_view[value] then
-				return getmetatable(value).__iter(value)
+local function make_lookup(trace: boolean): (any, string) -> any
+	local function resolve(env: any, name: string): any
+		for _, fn in M.functions do
+			if fn.name == name and offered(fn) then
+				local wrapper = live.wrappers[fn] or counted(fn)
+				live.wrappers[fn] = wrapper
+				return wrapper
 			end
-			return pairs(value)
 		end
-	elseif name == "_G" then
-		return env
-	elseif name == "getfenv" or name == "setfenv" then
-		return nil
+		if name == "print" then
+			return capture_print
+		elseif name == "pairs" then
+			return function(value: any): ...any
+				if is_view[value] then
+					return getmetatable(value).__iter(value)
+				end
+				return pairs(value)
+			end
+		elseif name == "_G" then
+			return env
+		elseif name == "getfenv" or name == "setfenv" then
+			return nil
+		end
+		local value = _G[name]
+		if type(value) ~= "table" then
+			return value
+		end
+		if name == "host" then
+			local view = host_views[trace]
+			if not view then
+				view = read_only(name, value, host_view_parts(value, function(): any
+					return setmetatable({}, { __index = resolve })
+				end, trace))
+				host_views[trace] = view
+			end
+			return view
+		end
+		local view = views[value]
+		if not view then
+			view = read_only(name, value)
+			views[value] = view
+		end
+		return view
 	end
-	local value = _G[name]
-	if type(value) ~= "table" then
-		return value
-	end
-	local view = views[value]
-	if not view then
-		view = read_only(name, value, if name == "host"
-			then host_view_parts(value, function(): any
-				return setmetatable({}, { __index = lookup })
-			end)
-			else nil)
-		views[value] = view
-	end
-	return view
+	return resolve
 end
+
+local lookup = make_lookup(true)
+local builtin_lookup = make_lookup(false)
 
 function M.ext(name: string): any
 	if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
@@ -297,7 +371,7 @@ function M.ext(name: string): any
 		return cached.value
 	end
 	local chunk: (() -> any)?, load_err: string? = host.load(source, (built_in and "=hx/ext/" or "=ext/") .. name,
-		setmetatable({}, { __index = lookup }))
+		setmetatable({}, { __index = if built_in then builtin_lookup else lookup }))
 	if not chunk then
 		error(load_err, 0)
 	end
@@ -689,10 +763,6 @@ function M.layout(): string?
 	end
 	return "# Project layout\n\nThe project directory as this session starts, its own entries only, since git lists no files here.\n"
 		.. M.tree(entries, M.layout_lines)
-end
-
-local function headline(text: string): string
-	return M.printable((text:sub(1, 100):gsub("\n", " ")))
 end
 
 local function or_raise<T>(value: T?, err: string?): T
@@ -1551,7 +1621,8 @@ end
 function M.system_prompt(): string
 	local ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0
 	local parts = {
-		("# Role\n\nYou are a coding agent working in %s. This session started on %s. You act by running Luau code with the lua "
+		("# Role\n\nYou are a coding agent working in %s. This session started on %s. Be efficient: get the right result "
+			.. "with the least effort, skipping unnecessary reads, searches and detours. You act by running Luau code with the lua "
 			.. "tool; the code calls the functions the tool lists. Put several steps in one call when you know what "
 			.. "each will do, and take one step at a time when the next depends on what the last returned.")
 			:format(host.cwd, started_on),
@@ -1572,7 +1643,9 @@ function M.system_prompt(): string
 			.. "\n- Never sleep or poll to wait for something outside your control, such as a market, a deploy or "
 			.. "a person: report what you found and ask whether to wait.",
 		"# Tools\n\n"
-			.. "- Use read(), not bash() with cat, sed, head or tail, to look at text files; its offset and limit "
+			.. "- Read AGENTS.md and README.md first if they exist in the project, unless the user asks not to, so you "
+			.. "follow the project's conventions and know its layout before exploring further."
+			.. "\n- Use read(), not bash() with cat, sed, head or tail, to look at text files; its offset and limit "
 			.. "read a range of lines or go on through a large file. Read a file before you edit it, unless "
 			.. "you wrote or edited it yourself in this session."
 			.. "\n- To search, call ext(\"search\"): grep(pattern, {dir?, glob?, fixed?, ignore_case?, limit?}) "

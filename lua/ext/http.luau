@@ -98,6 +98,10 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 		headers["Content-Type"] = "application/json"
 	end
 
+	if not host.quiet then
+		host.log(("  http %s %s"):format(method or "GET", url:gsub("%c", "")))
+	end
+
 	seq += 1
 	local prefix = ("%s/hx-http-%d-%x"):format(temp_dir(), seq, math.random(0, 0x7fffffff))
 	local head_file, body_file = prefix .. ".head", prefix .. ".body"

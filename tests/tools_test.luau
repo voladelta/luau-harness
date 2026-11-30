@@ -520,4 +520,42 @@ host.log = real_log
 has("lead_prompt normalizes the workflow skill name", lead, "follows the rpi workflow")
 check("lead_prompt logs the workflow skill", table.concat(logged_lead, "\n"), "  skill rpi")
 
+local traced = {}
+host.quiet = false
+host.log = function(line)
+	table.insert(traced, line)
+end
+local trace_out, trace_failed = loop.tools[1].run({
+	code = [[
+		host.sh("echo hi")
+		host.sh({ "echo", "arr" })
+		host.write("trace.txt", "abc\n")
+		host.read("trace.txt")
+		host.list(".")
+		host.walk(".", { glob = "*.txt" })
+		ext("search").files("*.txt")
+		ext("search").grep("abc")
+		bash("echo b")
+		read("trace.txt")
+		host.stat("trace.txt")
+		host.env("PATH")
+	]],
+})
+host.quiet = was_quiet
+host.log = real_log
+host.sh({ "rm", "-f", "trace.txt" })
+check("traced lua call succeeds", trace_failed, false)
+check("traced primitives and extensions log once each without duplicates", table.concat(traced, "\n"), table.concat({
+	"  sh echo hi",
+	"  sh echo arr",
+	"  write trace.txt",
+	"  read trace.txt",
+	"  list .",
+	"  walk . *.txt",
+	"  files *.txt",
+	"  grep abc",
+	"  bash echo b",
+	"  read trace.txt",
+}, "\n"))
+
 checks.done("tools")
