@@ -2472,6 +2472,14 @@ end
 
 local function start(agent: Agent): boolean
 	if agent.copy then
+		if not fleet.copy_system then
+			local ok, built = pcall(agent_system, true)
+			if not ok then
+				agent.state = "idle"
+				error(built, 0)
+			end
+			fleet.copy_system = built
+		end
 		local made, why = pcall(make_copy, agent)
 		if not made then
 			agent.state = "idle"
@@ -2479,10 +2487,16 @@ local function start(agent: Agent): boolean
 				agent.name, tostring(why))
 			return false
 		end
-		fleet.copy_system = fleet.copy_system or agent_system(true)
 		agent.id = host.spawn({ cwd = agent.dir }, work, agent, fleet.copy_system)
 	else
-		fleet.system = fleet.system or agent_system(false)
+		if not fleet.system then
+			local ok, built = pcall(agent_system, false)
+			if not ok then
+				agent.state = "idle"
+				error(built, 0)
+			end
+			fleet.system = built
+		end
 		agent.id = host.spawn(work, agent, fleet.system)
 	end
 	agent.state = "working"
