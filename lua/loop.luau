@@ -2472,14 +2472,7 @@ end
 
 local function start(agent: Agent): boolean
 	if agent.copy then
-		if not fleet.copy_system then
-			local ok, built = pcall(agent_system, true)
-			if not ok then
-				agent.state = "idle"
-				error(built, 0)
-			end
-			fleet.copy_system = built
-		end
+		local system = fleet.copy_system or agent_system(true)
 		local made, why = pcall(make_copy, agent)
 		if not made then
 			agent.state = "idle"
@@ -2487,17 +2480,12 @@ local function start(agent: Agent): boolean
 				agent.name, tostring(why))
 			return false
 		end
-		agent.id = host.spawn({ cwd = agent.dir }, work, agent, fleet.copy_system)
+		fleet.copy_system = system
+		agent.id = host.spawn({ cwd = agent.dir }, work, agent, system)
 	else
-		if not fleet.system then
-			local ok, built = pcall(agent_system, false)
-			if not ok then
-				agent.state = "idle"
-				error(built, 0)
-			end
-			fleet.system = built
-		end
-		agent.id = host.spawn(work, agent, fleet.system)
+		local system = fleet.system or agent_system(false)
+		fleet.system = system
+		agent.id = host.spawn(work, agent, system)
 	end
 	agent.state = "working"
 	agent.started = os.clock()
@@ -2708,7 +2696,9 @@ table.insert(M.functions, {
 			end
 			local working = #at_work() - #fleet.waiting
 			while #fleet.waiting > 0 and working < math.max(M.agent_limit, 1) do
-				if start(table.remove(fleet.waiting, 1) :: Agent) then
+				local started = start(fleet.waiting[1])
+				table.remove(fleet.waiting, 1)
+				if started then
 					working += 1
 				end
 			end

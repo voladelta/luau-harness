@@ -818,6 +818,24 @@ print(select(3, host.wait(10)))
         self.assertEqual(x_reqs[0]["system_instruction"], y_reqs[0]["system_instruction"])
         self.assertEqual(x_reqs[0]["system_instruction"], x_reqs[1]["system_instruction"])
 
+    def test_shared_agent_reuses_leads_base_prompt_after_files_change(self):
+        with open(os.path.join(self.project, "src.txt"), "w") as f:
+            f.write("one\n")
+        self.model.answer = agent_answers({
+            "check": [say("checked")],
+        })
+        done = self.run_hx("go", script=[
+            call("lua", {"code": 'host.write("later.txt", "new\\n"); '
+                                 'return agents({ { name = "s", task = "check" } })'}, "c1"),
+            say("ok"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lead_reqs = [r for r in self.model.requests if task_of(r) == "go"]
+        shared_reqs = [r for r in self.model.requests if task_of(r) == "check"]
+        self.assertEqual(len(shared_reqs), 1)
+        self.assertTrue(shared_reqs[0]["system_instruction"].startswith(lead_reqs[0]["system_instruction"]))
+        self.assertNotIn("later.txt", shared_reqs[0]["system_instruction"])
+
     def test_a_copy_agents_patch_carries_a_file_git_tracks_though_it_is_ignored(self):
         for name, body in [(".gitignore", "*.cfg\n"), ("app.cfg", "old\n")]:
             with open(os.path.join(self.project, name), "w") as f:
