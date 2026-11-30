@@ -137,16 +137,19 @@ local function sh_headline(command: any): string?
 	if type(command) == "string" then
 		return headline(command)
 	end
-	if type(command) == "table" and #command > 0 then
-		local words = {}
-		for i = 1, #command do
-			local word = command[i]
-			if type(word) ~= "string" and type(word) ~= "number" then
-				return nil
+	if type(command) == "table" then
+		local count = rawlen(command)
+		if count > 0 then
+			local words = {}
+			for i = 1, count do
+				local word = rawget(command, i)
+				if type(word) ~= "string" and type(word) ~= "number" then
+					return nil
+				end
+				table.insert(words, tostring(word))
 			end
-			table.insert(words, tostring(word))
+			return headline(table.concat(words, " "))
 		end
-		return headline(table.concat(words, " "))
 	end
 	return nil
 end
@@ -264,9 +267,11 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 	}
 	if trace then
 		parts.sh = function(command: any, ...: any)
-			local shown = sh_headline(command)
-			if shown then
-				progress("  sh " .. shown)
+			if not host.quiet then
+				local shown = sh_headline(command)
+				if shown then
+					progress("  sh " .. shown)
+				end
 			end
 			return real.sh(command, ...)
 		end
@@ -367,7 +372,8 @@ function M.ext(name: string): any
 		error("no extension " .. name .. ": " .. tostring(err), 0)
 	end
 	local cached = live.ext_cache[name]
-	if cached and cached.source == source then
+	local is_built_in = built_in ~= nil
+	if cached and cached.source == source and cached.built_in == is_built_in then
 		return cached.value
 	end
 	local chunk: (() -> any)?, load_err: string? = host.load(source, (built_in and "=hx/ext/" or "=ext/") .. name,
@@ -376,7 +382,7 @@ function M.ext(name: string): any
 		error(load_err, 0)
 	end
 	local value = chunk()
-	live.ext_cache[name] = { source = source, value = value }
+	live.ext_cache[name] = { source = source, built_in = is_built_in, value = value }
 	return value
 end
 

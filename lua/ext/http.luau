@@ -104,7 +104,7 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	end
 
 	if not host.quiet then
-		host.log(("  http %s %s"):format(method or "GET", safe_url(url)))
+		host.log(("  http %s %s"):format(method or (if body ~= nil then "POST" else "GET"), safe_url(url)))
 	end
 
 	seq += 1
