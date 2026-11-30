@@ -205,8 +205,7 @@ loop.system_prompt = function()
 end
 raises("a failing copy prompt propagates", "interrupted", agents, { { name = "flaky", task = "say: hi", copy = true } })
 loop.system_prompt = previous_prompt
-has("a waiting agent interrupted before start can still be stopped", agents({ { name = "flaky", stop = true } }),
-	"[agent flaky: stopped as you asked, before it began]")
-has("and can then take a new task", agents({ { name = "flaky", task = "say: recovered" } }), "recovered")
+has("an interrupted prompt leaves nothing queued for a later agents()", agents(), "No agent is at work")
+has("and the same name can take a new task", agents({ { name = "flaky", task = "say: recovered" } }), "recovered")
 
 checks.done("agents")

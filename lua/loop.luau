@@ -2472,7 +2472,6 @@ end
 
 local function start(agent: Agent): boolean
 	if agent.copy then
-		local system = fleet.copy_system or agent_system(true)
 		local made, why = pcall(make_copy, agent)
 		if not made then
 			agent.state = "idle"
@@ -2480,12 +2479,9 @@ local function start(agent: Agent): boolean
 				agent.name, tostring(why))
 			return false
 		end
-		fleet.copy_system = system
-		agent.id = host.spawn({ cwd = agent.dir }, work, agent, system)
+		agent.id = host.spawn({ cwd = agent.dir }, work, agent, fleet.copy_system :: string)
 	else
-		local system = fleet.system or agent_system(false)
-		fleet.system = system
-		agent.id = host.spawn(work, agent, system)
+		agent.id = host.spawn(work, agent, fleet.system :: string)
 	end
 	agent.state = "working"
 	agent.started = os.clock()
@@ -2660,6 +2656,30 @@ table.insert(M.functions, {
 				end
 			end
 		end
+		local need_copy, need_shared = false, false
+		for _, send in sends do
+			if send.task then
+				local existing: Agent? = nil
+				for _, agent in fleet.agents do
+					if agent.name == send.name then
+						existing = agent
+						break
+					end
+				end
+				local copy = if existing and existing.runs > 0 then existing.copy else send.copy == true
+				if copy then
+					need_copy = true
+				else
+					need_shared = true
+				end
+			end
+		end
+		if need_copy and not fleet.copy_system then
+			fleet.copy_system = agent_system(true)
+		end
+		if need_shared and not fleet.system then
+			fleet.system = agent_system(false)
+		end
 		for _, send in sends do
 			live.shared_since = live.shared_since or file_clock()
 			local agent = agent_named(send.name)
@@ -2696,9 +2716,7 @@ table.insert(M.functions, {
 			end
 			local working = #at_work() - #fleet.waiting
 			while #fleet.waiting > 0 and working < math.max(M.agent_limit, 1) do
-				local started = start(fleet.waiting[1])
-				table.remove(fleet.waiting, 1)
-				if started then
+				if start(table.remove(fleet.waiting, 1) :: Agent) then
 					working += 1
 				end
 			end
