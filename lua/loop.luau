@@ -2254,9 +2254,12 @@ local function agent_named(name: string): Agent
 end
 
 local function copy_base(base: string): string
-	local prefix = "# Role\n\nYou are a coding agent working in " .. host.cwd .. "."
-	if base:sub(1, #prefix) == prefix then
-		return "# Role\n\nYou are a coding agent working in your own copy of the project." .. base:sub(#prefix + 1)
+	local role = "# Role\n\nYou are a coding agent working in " .. host.cwd .. "."
+	local at, stop = base:find(role, 1, true)
+	if at and stop then
+		return base:sub(1, at - 1)
+			.. "# Role\n\nYou are a coding agent working in your own copy of the project."
+			.. base:sub(stop + 1)
 	end
 	return base
 end
