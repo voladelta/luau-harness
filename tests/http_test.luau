@@ -177,7 +177,18 @@ raises("infinite timeout", "timeout must be a positive finite number", http.requ
 local timed_ok, timed_err = host.timed(0.1, http.request, base .. "/slow", { timeout = 5 })
 check("a host.timed deadline stops the request", timed_ok, false)
 check("with timeout", timed_err, "timeout")
+local logged_http = {}
+local real_log, was_quiet = host.log, host.quiet
+host.quiet = false
+host.log = function(line)
+	table.insert(logged_http, line)
+end
 check("a later request cleans up any temp files left by a timed-out one", http.request(base .. "/ok").status, 200)
+http.request(base .. "/ok?sig=secret#frag", { body = "x" })
+host.quiet = was_quiet
+host.log = real_log
+check("http.request logs its method and url without query string or internal host calls", table.concat(logged_http, "\n"),
+	("  http GET %s/ok\n  http POST %s/ok"):format(base, base))
 check("nothing is left in TMPDIR", #host.walk(dir, { glob = "tmp.*" }), 0)
 check("no hx-http temp files left in TMPDIR", #host.walk(dir, { glob = "hx-http-*" }), 0)
 
