@@ -21,6 +21,7 @@ struct Options {
     std::vector<std::string> write_paths;
     std::vector<std::string> keep_env;
     std::optional<std::string> model;
+    std::string effort = "high";
     std::optional<std::string> judge;
     std::optional<std::string> resume;
     std::vector<Endpoint> endpoints;

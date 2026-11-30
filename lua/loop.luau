@@ -44,7 +44,7 @@ M.output_limit = 30000
 M.call_seconds = 600
 M.request_seconds = 900
 M.max_output_tokens = nil :: number?
-M.effort = host.env("HX_EFFORT")
+M.effort = host.effort :: string?
 M.repeat_reminders = { 3, 5, 8 }
 
 type Repeats = { counts: { [string]: number }, worst: { call: string, count: number }? }

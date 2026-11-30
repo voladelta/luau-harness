@@ -32,6 +32,7 @@ inline constexpr std::string_view kSessionEndpoint = "session";
 struct HostConfig {
     std::vector<Endpoint> endpoints;
     std::string model;
+    std::string effort;
     std::string ca_bundle;
     std::vector<std::string> args;
     bool interactive = false;

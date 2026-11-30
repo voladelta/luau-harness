@@ -21,8 +21,9 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | Option | Meaning |
 |---|---|
 | `--judge KIT` | judge the model's work with the kit in directory `KIT`, which must lie outside the wall (see [The judge](judge.md)) |
-| `--model NAME` | the model to ask; overrides `HX_MODEL`. `carbon`, `argon`, `neon` and `hydrogen` are the Gemini 4 models |
-| `--rpi` | lead the task by the rpi workflow (see [Agents](agents.md)): the model is `carbon` unless `--model` names another, whatever `HX_MODEL` says |
+| `--model NAME` | the model to ask (default `gemini-4-hydrogen`); `carbon`, `argon`, `neon` and `hydrogen` are the Gemini 4 models |
+| `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), sent as `generation_config.thinking_level`. Only Neon and Hydrogen have `xhigh`; another model gets `high` for it |
+| `--rpi` | lead the task by the rpi workflow (see [Agents](agents.md)): the model is `carbon` unless `--model` names another |
 | `--ro PATH` | also allow reading `PATH` |
 | `--rw PATH` | also allow writing `PATH` |
 | `--resume LOG` | go on from a conversation saved in `.hx/log/`: `LOG` is the file, by its name there or its path, or `last` for the newest that is not an agent's (see [The loop](loop.md)) |
@@ -37,10 +38,7 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `HX_MODEL` | model name; `carbon`, `argon`, `neon` and `hydrogen` stand for `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon` and `gemini-4-hydrogen`. `neon`, `carbon` and `argon` need a paid `GEMINI_API_KEY`; `hydrogen` works on the free tier too | `gemini-4-neon` |
-| `HX_API_URL` | the model endpoint, which speaks Gemini's Interactions API | `https://generativelanguage.googleapis.com/v1/interactions` |
-| `HX_KEY_ENV` | name of the variable holding the API key | `GEMINI_API_KEY` |
-| `HX_EFFORT` | the model's thinking level: `low`, `medium`, `high` or `xhigh`, sent as `generation_config.thinking_level`; any other value is refused before the model is asked. Only Neon and Hydrogen have `xhigh`; another model gets `high` for it | the model's own: `high` on Neon and Hydrogen, `medium` on Carbon and Argon |
+| `GEMINI_API_KEY` | API key for Gemini's Interactions API (`https://generativelanguage.googleapis.com/v1/interactions`) | |
 | `HX_EXA_URL` | Exa's search endpoint, which the built-in `web` and `exa` extensions search through with `EXA_API_KEY` | `https://api.exa.ai/search` |
 | `HX_EXA_CONTENTS_URL` | Exa's contents endpoint, which the built-in `web` extension reads pages through with `EXA_API_KEY` | `https://api.exa.ai/contents` |
 

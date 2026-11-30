@@ -950,6 +950,7 @@ void Host::open(lua_State* L) {
     set_text(L, "default_loop", config_.default_loop);
     set_flag(L, "tty", isatty(STDOUT_FILENO) != 0);
     set_text(L, "model", config_.model);
+    set_text(L, "effort", config_.effort);
     lua_createtable(L, 0, static_cast<int>(config_.endpoints.size()));
     for (const Endpoint& each : config_.endpoints) {
         set_flag(L, each.name.c_str(), each.key_env.empty() || !each.key.empty());

@@ -2,7 +2,7 @@
 
 `lua/loop.luau` is the whole agent, in one file. It is written for Gemini: it speaks the Interactions API, keeps
 the conversation as that API's steps, and sends thought steps back exactly as they came. Thinking is not a setting
-of hx's: `HX_EFFORT` is the one control. It gives the model one tool, `lua`, which runs the
+of hx's: `--effort` is the one control (default `high`). It gives the model one tool, `lua`, which runs the
 code it is sent in the project directory and returns what the code prints and returns. Globals persist from one
 call to the next. The code acts through these functions:
 
@@ -54,7 +54,7 @@ call directly rather than from code), `M.skill_dirs`, `M.system_prompt`, `M.layo
 the model, segments and all), `M.turn` (replies and tool calls until the model is done), `M.compact`,
 `M.compact_prompt`, `M.resume_prompt` and `M.resume_kept_prompt`.
 The loop always calls them through `M`, so a replacement takes effect everywhere. `M.model`
-starts as `host.model`, the model `--model` or `HX_MODEL` chose with its alias resolved. A conversation made with
+starts as `host.model`, the model `--model` chose with its alias resolved. A conversation made with
 `M.Conversation.new(model)` is asked on that model instead, through the same endpoint;
 `M.request(system, steps, model)` takes the model as its last argument, and a replacement has to pass it on.
 
@@ -147,11 +147,10 @@ For notes to the model that need no code, write `.hx/prompt.md`.
 ## The request
 
 `M.request` sends one stateless request (`store: false`): the whole conversation as `input` steps, the system prompt
-as `system_instruction`, the tools as `function` tools, and `HX_EFFORT`, when set, as
+as `system_instruction`, the tools as `function` tools, and `M.effort` (`host.effort`, default `high`), when set, as
 `generation_config.thinking_level`. The settings follow Google's guidance for the Gemini 4 models:
 
-- **Thinking level.** Unset, each model thinks at its own default, `high` on Neon and Hydrogen and `medium` on
-  Carbon and Argon. `M.xhigh` lists the models that have `xhigh`, Neon and Hydrogen; any other gets `high` for it.
+- **Thinking level.** Defaults to `high` via `--effort`. `M.xhigh` lists the models that have `xhigh`, Neon and Hydrogen; any other gets `high` for it.
 - **No output cap.** `max_output_tokens` caps thinking and answer together and a low cap cuts answers short, so
   none is sent and the API's own budget holds, 65,536 tokens a reply; `M.max_output_tokens` sets another. Carbon
   and Argon send a reply in segments of at most 32,768 tokens, and the loop asks for the rest, as below.

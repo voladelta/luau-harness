@@ -6,8 +6,7 @@
 
 local M = host.load(host.default_loop, "=loop")()
 
--- The settings at the top of the built-in loop. M.model is host.model, the model `hx --model NAME` or HX_MODEL
--- chose.
+-- The settings at the top of the built-in loop. M.model is host.model, the model `hx --model NAME` chose.
 -- M.max_replies = 100
 
 -- The agents function gives tasks to agents that work side by side. They run on the session's model

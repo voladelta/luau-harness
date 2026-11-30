@@ -250,7 +250,7 @@ class AgentTest(unittest.TestCase):
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.lower().endswith("_proxy") and not k.startswith("HX_") and k != "GEMINI_API_KEY"}
-        env.update(HOME=self.home, HX_API_URL=self.model.url, HX_KEY_ENV="HX_TEST_KEY", HX_TEST_KEY=KEY,
+        env.update(HOME=self.home, HX_API_URL=self.model.url, GEMINI_API_KEY=KEY,
                    NO_PROXY="127.0.0.1", EXA_API_KEY="")
         env.update(extra)
         return env
@@ -609,16 +609,16 @@ end
     def test_effort_is_sent_when_set_and_refused_when_it_is_no_effort(self):
         done = self.run_hx("go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertNotIn("generation_config", self.model.requests[0])
-        done = self.run_hx("go", script=[say("ok")], HX_EFFORT="xhigh")
+        self.assertEqual(self.model.requests[0]["generation_config"], {"thinking_level": "high"})
+        done = self.run_hx("--effort", "xhigh", "go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.model.requests[1]["generation_config"], {"thinking_level": "xhigh"})
-        done = self.run_hx("--model", "carbon", "go", script=[say("ok")], HX_EFFORT="xhigh")
+        done = self.run_hx("--model", "carbon", "--effort=xhigh", "go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.model.requests[2]["generation_config"], {"thinking_level": "high"})
-        done = self.run_hx("go", script=[say("never")], HX_EFFORT="extreme")
+        done = self.run_hx("--effort", "extreme", "go", script=[say("never")])
         self.assertEqual(done.returncode, 2)
-        self.assertIn("hx: HX_EFFORT=extreme: the efforts are low, medium, high and xhigh", done.stderr)
+        self.assertIn("hx: --effort extreme: the efforts are low, medium, high and xhigh", done.stderr)
         self.assertEqual(len(self.model.requests), 3)
 
     def test_a_conversation_on_another_model_goes_to_the_same_endpoint_with_the_same_key(self):
@@ -676,9 +676,9 @@ end
             self.assertEqual(headers["x-goog-api-key"], KEY)
             self.assertNotIn("x-api-key", headers)
             self.assertNotIn("authorization", headers)
-            self.assertEqual(sent["model"], "gemini-4-neon")
+            self.assertEqual(sent["model"], "gemini-4-hydrogen")
             self.assertIs(sent["store"], False)
-            self.assertEqual(set(sent), {"model", "store", "system_instruction", "input", "tools"})
+            self.assertEqual(set(sent), {"model", "store", "system_instruction", "generation_config", "input", "tools"})
         self.assertEqual(self.model.requests[1]["input"], [
             said("go"), thought, asked,
             {"type": "function_result", "call_id": "f1", "name": "lua", "result": [part("42")]}])
@@ -971,7 +971,7 @@ print(select(3, host.wait(10)))
         self.assertRegex(first, r"^\[agent a: done in \d+ s\]\nmade it$")
         self.assertRegex(second, r"^\[agent a: done in \d+ s\]\nnow it is right$")
         asked = [r for r in self.model.requests if "one of several agents" in r["system_instruction"]]
-        self.assertEqual([r["model"] for r in asked], ["gemini-4-neon"] * 2)
+        self.assertEqual([r["model"] for r in asked], ["gemini-4-hydrogen"] * 2)
         self.assertEqual(asked[1]["input"], [said("make a.txt"), text("made it"), said("it is empty: fill it")])
         self.assertIn("[5 replies, 50 tokens in", done.stderr)
 
@@ -1057,7 +1057,7 @@ end
         self.assert_gone(pid)
 
     def test_rpi_leads_on_carbon_by_the_rpi_skill(self):
-        done = self.run_hx("--rpi", "go", HX_MODEL="hydrogen", script=[say("ok")])
+        done = self.run_hx("--rpi", "go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         sent = self.model.requests[0]
         self.assertEqual(sent["model"], "gemini-4-carbon")
@@ -1108,22 +1108,22 @@ end
             call("lua", {"code": 'return agents({ { name = "a", task = "do it" } })'}, "c1"), say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual({(task_of(r), r["model"]) for r in self.model.requests},
-                         {("go", "gemini-4-neon"), ("do it", "gemini-4-hydrogen")})
+                         {("go", "gemini-4-hydrogen"), ("do it", "gemini-4-hydrogen")})
         with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
             f.write('local M = host.load(host.default_loop, "=loop")()\nM.workflow = "review"\nreturn M\n')
         done = self.run_hx("go")
         self.assertEqual(done.returncode, 1)
         self.assertIn("hx: the workflow review needs a skill of that name, and there is none", done.stderr)
 
-    def test_the_model_is_neon_unless_another_is_named(self):
+    def test_the_model_is_hydrogen_unless_another_is_named(self):
         show = ["--run", "-"]
-        script = "print(host.env('HX_MODEL'))"
-        done = self.run_hx(*show, stdin=script, HX_MODEL="")
-        self.assertEqual(done.stdout, "gemini-4-neon\n", done.stderr)
+        script = "print(host.model)"
+        done = self.run_hx(*show, stdin=script)
+        self.assertEqual(done.stdout, "gemini-4-hydrogen\n", done.stderr)
         for alias in ("carbon", "argon", "neon", "hydrogen"):
-            done = self.run_hx(*show, stdin=script, HX_MODEL=alias)
+            done = self.run_hx("--model", alias, *show, stdin=script)
             self.assertEqual(done.stdout, f"gemini-4-{alias}\n", done.stderr)
-        done = self.run_hx("--model", "gemini-3.6-flash", *show, stdin=script, HX_MODEL="carbon")
+        done = self.run_hx("--model", "gemini-3.6-flash", *show, stdin=script)
         self.assertEqual(done.stdout, "gemini-3.6-flash\n", done.stderr)
 
     def test_the_task_can_come_from_stdin(self):
@@ -1175,7 +1175,7 @@ end
         self.assertIn("--quiet takes no value", done.stderr)
 
     def test_model_flag_and_equals_form(self):
-        done = self.run_hx("--model=from-flag", "go", script=[say("ok")], HX_MODEL="from-env")
+        done = self.run_hx("--model=from-flag", "go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.model.requests[0]["model"], "from-flag")
         done = self.run_hx("--model", "second", "go", script=[say("ok")])
@@ -1498,7 +1498,7 @@ end
         done = self.run_hx("go", OTHER_SECRET_TOKEN="hunter2-token", GIT_CONFIG_KEY_0="not-a-secret", script=[
             call("bash", {"command": "env; tr '\\0' '\\n' < /proc/$PPID/environ; cat /proc/$PPID/cmdline"}, "c1"),
             call("lua", {"code": "local t = {} for k, v in host do t[#t + 1] = k .. '=' .. tostring(v) end "
-                                 "return table.concat(t, ' '), host.env('HX_TEST_KEY'), host.env('OTHER_SECRET_TOKEN')"}, "c2"),
+                                 "return table.concat(t, ' '), host.env('GEMINI_API_KEY'), host.env('OTHER_SECRET_TOKEN')"}, "c2"),
             say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.model.headers[0]["x-goog-api-key"], KEY)

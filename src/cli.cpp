@@ -54,13 +54,15 @@ examples:
   hx -q "summarise the README" > summary.txt
 
 options:
-  --model NAME      model to ask (overrides HX_MODEL): carbon, argon, neon, hydrogen or a full name
+  --model NAME      model to ask: carbon, argon, neon, hydrogen or a full name (default
+                    gemini-4-hydrogen)
+  --effort LEVEL    the model's thinking level: low, medium, high or xhigh, where xhigh is high on a
+                    model without it (default high)
   --judge KIT       judge the agent's changes with the kit in directory KIT (run, and optionally build
                     and check); the agent cannot read the kit, and the champion, its patch and the
                     ledger go to a directory outside the wall
   --rpi             lead the task by the rpi workflow (research, plan, implement): the model is carbon
-                    unless --model names another, whatever HX_MODEL says, and its agents run on
-                    gemini-4-hydrogen
+                    unless --model names another, and its agents run on gemini-4-hydrogen
   --endpoint NAME=URL
                     one more endpoint for host.post(NAME, body), for an extension of yours: its key is
                     read from NAME_API_KEY (my-api has MY_API_API_KEY) and sent as a Bearer token, to
@@ -84,13 +86,8 @@ options:
   A value can follow its option as the next word or after =, as in --ro=PATH.
 
 environment:
-  HX_MODEL          model name; carbon, argon, neon and hydrogen are the Gemini 4 models (default
-                    gemini-4-neon)
-  HX_API_URL        the model endpoint, which speaks Gemini's Interactions API (default
-                    https://generativelanguage.googleapis.com/v1/interactions)
-  HX_KEY_ENV        name of the variable that holds the API key (default GEMINI_API_KEY)
-  HX_EFFORT         the model's thinking level: low, medium, high or xhigh, where xhigh is
-                    high on a model without it (default: the model's own)
+  GEMINI_API_KEY    API key for Gemini's Interactions API
+                    (https://generativelanguage.googleapis.com/v1/interactions)
   HX_EXA_URL        Exa's search endpoint, which the built-in web and exa extensions search through
                     with EXA_API_KEY (default https://api.exa.ai/search)
   HX_EXA_CONTENTS_URL
@@ -108,7 +105,7 @@ docs: https://github.com/voladelta/luau-harness
 
 constexpr const char* kModelUrl = "https://generativelanguage.googleapis.com/v1/interactions";
 constexpr const char* kModelKeyEnv = "GEMINI_API_KEY";
-constexpr const char* kModel = "gemini-4-neon";
+constexpr const char* kModel = "gemini-4-hydrogen";
 
 struct Service {
     const char* name;
@@ -146,9 +143,9 @@ constexpr const char* kRpiWorkflow = "rpi";
 constexpr std::string_view kEfforts[] = {"low", "medium", "high", "xhigh"};
 
 constexpr std::string_view kOptionNames[] = {
-    "--model",   "--ro",       "--rw",   "--keep-env",      "--unix-sockets", "--no-sandbox",
-    "--quiet",   "--no-input", "--init", "--full",          "--run",          "--help",
-    "--version", "--judge",    "--rpi",  "--built-in-loop", "--resume",       "--endpoint",
+    "--model",         "--effort", "--ro",       "--rw",  "--keep-env", "--unix-sockets", "--no-sandbox", "--quiet",
+    "--no-input",      "--init",   "--full",     "--run", "--help",     "--version",      "--judge",      "--rpi",
+    "--built-in-loop", "--resume", "--endpoint",
 };
 
 std::size_t distance(std::string_view a, std::string_view b) {
@@ -317,39 +314,24 @@ Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector
     return secrets;
 }
 
-struct ModelChoice {
-    std::string model;
-    std::string url;
-    std::string key_env;
-};
-
-ModelChoice choose_model(const std::optional<std::string>& flag, bool rpi) {
-    std::string model = rpi ? std::string(kRpiLead) : env_or("HX_MODEL", kModel);
-    if (flag) {
-        model = *flag;
-    }
+std::string choose_model(const std::optional<std::string>& flag, bool rpi) {
+    std::string model = flag.value_or(rpi ? std::string(kRpiLead) : std::string(kModel));
     for (const auto& [alias, name] : kModelAliases) {
         if (model == alias) {
             model = name;
         }
     }
-    return {
-        .model = model,
-        .url = env_or("HX_API_URL", kModelUrl),
-        .key_env = env_or("HX_KEY_ENV", kModelKeyEnv),
-    };
+    return model;
 }
 
-void check_effort() {
-    if (const std::string effort = env_or("HX_EFFORT", ""); effort.empty()) {
-        unsetenv("HX_EFFORT");  // NOLINT(concurrency-mt-unsafe)
-    } else if (std::ranges::find(kEfforts, effort) == std::end(kEfforts)) {
-        throw UsageError(fmt::format("HX_EFFORT={}: the efforts are low, medium, high and xhigh", effort));
+void check_effort(std::string_view effort) {
+    if (std::ranges::find(kEfforts, effort) == std::end(kEfforts)) {
+        throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh", effort));
     }
 }
 
-std::vector<std::string> key_envs(const ModelChoice& model, const std::vector<Endpoint>& added) {
-    std::vector<std::string> names{model.key_env, kModelKeyEnv};
+std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
+    std::vector<std::string> names{kModelKeyEnv};
     for (const Endpoint& endpoint : added) {
         names.emplace_back(endpoint.key_env);
     }
@@ -359,8 +341,7 @@ std::vector<std::string> key_envs(const ModelChoice& model, const std::vector<En
     return names;
 }
 
-std::vector<Endpoint> resolve_endpoints(const ModelChoice& model, const std::vector<Endpoint>& added,
-                                        const Secrets& secrets) {
+std::vector<Endpoint> resolve_endpoints(const std::vector<Endpoint>& added, const Secrets& secrets) {
     const auto key = [&](std::string_view name) {
         const auto found = secrets.find(name);
         return found != secrets.end() ? found->second : std::string();
@@ -368,9 +349,9 @@ std::vector<Endpoint> resolve_endpoints(const ModelChoice& model, const std::vec
     std::vector<Endpoint> list;
     list.push_back({
         .name = std::string(kSessionEndpoint),
-        .url = model.url,
+        .url = env_or("HX_API_URL", kModelUrl),
         .auth = Auth::GoogleKey,
-        .key = key(model.key_env),
+        .key = key(kModelKeyEnv),
         .key_env = "",
     });
     for (const Service& service : kServices) {
@@ -426,6 +407,8 @@ Options parse_args(const std::vector<std::string_view>& argv) {
             options.keep_env.push_back(option.value("NAME"));
         } else if (arg == "--model") {
             options.model = option.value("NAME");
+        } else if (arg == "--effort") {
+            options.effort = option.value("LEVEL");
         } else if (arg == "--judge") {
             options.judge = option.value("KIT");
         } else if (arg == "--endpoint") {
@@ -506,9 +489,7 @@ int init_project(bool full) {
 }
 
 HostConfig build_host_config(const Options& options) {
-    const ModelChoice model = choose_model(options.model, options.rpi);
-    setenv("HX_MODEL", model.model.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
-    check_effort();
+    check_effort(options.effort);
     const bool stdin_tty = isatty(STDIN_FILENO) != 0;
     if (options.no_input && options.mode == Mode::Agent && options.args.empty() && stdin_tty) {
         throw UsageError("no task, and --no-input forbids the prompt: give the task as arguments or on stdin");
@@ -516,8 +497,9 @@ HostConfig build_host_config(const Options& options) {
 
     HostConfig config;
     config.endpoints =
-        resolve_endpoints(model, options.endpoints, take_secrets(key_envs(model, options.endpoints), options.keep_env));
-    config.model = model.model;
+        resolve_endpoints(options.endpoints, take_secrets(key_envs(options.endpoints), options.keep_env));
+    config.model = choose_model(options.model, options.rpi);
+    config.effort = options.effort;
     config.args = options.args;
     config.interactive = options.mode == Mode::Agent && options.args.empty() && stdin_tty && !options.no_input;
     config.quiet = options.quiet;

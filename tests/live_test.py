@@ -2,9 +2,8 @@
 """Checks of hx against the real model endpoint. They cost tokens and need the network, so ctest does not run them.
 
 usage: GEMINI_API_KEY=... live_test.py PATH_TO_HX [unittest arguments]
-       GEMINI_API_KEY=... HX_MODEL=carbon live_test.py PATH_TO_HX [unittest arguments]
 
-HX_MODEL, HX_API_URL and HX_KEY_ENV are passed through. Each test gets a fresh project with a .hx directory, so the
+Each test gets a fresh project with a .hx directory, so the
 conversation is kept in .hx/log/ and the checks can look at the code the model sent, not only at what it said.
 The model is not deterministic: a check here asks for what a working loop makes very likely, not for exact words.
 """
@@ -38,9 +37,8 @@ def calls(log):
 
 class LiveTest(unittest.TestCase):
     def setUp(self):
-        key_env = os.environ.get("HX_KEY_ENV", "GEMINI_API_KEY")
-        if not os.environ.get(key_env):
-            self.skipTest(f"no {key_env}")
+        if not os.environ.get("GEMINI_API_KEY"):
+            self.skipTest("no GEMINI_API_KEY")
         self.project = tempfile.mkdtemp(prefix="hx-live-")
         os.makedirs(os.path.join(self.project, ".hx"))
 
@@ -80,7 +78,7 @@ class LiveTest(unittest.TestCase):
         return [step["result"][0]["text"] for step in self.log["steps"] if step["type"] == "function_result"]
 
     def test_a_file_is_made_at_low_effort(self):
-        self.run_hx("create hello.txt containing the single word hi", HX_EFFORT="low")
+        self.run_hx("create hello.txt containing the single word hi", args=("--effort", "low"))
         self.assertEqual(self.read("hello.txt").strip(), "hi")
 
     def test_an_edit_keeps_crlf_line_ends(self):
