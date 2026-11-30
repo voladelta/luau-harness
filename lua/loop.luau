@@ -1548,13 +1548,18 @@ local function judged_paths(): string
 	return text
 end
 
+local for_copy_prompt = false
+
 function M.system_prompt(): string
 	local ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0
+	local where = if for_copy_prompt or (live.agent and live.agent.copy)
+		then "your own copy of the project"
+		else host.cwd
 	local parts = {
 		("# Role\n\nYou are a coding agent working in %s. This session started on %s. You act by running Luau code with the lua "
 			.. "tool; the code calls the functions the tool lists. Put several steps in one call when you know what "
 			.. "each will do, and take one step at a time when the next depends on what the last returned.")
-			:format(host.cwd, started_on),
+			:format(where, started_on),
 		"# Constraints\n\n"
 			.. (host.sandboxed
 				and "- The kernel confines you: you can write inside this project directory and $TMPDIR, and read "
@@ -2181,7 +2186,13 @@ type Agent = {
 	stopping: boolean,
 	seen: { [string]: string },
 }
-local fleet: { agents: { Agent }, waiting: { Agent }, system: string? } = { agents = {}, waiting = {}, system = nil }
+local fleet: {
+	agents: { Agent },
+	waiting: { Agent },
+	base: string?,
+	system: string?,
+	copy_system: string?,
+} = { agents = {}, waiting = {}, base = nil, system = nil, copy_system = nil }
 
 function at_work(writers_only: boolean?): { string }
 	local names = {}
@@ -2248,7 +2259,20 @@ local function agent_named(name: string): Agent
 end
 
 local function agent_system(copy: boolean): string
-	return M.system_prompt() .. "\n\n" .. (if copy then M.agent_copy_prompt else M.agent_prompt)
+	local base: string
+	if copy then
+		local prev = for_copy_prompt
+		for_copy_prompt = true
+		local ok, result = pcall(M.system_prompt)
+		for_copy_prompt = prev
+		if not ok then
+			error(result, 0)
+		end
+		base = result
+	else
+		base = fleet.base or M.system_prompt()
+	end
+	return base .. "\n\n" .. (if copy then M.agent_copy_prompt else M.agent_prompt)
 		.. (if host.judged then " The judge is the lead's to submit to, not yours: you submit nothing." else "")
 end
 
@@ -2420,9 +2444,8 @@ local function take_patch(agent: Agent): string
 	return table.concat(lines, "\n")
 end
 
-local function work(agent: Agent, shared_system: string?): string
+local function work(agent: Agent, system: string): string
 	local began = os.clock()
-	local system = shared_system or agent_system(true)
 	live.agent = { name = agent.name, run = agent.runs, copy = agent.copy }
 	live.usage = {}
 	live.seen = if agent.copy then moved(agent.seen, "", host.cwd) else agent.seen
@@ -2444,7 +2467,6 @@ local function work(agent: Agent, shared_system: string?): string
 		seen = live.seen,
 		seconds = os.clock() - began,
 		error = if ok then nil else tostring(err),
-		system = if agent.copy then system else nil,
 	})
 end
 
@@ -2457,7 +2479,8 @@ local function start(agent: Agent): boolean
 				agent.name, tostring(why))
 			return false
 		end
-		agent.id = host.spawn({ cwd = agent.dir }, work, agent, nil)
+		fleet.copy_system = fleet.copy_system or agent_system(true)
+		agent.id = host.spawn({ cwd = agent.dir }, work, agent, fleet.copy_system)
 	else
 		fleet.system = fleet.system or agent_system(false)
 		agent.id = host.spawn(work, agent, fleet.system)
@@ -2502,7 +2525,6 @@ local function finish(agent: Agent, returned: boolean, text: string)
 		seen: any,
 		seconds: number,
 		error: string?,
-		system: string?,
 	}? = nil
 	if returned then
 		local decoded: any = json.decode(text)
@@ -2524,8 +2546,8 @@ local function finish(agent: Agent, returned: boolean, text: string)
 				touched, trail(agent, {}, change)):gsub("\n$", "")
 		return
 	end
-	if done.system then
-		save(done.system, done.steps, sub_log(agent.talk))
+	if agent.copy and fleet.copy_system then
+		save(fleet.copy_system, done.steps, sub_log(agent.talk))
 	end
 	agent.talk.steps = done.steps
 	local seen = if type(done.seen) == "table" then done.seen else {}
@@ -2832,7 +2854,9 @@ local function lead_turn(system: string, talk: Conversation, task: string)
 end
 
 function M.main(): number
-	local system = M.system_prompt()
+	local base = M.system_prompt()
+	fleet.base = base
+	local system = base
 	local lead = M.lead_prompt()
 	if lead then
 		system ..= "\n\n" .. lead

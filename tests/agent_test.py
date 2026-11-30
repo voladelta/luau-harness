@@ -733,7 +733,9 @@ end
         self.assertIn("added.txt", listed)
         self.assertNotIn("build/out", listed)
         self.assertNotRegex(ran, r"(?m)^old$")
-        self.assertIn(f"You are a coding agent working in {copy}.", agent[0]["system_instruction"])
+        self.assertIn("You are a coding agent working in your own copy of the project.", agent[0]["system_instruction"])
+        self.assertNotIn(self.project, agent[0]["system_instruction"])
+        self.assertNotIn(copy, agent[0]["system_instruction"])
         self.assertIn("# Working in a copy", agent[0]["system_instruction"])
         self.assertFalse(os.path.exists(copy))
         logged = re.search(r"its conversation: (\S+)\]", report).group(1)
@@ -793,6 +795,28 @@ print(select(3, host.wait(10)))
         self.assertIn("one", agent[0])
         self.assertIn("write: src.txt has changed since you last read or wrote it", agent[-1])
         self.assertEqual(read(self.project, "src.txt"), "two\n")
+
+    def test_copy_agents_keep_one_system_prompt_across_runs_and_siblings(self):
+        with open(os.path.join(self.project, "src.txt"), "w") as f:
+            f.write("one\n")
+        self.model.answer = agent_answers({
+            "first": [say("done one"), say("done two")],
+            "sibling": [say("done sibling")],
+        })
+        done = self.run_hx("go", script=[
+            call("lua", {"code": 'return agents({ { name = "x", task = "first", copy = true }, '
+                                 '{ name = "y", task = "sibling", copy = true } })'}, "c1"),
+            call("lua", {"code": 'host.write("added.txt", "new\\n"); '
+                                 'return agents({ { name = "x", task = "follow up" } })'}, "c2"),
+            say("ok"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        x_reqs = [r for r in self.model.requests if task_of(r) == "first"]
+        y_reqs = [r for r in self.model.requests if task_of(r) == "sibling"]
+        self.assertEqual(len(x_reqs), 2)
+        self.assertEqual(len(y_reqs), 1)
+        self.assertEqual(x_reqs[0]["system_instruction"], y_reqs[0]["system_instruction"])
+        self.assertEqual(x_reqs[0]["system_instruction"], x_reqs[1]["system_instruction"])
 
     def test_a_copy_agents_patch_carries_a_file_git_tracks_though_it_is_ignored(self):
         for name, body in [(".gitignore", "*.cfg\n"), ("app.cfg", "old\n")]:
