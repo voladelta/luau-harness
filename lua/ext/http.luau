@@ -58,6 +58,11 @@ local function is_token(text: string): boolean
 	return text:match("^[0-9A-Za-z!#$%%&'*+%-.%^_`|~]+$") ~= nil
 end
 
+local function safe_url(url: string): string
+	local clean = url:gsub("%c", ""):gsub("[?#].*$", "")
+	return (clean:gsub("^(%a[%w+.-]*://)[^/@]+@", "%1"))
+end
+
 function M.request(url: string, options: Options?): { status: number, headers: { [string]: string }, body: string }
 	check(url, "url", "string", true)
 	check(options, "options", "table")
@@ -99,7 +104,7 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	end
 
 	if not host.quiet then
-		host.log(("  http %s %s"):format(method or "GET", url:gsub("%c", "")))
+		host.log(("  http %s %s"):format(method or "GET", safe_url(url)))
 	end
 
 	seq += 1

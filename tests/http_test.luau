@@ -184,10 +184,11 @@ host.log = function(line)
 	table.insert(logged_http, line)
 end
 check("a later request cleans up any temp files left by a timed-out one", http.request(base .. "/ok").status, 200)
+http.request(base .. "/ok?sig=secret#frag")
 host.quiet = was_quiet
 host.log = real_log
-check("http.request logs its method and url without internal host calls", table.concat(logged_http, "\n"),
-	"  http GET " .. base .. "/ok")
+check("http.request logs its method and url without query string or internal host calls", table.concat(logged_http, "\n"),
+	("  http GET %s/ok\n  http GET %s/ok"):format(base, base))
 check("nothing is left in TMPDIR", #host.walk(dir, { glob = "tmp.*" }), 0)
 check("no hx-http temp files left in TMPDIR", #host.walk(dir, { glob = "hx-http-*" }), 0)
 
