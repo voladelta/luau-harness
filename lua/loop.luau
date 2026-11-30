@@ -1548,18 +1548,13 @@ local function judged_paths(): string
 	return text
 end
 
-local for_copy_prompt = false
-
 function M.system_prompt(): string
 	local ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0
-	local where = if for_copy_prompt or (live.agent and live.agent.copy)
-		then "your own copy of the project"
-		else host.cwd
 	local parts = {
 		("# Role\n\nYou are a coding agent working in %s. This session started on %s. You act by running Luau code with the lua "
 			.. "tool; the code calls the functions the tool lists. Put several steps in one call when you know what "
 			.. "each will do, and take one step at a time when the next depends on what the last returned.")
-			:format(where, started_on),
+			:format(host.cwd, started_on),
 		"# Constraints\n\n"
 			.. (host.sandboxed
 				and "- The kernel confines you: you can write inside this project directory and $TMPDIR, and read "
@@ -2258,20 +2253,17 @@ local function agent_named(name: string): Agent
 	return agent
 end
 
-local function agent_system(copy: boolean): string
-	local base: string
-	if copy then
-		local prev = for_copy_prompt
-		for_copy_prompt = true
-		local ok, result = pcall(M.system_prompt)
-		for_copy_prompt = prev
-		if not ok then
-			error(result, 0)
-		end
-		base = result
-	else
-		base = fleet.base or M.system_prompt()
+local function copy_base(base: string): string
+	local prefix = "# Role\n\nYou are a coding agent working in " .. host.cwd .. "."
+	if base:sub(1, #prefix) == prefix then
+		return "# Role\n\nYou are a coding agent working in your own copy of the project." .. base:sub(#prefix + 1)
 	end
+	return base
+end
+
+local function agent_system(copy: boolean): string
+	fleet.base = fleet.base or M.system_prompt()
+	local base = if copy then copy_base(fleet.base) else fleet.base
 	return base .. "\n\n" .. (if copy then M.agent_copy_prompt else M.agent_prompt)
 		.. (if host.judged then " The judge is the lead's to submit to, not yours: you submit nothing." else "")
 end
@@ -2479,9 +2471,11 @@ local function start(agent: Agent): boolean
 				agent.name, tostring(why))
 			return false
 		end
-		agent.id = host.spawn({ cwd = agent.dir }, work, agent, fleet.copy_system :: string)
+		fleet.copy_system = fleet.copy_system or agent_system(true)
+		agent.id = host.spawn({ cwd = agent.dir }, work, agent, fleet.copy_system)
 	else
-		agent.id = host.spawn(work, agent, fleet.system :: string)
+		fleet.system = fleet.system or agent_system(false)
+		agent.id = host.spawn(work, agent, fleet.system)
 	end
 	agent.state = "working"
 	agent.started = os.clock()
@@ -2655,30 +2649,6 @@ table.insert(M.functions, {
 						.. "starting agents.", 0)
 				end
 			end
-		end
-		local need_copy, need_shared = false, false
-		for _, send in sends do
-			if send.task then
-				local existing: Agent? = nil
-				for _, agent in fleet.agents do
-					if agent.name == send.name then
-						existing = agent
-						break
-					end
-				end
-				local copy = if existing and existing.runs > 0 then existing.copy else send.copy == true
-				if copy then
-					need_copy = true
-				else
-					need_shared = true
-				end
-			end
-		end
-		if need_copy and not fleet.copy_system then
-			fleet.copy_system = agent_system(true)
-		end
-		if need_shared and not fleet.system then
-			fleet.system = agent_system(false)
 		end
 		for _, send in sends do
 			live.shared_since = live.shared_since or file_clock()

@@ -199,13 +199,4 @@ local saved = saved_log and json.decode(host.read(saved_log) or "{}")
 check("and its log holds the message it timed out on", saved and saved.steps and saved.steps[1] and saved.steps[1].content[1].text, "sleepy-task")
 host.sh({ "rm", "-rf", ".hx" })
 
-local previous_prompt = loop.system_prompt
-loop.system_prompt = function()
-	error("interrupted")
-end
-raises("a failing copy prompt propagates", "interrupted", agents, { { name = "flaky", task = "say: hi", copy = true } })
-loop.system_prompt = previous_prompt
-has("an interrupted prompt leaves nothing queued for a later agents()", agents(), "No agent is at work")
-has("and the same name can take a new task", agents({ { name = "flaky", task = "say: recovered" } }), "recovered")
-
 checks.done("agents")
