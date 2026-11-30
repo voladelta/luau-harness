@@ -13,18 +13,11 @@
 #include "sys.h"
 
 struct lua_State;
+using CURL = void;
 
 namespace hx {
 
-class HttpClient;
-class JudgeChannel;
-class SpawnPool;
-
-enum class Auth : std::uint8_t {
-    ApiKey,
-    Bearer,
-    GoogleKey,
-};
+enum class Auth : std::uint8_t { ApiKey, Bearer, GoogleKey };
 
 struct Endpoint {
     std::string name;
@@ -67,30 +60,45 @@ class Host {
     static void check_deadline(lua_State* L);
 
   private:
+    struct CurlDeleter {
+        void operator()(CURL* handle) const noexcept;
+    };
+    struct Spawned {
+        int id = 0;
+        pid_t pid = 0;
+        UniqueFd result;
+        std::string data;
+        bool ended = false;
+        bool confined = false;
+    };
+
     static Host& of(lua_State* L);
     static void on_interrupt(lua_State* L, int gc);
-    static int post(lua_State* L);
-    static int sh(lua_State* L);
-    static int try_(lua_State* L);
-    static int timed(lua_State* L);
     static int protect(lua_State* L, int fn, double deadline);
-    static int sleep(lua_State* L);
-    static int read_file(lua_State* L);
-    static int write_file(lua_State* L);
-    static int judge(lua_State* L);
-    static int judge_owed(lua_State* L);
-    static int spawn(lua_State* L);
-    static int wait(lua_State* L);
-    static int stop(lua_State* L);
+    static int l_post(lua_State* L);
+    static int l_sh(lua_State* L);
+    static int l_read(lua_State* L);
+    static int l_write(lua_State* L);
+    static int l_judge(lua_State* L);
+    static int l_judge_owed(lua_State* L);
+    static int l_spawn(lua_State* L);
+    static int l_wait(lua_State* L);
+    static int l_stop(lua_State* L);
+    static int l_sleep(lua_State* L);
+    static int l_try(lua_State* L);
+    static int l_timed(lua_State* L);
 
     HostConfig config_;
     bool sandboxed_;
     bool* memory_refused_;
     double deadline_ = 0;
     int tries_ = 0;
-    std::unique_ptr<HttpClient> http_;
-    std::unique_ptr<JudgeChannel> judge_;
-    std::unique_ptr<SpawnPool> spawn_;
+    std::unique_ptr<CURL, CurlDeleter> curl_;
+    std::string judge_in_;
+    int judge_owed_ = 0;
+    std::vector<Spawned> spawned_;
+    int spawn_count_ = 0;
+    bool is_child_ = false;
 };
 
 void install_signal_handlers();

@@ -21,12 +21,10 @@
 #include <fmt/format.h>
 
 #include "embedded.h"
-#include "json.h"
 #include "lua.h"
 #include "luacode.h"
 #include "lualib.h"
 #include "sys.h"
-#include "usage.h"
 
 namespace hx {
 namespace {

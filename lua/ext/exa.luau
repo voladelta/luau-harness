@@ -12,12 +12,10 @@ M.highlight_limit = 600
 M.answer = "A grounded answer to the query that serves the objective: the specific facts and figures, "
 	.. "with what disagrees between sources said plainly"
 
-type Source = { title: string, url: string, date: string?, author: string?, highlights: { string } }
-
 type Research = {
 	answer: unknown,
 	grounding: { any },
-	results: { Source },
+	results: { http.Source },
 	notices: { string },
 	cost: number?,
 }
@@ -28,31 +26,14 @@ local function check(value: unknown, position: number, name: string, kind: strin
 	http.check("exa.deep", value, position, name, kind, optional)
 end
 
-local function call(request: { [string]: unknown }): { [string]: any }
-	if not host.endpoints.exa then
-		error("exa: hx was started without EXA_API_KEY, so Exa's Deep Search cannot be used", 0)
-	end
-	return http.call({
-		endpoint = "exa",
-		body = json.encode(request),
-		attempts = M.attempts,
-		timeout = M.timeout,
-		label = "exa",
-		what = "exa.deep",
-		sender = "Exa",
-	})
-end
-
 local function research_text(r: Research): string
 	local parts: { string } = {}
-	local answer = r.answer
-	if type(answer) == "string" then
-		if answer ~= "" then
-			table.insert(parts, answer)
+	if type(r.answer) == "string" then
+		if r.answer ~= "" then
+			table.insert(parts, r.answer)
 		end
-	elseif answer ~= nil then
-		local text: string = json.encode(answer)
-		table.insert(parts, text)
+	elseif r.answer ~= nil then
+		table.insert(parts, json.encode(r.answer))
 	end
 	for _, n in r.notices do
 		table.insert(parts, "notice: " .. n)
@@ -60,26 +41,7 @@ local function research_text(r: Research): string
 	if #r.results == 0 then
 		table.insert(parts, "[no sources]")
 	else
-		local blocks = {}
-		for i, s in r.results do
-			local about = {}
-			for _, part in { s.author, s.date and s.date:sub(1, 10) } do
-				if part and part ~= "" then
-					table.insert(about, part)
-				end
-			end
-			local lines = { ("%d. %s"):format(i, s.title) }
-			if #about > 0 then
-				lines[1] ..= " (" .. table.concat(about, ", ") .. ")"
-			end
-			table.insert(lines, "   " .. s.url)
-			local text: string = http.clip(table.concat(s.highlights, " ... "), M.highlight_limit)
-			if text ~= "" then
-				table.insert(lines, "   " .. text)
-			end
-			table.insert(blocks, table.concat(lines, "\n"))
-		end
-		table.insert(parts, "Sources:\n" .. table.concat(blocks, "\n\n"))
+		table.insert(parts, "Sources:\n" .. http.format_sources(r.results, M.highlight_limit))
 	end
 	return table.concat(parts, "\n\n")
 end
@@ -120,32 +82,37 @@ function M.deep(query: string, objective: string, options: DeepOptions?)
 			error('exa.deep: a schema is of type "object"; leave it out for a text answer', 0)
 		end
 	end
+	if not host.endpoints.exa then
+		error("exa: hx was started without EXA_API_KEY, so Exa's Deep Search cannot be used", 0)
+	end
 
 	note("  exa deep " .. query:gsub("%c", " "))
-	local answer = call({
-		query = query,
-		objective = objective,
-		additionalQueries = queries,
-		type = "deep",
-		numResults = count,
-		contents = { highlights = true },
-		outputSchema = schema or { type = "text", description = M.answer },
+	local answer = http.call({
+		endpoint = "exa",
+		body = json.encode({
+			query = query,
+			objective = objective,
+			additionalQueries = queries,
+			type = "deep",
+			numResults = count,
+			contents = { highlights = true },
+			outputSchema = schema or { type = "text", description = M.answer },
+		}),
+		attempts = M.attempts,
+		timeout = M.timeout,
+		label = "exa",
+		what = "exa.deep",
+		sender = "Exa",
 	})
 
-	local results: { Source } = {}
+	local results: { http.Source } = {}
 	for _, r in type(answer.results) == "table" and answer.results or {} do
-		local highlights = {}
-		for _, h in type(r.highlights) == "table" and r.highlights or {} do
-			if type(h) == "string" then
-				table.insert(highlights, h)
-			end
-		end
 		table.insert(results, {
 			title = type(r.title) == "string" and r.title or "",
 			url = type(r.url) == "string" and r.url or "",
 			date = type(r.publishedDate) == "string" and r.publishedDate or nil,
 			author = type(r.author) == "string" and r.author or nil,
-			highlights = highlights,
+			highlights = http.highlights(r.highlights),
 		})
 	end
 	local notices: { string } = {}

@@ -24,7 +24,6 @@
 
 #include "embedded.h"
 #include "sys.h"
-#include "usage.h"
 #include "vm.h"
 
 namespace hx {

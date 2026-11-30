@@ -1,15 +1,20 @@
 #include "host.h"
 
+#include <curl/curl.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +22,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -71,10 +77,7 @@ double duration(double seconds) {
 
 double within_limit(double deadline, double seconds) {
     seconds = duration(seconds);
-    if (deadline <= 0) {
-        return seconds;
-    }
-    return std::clamp(deadline - now(), 0.0, seconds);
+    return deadline <= 0 ? seconds : std::clamp(deadline - now(), 0.0, seconds);
 }
 
 const char* stop_error(int sig) {
@@ -82,12 +85,10 @@ const char* stop_error(int sig) {
 }
 
 int stop_signal(std::string_view error) noexcept {
-    for (const int sig : {SIGINT, SIGTERM}) {
-        if (error == stop_error(sig)) {
-            return sig;
-        }
+    if (error == "interrupted") {
+        return SIGINT;
     }
-    return 0;
+    return error == "terminated" ? SIGTERM : 0;
 }
 
 void raise_error(lua_State* L, const char* error) {
@@ -139,37 +140,118 @@ bool continues(char c) {
     return (static_cast<unsigned char>(c) & 0xC0U) == 0x80U;
 }
 
-}  // namespace
+constexpr std::size_t kMaxResponse = std::size_t{256} << 20;
+constexpr std::size_t kMaxSpawned = 64;
+constexpr char kReturned = '+';
+constexpr char kRaised = '-';
+constexpr std::size_t kHeaderSize = 1 + sizeof(std::uint64_t);
 
-std::string_view cut_head(std::string_view head) {
-    if (const std::size_t line = head.rfind('\n'); line != std::string_view::npos && 2 * (line + 1) > head.size()) {
-        return head.substr(0, line + 1);
+struct ResponseBuffer {
+    std::string body;
+    bool too_large = false;
+};
+
+// NOLINTNEXTLINE(misc-const-correctness)
+std::size_t on_body(char* data, std::size_t size, std::size_t count, void* user) noexcept {
+    auto* out = static_cast<ResponseBuffer*>(user);
+    if (size != 0 && count > (kMaxResponse - out->body.size()) / size) {
+        out->too_large = true;
+        return 0;
     }
-    while (!head.empty() && continues(head.back())) {
-        head.remove_suffix(1);
+    const std::size_t bytes = size * count;
+    try {
+        out->body.append(data, bytes);
+    } catch (...) {
+        return 0;
     }
-    if (!head.empty() && static_cast<unsigned char>(head.back()) >= 0xC0U) {
-        head.remove_suffix(1);
-    }
-    return head;
+    return bytes;
 }
 
-std::string_view cut_tail(std::string_view tail) {
-    if (const std::size_t line = tail.find('\n');
-        line != std::string_view::npos && 2 * (tail.size() - line - 1) > tail.size()) {
-        return tail.substr(line + 1);
-    }
-    while (!tail.empty() && continues(tail.front())) {
-        tail.remove_prefix(1);
-    }
-    return tail;
+int on_progress(void* /*user*/, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/, curl_off_t /*ultotal*/,
+                curl_off_t /*ulnow*/) noexcept {
+    return pending_signal() != 0 ? 1 : 0;
 }
 
-namespace {
+struct SlistDeleter {
+    void operator()(curl_slist* list) const noexcept { curl_slist_free_all(list); }
+};
+
+void add_header(std::unique_ptr<curl_slist, SlistDeleter>& list, const std::string& header) {
+    curl_slist* grown = curl_slist_append(list.get(), header.c_str());
+    if (grown == nullptr) {
+        throw std::bad_alloc();
+    }
+    if (list.get() != grown) {
+        list.reset(grown);
+    }
+}
+
+constexpr std::string_view key_header(Auth auth) noexcept {
+    if (auth == Auth::Bearer) {
+        return "Authorization: Bearer ";
+    }
+    return auth == Auth::GoogleKey ? "x-goog-api-key: " : "x-api-key: ";
+}
+
+std::string frame(bool returned, std::string_view text) {
+    const std::uint64_t length = text.size();
+    std::string out(kHeaderSize, returned ? kReturned : kRaised);
+    std::memcpy(out.data() + 1, &length, sizeof(length));
+    out.append(text);
+    return out;
+}
+
+bool unframe(std::string_view data, bool& returned, std::string_view& text) {
+    if (data.size() < kHeaderSize || (data.front() != kReturned && data.front() != kRaised)) {
+        return false;
+    }
+    std::uint64_t length = 0;
+    std::memcpy(&length, data.data() + 1, sizeof(length));
+    if (length != data.size() - kHeaderSize) {
+        return false;
+    }
+    returned = data.front() == kReturned;
+    text = data.substr(kHeaderSize);
+    return true;
+}
+
+std::string result_text(lua_State* L, bool& returned) {
+    if (returned && lua_isnoneornil(L, -1)) {
+        return {};
+    }
+    if (lua_type(L, -1) == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* text = lua_tolstring(L, -1, &length);
+        return {text, length};
+    }
+    const bool was_returned = std::exchange(returned, false);
+    return was_returned ? std::string("host.spawn: the function returned a ") + luaL_typename(L, -1) +
+                              ", where a string or nothing is what goes back"
+                        : std::string("(error is not a string)");
+}
+
+void reseed_rng(lua_State* L) {
+    const int top = lua_gettop(L);
+    if (lua_checkstack(L, 2) == 0) {
+        return;
+    }
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, "hx.randomseed");
+    if (lua_isfunction(L, -1)) {
+        std::int32_t seed = 0;
+        if (getentropy(&seed, sizeof(seed)) != 0) {
+            seed = static_cast<std::int32_t>(getpid());
+        }
+        lua_pushnumber(L, static_cast<double>(seed));
+        if (lua_pcall(L, 1, 0, 0) != 0) {
+            lua_pop(L, 1);
+        }
+    }
+    lua_settop(L, top);
+}
 
 class TryScope {
   public:
-    explicit TryScope(int& depth) noexcept : depth_(depth) { ++depth_; }
+    explicit TryScope(int& d) noexcept : depth_(d) { ++depth_; }
     TryScope(const TryScope&) = delete;
     TryScope& operator=(const TryScope&) = delete;
     ~TryScope() { --depth_; }
@@ -180,7 +262,7 @@ class TryScope {
 
 class DeadlineScope {
   public:
-    DeadlineScope(double& slot, double limit) noexcept : slot_(slot), outer_(slot) {
+    DeadlineScope(double& s, double limit) noexcept : slot_(s), outer_(s) {
         slot_ = limit <= 0 || (outer_ > 0 && outer_ < limit) ? outer_ : limit;
         arm_limit(slot_);
     }
@@ -204,7 +286,6 @@ int l_load(lua_State* L) {
     if (has_env) {
         luaL_checktype(L, 3, LUA_TTABLE);
     }
-
     std::size_t bytecode_size = 0;
     const std::unique_ptr<char, FreeDeleter> bytecode(luau_compile(source, length, nullptr, &bytecode_size));
     if (!bytecode) {
@@ -224,8 +305,7 @@ int l_load(lua_State* L) {
 
 int l_input(lua_State* L) {
     raise_if_signaled(L);
-    const char* prompt = luaL_optstring(L, 1, "");
-    fmt::print(stderr, "{}", prompt);
+    fmt::print(stderr, "{}", luaL_optstring(L, 1, ""));
     static_cast<void>(std::fflush(stderr));
     std::string line;
     if (!std::getline(std::cin, line)) {
@@ -355,13 +435,36 @@ int l_cpus(lua_State* L) {
 
 }  // namespace
 
+std::string_view cut_head(std::string_view head) {
+    if (const std::size_t line = head.rfind('\n'); line != std::string_view::npos && 2 * (line + 1) > head.size()) {
+        return head.substr(0, line + 1);
+    }
+    while (!head.empty() && continues(head.back())) {
+        head.remove_suffix(1);
+    }
+    if (!head.empty() && static_cast<unsigned char>(head.back()) >= 0xC0U) {
+        head.remove_suffix(1);
+    }
+    return head;
+}
+
+std::string_view cut_tail(std::string_view tail) {
+    if (const std::size_t line = tail.find('\n');
+        line != std::string_view::npos && 2 * (tail.size() - line - 1) > tail.size()) {
+        return tail.substr(line + 1);
+    }
+    while (!tail.empty() && continues(tail.front())) {
+        tail.remove_prefix(1);
+    }
+    return tail;
+}
+
+void Host::CurlDeleter::operator()(CURL* handle) const noexcept {
+    curl_easy_cleanup(handle);
+}
+
 Host::Host(HostConfig config, const Sandbox& sandbox, bool* memory_refused)
-    : config_(std::move(config)),
-      sandboxed_(sandbox.confined()),
-      memory_refused_(memory_refused),
-      http_(std::make_unique<HttpClient>(std::move(config_.endpoints), std::move(config_.ca_bundle))),
-      judge_(std::make_unique<JudgeChannel>(std::move(config_.judge))),
-      spawn_(std::make_unique<SpawnPool>()) {
+    : config_(std::move(config)), sandboxed_(sandbox.confined()), memory_refused_(memory_refused) {
     prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 }
 
@@ -383,10 +486,7 @@ void Host::on_interrupt(lua_State* L, int gc) {
         lua_gc(L, LUA_GCCOLLECT, 0);
     }
     raise_if_signaled(L);
-    if (!take_limit_check()) {
-        return;
-    }
-    if (host.deadline_ > 0 && now() >= host.deadline_) {
+    if (take_limit_check() && host.deadline_ > 0 && now() >= host.deadline_) {
         keep_limit_check();
         raise_error(L, "timeout");
     }
@@ -396,47 +496,177 @@ void Host::check_deadline(lua_State* L) {
     on_interrupt(L, -1);
 }
 
-int Host::post(lua_State* L) {
+int Host::l_post(lua_State* L) {
     Host& host = of(L);
-    return host.http_->post(L, host.deadline_);
+    const std::string_view name = check_cstring(L, 1);
+    const auto found = std::ranges::find(host.config_.endpoints, name, &Endpoint::name);
+    if (found == host.config_.endpoints.end()) {
+        std::string known;
+        for (std::size_t i = 0; i < host.config_.endpoints.size(); ++i) {
+            if (i > 0) {
+                known += i + 1 == host.config_.endpoints.size() ? " and " : ", ";
+            }
+            known += host.config_.endpoints[i].name;
+        }
+        luaL_error(L, "host.post: no endpoint %s; the endpoints are %s", std::string(name).c_str(), known.c_str());
+    }
+    luaL_checktype(L, 2, LUA_TSTRING);
+    const double timeout = within_limit(host.deadline_, option(L, 3, "timeout", 600));
+    raise_if_signaled(L);
+    if (found->key.empty() && !found->key_env.empty()) {
+        return fail(L, fmt::format("no {}: hx was started without one, so host.post cannot reach the {} endpoint",
+                                   found->key_env, found->name));
+    }
+    if (!host.curl_) {
+        host.curl_.reset(curl_easy_init());
+    }
+    CURL* curl = host.curl_.get();
+    if (curl == nullptr) {
+        return fail(L, "cannot start an HTTP request");
+    }
+    std::size_t length = 0;
+    const char* body = lua_tolstring(L, 2, &length);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(length));
+
+    std::unique_ptr<curl_slist, SlistDeleter> headers;
+    if (!found->key.empty()) {
+        add_header(headers, fmt::format("{}{}", key_header(found->auth), found->key));
+    }
+    add_header(headers, "Content-Type: application/json");
+    ResponseBuffer response;
+    std::array<char, CURL_ERROR_SIZE> error_buffer{};
+    curl_easy_setopt(curl, CURLOPT_URL, found->url.c_str());
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 60L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 30L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, on_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(kMaxResponse));
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, on_progress);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, std::max(1L, static_cast<long>(std::ceil(timeout * 1000.0))));
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error_buffer.data());
+    if (!host.config_.ca_bundle.empty()) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, host.config_.ca_bundle.c_str());
+    }
+    const CURLcode code = curl_easy_perform(curl);
+    long status = 0;
+    curl_off_t retry_after = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &retry_after);
+    curl_easy_reset(curl);
+    if (code != CURLE_OK) {
+        raise_if_signaled(L);
+        if (host.deadline_ > 0 && now() >= host.deadline_) {
+            keep_limit_check();
+            raise_error(L, "timeout");
+        }
+        if (code == CURLE_FILESIZE_EXCEEDED || (code == CURLE_WRITE_ERROR && response.too_large)) {
+            return fail(L, "the response body exceeds 256 MiB");
+        }
+        return fail(L, error_buffer.front() != '\0' ? error_buffer.data() : curl_easy_strerror(code));
+    }
+    lua_pushnumber(L, static_cast<double>(status));
+    lua_pushlstring(L, response.body.data(), response.body.size());
+    if (retry_after <= 0) {
+        return 2;
+    }
+    lua_pushnumber(L, static_cast<double>(retry_after));
+    return 3;
 }
 
-int Host::sh(lua_State* L) {
+int Host::l_sh(lua_State* L) {
     const Host& host = of(L);
     return run_sh(L, host.deadline_, host.config_.system_rules);
 }
 
-int Host::read_file(lua_State* L) {
+int Host::l_read(lua_State* L) {
     return read_file_lua(L, of(L).deadline_);
 }
 
-int Host::write_file(lua_State* L) {
+int Host::l_write(lua_State* L) {
     return write_file_lua(L, of(L).deadline_);
 }
 
-int Host::judge(lua_State* L) {
+int Host::l_judge(lua_State* L) {
     Host& host = of(L);
-    if (host.judge_->valid() && !lua_isnoneornil(L, 1)) {
-        if (!host.config_.judge_pinned && !host.spawn_->empty()) {
+    constexpr std::size_t kMaxLine = std::size_t{64} << 10;
+    std::size_t length = 0;
+    const char* line = luaL_optlstring(L, 1, nullptr, &length);
+    if (!host.config_.judge.valid()) {
+        luaL_error(L, "host.judge: no judge in this session (start hx with --judge KIT)");
+    }
+    if (line != nullptr) {
+        if (!host.config_.judge_pinned && !host.spawned_.empty()) {
             luaL_error(L, "host.judge: cannot submit while a spawned child has not been waited for");
         }
-        if (!host.spawn_->all_confined()) {
+        if (!std::ranges::all_of(host.spawned_, &Spawned::confined)) {
             luaL_error(L,
                        "host.judge: cannot submit while a spawned child that can write the project has not been "
                        "waited for");
         }
+        if (std::memchr(line, '\n', length) != nullptr || length > kMaxLine) {
+            luaL_error(L, "host.judge: send one line, without a newline, of at most 64 KiB");
+        }
     }
-    return host.judge_->exchange(L, host.deadline_);
+    raise_if_signaled(L);
+    const int fd = host.config_.judge.get();
+    if (line != nullptr) {
+        if (host.judge_owed_ > 0) {
+            luaL_error(L, "host.judge: the judge is still judging the last submission; wait for its verdict first");
+        }
+        if (!write_all(fd, std::string(line, length) + "\n")) {
+            host.judge_owed_ = 0;
+            luaL_error(L, "host.judge: the judge is gone");
+        }
+        ++host.judge_owed_;
+    }
+    const double until = host.deadline_ > 0 ? host.deadline_ - kDeadlineSlack : 0;
+    std::array<char, kBufferSize> buffer{};
+    lua_newtable(L);
+    int answers = 0;
+    for (;;) {
+        for (std::size_t end = host.judge_in_.find('\n'); end != std::string::npos; end = host.judge_in_.find('\n')) {
+            lua_pushlstring(L, host.judge_in_.data(), end);
+            lua_rawseti(L, -2, ++answers);
+            host.judge_in_.erase(0, end + 1);
+            --host.judge_owed_;
+        }
+        raise_if_signaled(L);
+        if (host.judge_owed_ == 0 || (until > 0 && now() >= until)) {
+            lua_pushinteger(L, host.judge_owed_);
+            return 2;
+        }
+        pollfd waiter{.fd = fd, .events = POLLIN, .revents = 0};
+        wait_for({&waiter, 1}, until > 0 ? std::max(until - now(), 0.0) : -1.0);
+        const ssize_t n = recv(fd, buffer.data(), buffer.size(), MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+            host.judge_owed_ = 0;
+            luaL_error(L, "host.judge: the judge is gone");
+        }
+        if (n > 0) {
+            host.judge_in_.append(buffer.data(), static_cast<std::size_t>(n));
+        }
+    }
 }
 
-int Host::judge_owed(lua_State* L) {
-    lua_pushinteger(L, of(L).judge_->owed());
+int Host::l_judge_owed(lua_State* L) {
+    lua_pushinteger(L, of(L).judge_owed_);
     return 1;
 }
 
-int Host::spawn(lua_State* L) {
+int Host::l_spawn(lua_State* L) {
     Host& host = of(L);
-    if (!host.config_.judge_pinned && host.judge_->owed() > 0) {
+    if (!host.config_.judge_pinned && host.judge_owed_ > 0) {
         luaL_error(L, "host.spawn: cannot spawn while the judge owes a verdict");
     }
     std::string cwd;
@@ -473,10 +703,32 @@ int Host::spawn(lua_State* L) {
             }
         }
     }
-    return host.spawn_->spawn(
-        L, [&] { host.http_->reset_handle(); },
-        [&] {
-            host.judge_->close();
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    if (host.is_child_) {
+        luaL_error(L, "host.spawn: a spawned child cannot spawn");
+    }
+    if (host.spawned_.size() >= kMaxSpawned) {
+        luaL_error(L,
+                   "host.spawn: %d children are running or not yet waited for, which is the most; host.wait "
+                   "takes one off the list",
+                   static_cast<int>(kMaxSpawned));
+    }
+    raise_if_signaled(L);
+    auto [reader, writer] = make_pipe(L);
+    host.curl_.reset();
+    static_cast<void>(std::fflush(nullptr));
+    const pid_t pid = fork();
+    if (pid < 0) {
+        luaL_error(L, "fork: %s", error_text().c_str());
+    }
+    if (pid == 0) {
+        reader.reset();
+        int status = 1;
+        try {
+            host.is_child_ = true;
+            host.spawned_.clear();
+            host.config_.judge.reset();
+            host.judge_owed_ = 0;
             host.deadline_ = 0;
             ++host.tries_;
             if (!cwd.empty()) {
@@ -490,20 +742,99 @@ int Host::spawn(lua_State* L) {
                 lua_setreadonly(L, -1, 1);
                 lua_pop(L, 1);
             }
-        },
-        wall.has_value());
+            renew_limit_timer();
+            prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+            [[maybe_unused]] const FILE* const in = std::freopen("/dev/null", "r", stdin);
+            std::cin.clear();
+            reseed_rng(L);
+            bool returned = lua_pcall(L, lua_gettop(L) - 1, 1, 0) == 0;
+            const std::string text = result_text(L, returned);
+            kill_descendants();
+            static_cast<void>(std::fflush(nullptr));
+            if (write_all(writer.get(), frame(returned, text)) && returned) {
+                status = 0;
+            }
+        } catch (...) {
+            status = 1;
+        }
+        _exit(status);
+    }
+    fcntl(reader.get(), F_SETFL, O_NONBLOCK);
+    const int id = ++host.spawn_count_;
+    host.spawned_.push_back(
+        {.id = id, .pid = pid, .result = std::move(reader), .data = {}, .ended = false, .confined = wall.has_value()});
+    lua_pushinteger(L, id);
+    return 1;
 }
 
-int Host::wait(lua_State* L) {
+namespace {
+
+void drain_spawned(UniqueFd& result, std::string& data, bool& ended) {
+    std::array<char, kBufferSize> buffer{};
+    while (!ended) {
+        const ssize_t n = read(result.get(), buffer.data(), buffer.size());
+        if (n > 0 && data.size() + static_cast<std::size_t>(n) <= kMaxResponse) {
+            data.append(buffer.data(), static_cast<std::size_t>(n));
+        } else if (n >= 0) {
+            result.reset();
+            ended = true;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+}
+
+}  // namespace
+
+int Host::l_wait(lua_State* L) {
     Host& host = of(L);
-    return host.spawn_->wait(L, host.deadline_);
+    double until = !lua_isnoneornil(L, 1) ? now() + within_limit(host.deadline_, luaL_checknumber(L, 1)) : 0;
+    if (host.deadline_ > 0) {
+        until = until > 0 ? std::min(until, host.deadline_ - kDeadlineSlack) : host.deadline_ - kDeadlineSlack;
+    }
+    for (;;) {
+        raise_if_signaled(L);
+        for (Spawned& child : host.spawned_) {
+            drain_spawned(child.result, child.data, child.ended);
+        }
+        if (const auto done = std::ranges::find(host.spawned_, true, &Spawned::ended); done != host.spawned_.end()) {
+            const Spawned child = std::move(*done);
+            host.spawned_.erase(done);
+            reap_exited();
+            bool returned = false;
+            std::string_view text = "the child ended without a result: it was killed, or ran out of memory";
+            static_cast<void>(unframe(child.data, returned, text));
+            lua_pushinteger(L, child.id);
+            lua_pushboolean(L, returned ? 1 : 0);
+            lua_pushlstring(L, text.data(), text.size());
+            return 3;
+        }
+        if (host.spawned_.empty() || (until > 0 && now() >= until)) {
+            lua_pushnil(L);
+            lua_pushinteger(L, static_cast<int>(host.spawned_.size()));
+            return 2;
+        }
+        std::vector<pollfd> waiters;
+        waiters.reserve(host.spawned_.size());
+        for (const Spawned& child : host.spawned_) {
+            waiters.push_back({.fd = child.result.get(), .events = POLLIN, .revents = 0});
+        }
+        wait_for(waiters, until > 0 ? std::max(until - now(), 0.0) : -1.0);
+    }
 }
 
-int Host::stop(lua_State* L) {
-    return of(L).spawn_->stop(L);
+int Host::l_stop(lua_State* L) {
+    Host& host = of(L);
+    const auto child = std::ranges::find(host.spawned_, luaL_checkinteger(L, 1), &Spawned::id);
+    if (child != host.spawned_.end()) {
+        drain_spawned(child->result, child->data, child->ended);
+    }
+    const bool asked = child != host.spawned_.end() && !child->ended && kill(child->pid, SIGTERM) == 0;
+    lua_pushboolean(L, asked ? 1 : 0);
+    return 1;
 }
 
-int Host::sleep(lua_State* L) {
+int Host::l_sleep(lua_State* L) {
     raise_if_signaled(L);
     const double deadline = of(L).deadline_;
     const double requested = now() + duration(luaL_checknumber(L, 1));
@@ -555,13 +886,12 @@ int Host::protect(lua_State* L, int fn, double deadline) {
     return lua_gettop(L) - fn + 1;
 }
 
-int Host::try_(lua_State* L) {
+int Host::l_try(lua_State* L) {
     return protect(L, 1, 0);
 }
 
-int Host::timed(lua_State* L) {
-    const double seconds = duration(luaL_checknumber(L, 1));
-    return protect(L, 2, now() + seconds);
+int Host::l_timed(lua_State* L) {
+    return protect(L, 2, now() + duration(luaL_checknumber(L, 1)));
 }
 
 void Host::open(lua_State* L) {
@@ -570,26 +900,26 @@ void Host::open(lua_State* L) {
     callbacks->interrupt = on_interrupt;
 
     static constexpr luaL_Reg kFunctions[] = {
-        {.name = "post", .func = post},
-        {.name = "sh", .func = sh},
-        {.name = "try", .func = try_},
-        {.name = "timed", .func = timed},
-        {.name = "read", .func = read_file},
-        {.name = "write", .func = write_file},
+        {.name = "post", .func = l_post},
+        {.name = "sh", .func = l_sh},
+        {.name = "try", .func = l_try},
+        {.name = "timed", .func = l_timed},
+        {.name = "read", .func = l_read},
+        {.name = "write", .func = l_write},
         {.name = "list", .func = l_list},
         {.name = "load", .func = l_load},
         {.name = "input", .func = l_input},
         {.name = "log", .func = l_log},
-        {.name = "sleep", .func = sleep},
+        {.name = "sleep", .func = l_sleep},
         {.name = "env", .func = l_env},
         {.name = "wall_time", .func = l_wall_time},
         {.name = "cpus", .func = l_cpus},
-        {.name = "judge", .func = judge},
-        {.name = "judge_owed", .func = judge_owed},
+        {.name = "judge", .func = l_judge},
+        {.name = "judge_owed", .func = l_judge_owed},
         {.name = "clip", .func = l_clip},
-        {.name = "spawn", .func = spawn},
-        {.name = "wait", .func = wait},
-        {.name = "stop", .func = stop},
+        {.name = "spawn", .func = l_spawn},
+        {.name = "wait", .func = l_wait},
+        {.name = "stop", .func = l_stop},
         {.name = "stat", .func = l_stat},
         {.name = "walk", .func = l_walk},
         {.name = "printable", .func = l_printable},
@@ -620,13 +950,13 @@ void Host::open(lua_State* L) {
     set_text(L, "default_loop", config_.default_loop);
     set_flag(L, "tty", isatty(STDOUT_FILENO) != 0);
     set_text(L, "model", config_.model);
-    lua_createtable(L, 0, static_cast<int>(http_->endpoints().size()));
-    for (const Endpoint& each : http_->endpoints()) {
+    lua_createtable(L, 0, static_cast<int>(config_.endpoints.size()));
+    for (const Endpoint& each : config_.endpoints) {
         set_flag(L, each.name.c_str(), each.key_env.empty() || !each.key.empty());
     }
     lua_setreadonly(L, -1, 1);
     lua_setfield(L, -2, "endpoints");
-    set_flag(L, "judged", judge_->valid());
+    set_flag(L, "judged", config_.judge.valid());
     set_flag(L, "judge_pinned", config_.judge_pinned);
     if (!config_.copies.empty()) {
         set_text(L, "copies", config_.copies.string());

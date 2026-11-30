@@ -2,6 +2,7 @@
 #define HX_SANDBOX_H_
 
 #include <cstdint>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -11,17 +12,20 @@
 
 namespace hx {
 
-enum class Access : std::uint8_t {
-    Read,
-    Write,
-    Device,
-};
+enum class Access : std::uint8_t { Read, Write, Device };
 
 struct Rule {
     std::string path;
     Access access;
     bool required;
     bool inert = false;
+};
+
+struct JudgeWalls {
+    std::vector<Rule> system;
+    std::vector<Rule> user;
+    std::vector<Rule> agent;
+    bool unix_sockets = false;
 };
 
 class SandboxError : public std::runtime_error {
@@ -32,7 +36,6 @@ class SandboxError : public std::runtime_error {
 class Sandbox {
   public:
     [[nodiscard]] static Sandbox confine(const std::vector<Rule>& rules, bool unix_sockets);
-
     [[nodiscard]] static Sandbox none() noexcept { return Sandbox(0, false); }
 
     static constexpr int kUnixSocketAbi = 9;
@@ -51,7 +54,6 @@ class Sandbox {
 class Wall {
   public:
     [[nodiscard]] static Wall prepare(const std::vector<Rule>& rules);
-
     [[nodiscard]] bool enter() const noexcept;
 
   private:
@@ -60,8 +62,31 @@ class Wall {
     UniqueFd ruleset_;
 };
 
-[[nodiscard]] std::vector<int> usable_cpus();
+class WallPolicy {
+  public:
+    WallPolicy(std::filesystem::path project, std::vector<std::string> read_paths, std::vector<std::string> write_paths,
+               bool unix_sockets);
 
+    void check() const;
+    [[nodiscard]] std::vector<Rule> system_rules() const;
+    [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp, const std::filesystem::path& copies) const;
+    [[nodiscard]] JudgeWalls judge_walls(const std::filesystem::path& tmp) const;
+    [[nodiscard]] std::vector<Rule> confined_rules() const;
+    [[nodiscard]] std::string unwritable_path() const;
+
+  private:
+    [[nodiscard]] std::vector<std::filesystem::path> writable_roots() const;
+    [[nodiscard]] std::vector<Rule> user_rules() const;
+    [[nodiscard]] std::vector<Rule> settled_user_rules() const;
+    [[nodiscard]] std::vector<Rule> agent_rules(const std::filesystem::path& tmp) const;
+
+    std::filesystem::path project_;
+    std::vector<std::string> read_paths_;
+    std::vector<std::string> write_paths_;
+    bool unix_sockets_;
+};
+
+[[nodiscard]] std::vector<int> usable_cpus();
 void pin_cpus(const std::vector<int>& cpus);
 
 }  // namespace hx

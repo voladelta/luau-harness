@@ -13,9 +13,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,11 +30,8 @@
 #include "cli.h"
 #include "embedded.h"
 #include "host.h"
-#include "judge.h"
-#include "policy.h"
 #include "sandbox.h"
 #include "sys.h"
-#include "usage.h"
 #include "vm.h"
 
 namespace {
@@ -244,18 +243,210 @@ void close_inherited_fds() {
     }
 }
 
-hx::Judge spawn_judge(const hx::WallPolicy& policy, const hx::Options& options, const std::string& kit_dir,
-                      const fs::path& project, const fs::path& tmp) {
+class Judge {
+  public:
+    Judge(pid_t pid, hx::UniqueFd channel, fs::path state) noexcept
+        : pid_(pid), channel_(std::move(channel)), state_(std::move(state)) {}
+    Judge(Judge&& other) noexcept
+        : pid_(std::exchange(other.pid_, -1)),
+          channel_(std::move(other.channel_)),
+          state_(std::move(other.state_)),
+          pinned_(other.pinned_) {}
+    Judge& operator=(const Judge&) = delete;
+    Judge& operator=(Judge&&) = delete;
+    Judge(const Judge&) = delete;
+    ~Judge() { static_cast<void>(stop()); }
+
+    void pin(const std::vector<int>& session_cpus) {
+        hx::pin_cpus(session_cpus);
+        pinned_ = true;
+    }
+    [[nodiscard]] bool pinned() const noexcept { return pinned_; }
+    [[nodiscard]] hx::UniqueFd share_channel() const {
+        hx::UniqueFd shared(fcntl(channel_.get(), F_DUPFD_CLOEXEC, 0));
+        if (!shared.valid()) {
+            throw std::runtime_error(fmt::format("judge channel: {}", hx::error_text()));
+        }
+        return shared;
+    }
+    void finish() {
+        if (!stop()) {
+            fmt::print(stderr, "hx: the judge did not finish; its state is in {}\n", state_.string());
+        }
+    }
+
+  private:
+    bool stop() noexcept {
+        if (pid_ < 0) {
+            return true;
+        }
+        const pid_t pid = std::exchange(pid_, -1);
+        if (channel_.valid()) {
+            shutdown(channel_.get(), SHUT_WR);
+            channel_.reset();
+        }
+        constexpr int kWaitTicks = 300;
+        for (int tick = 0; tick < kWaitTicks; ++tick) {
+            const pid_t done = waitpid(pid, nullptr, WNOHANG);
+            if (done == pid || (done < 0 && errno == ECHILD)) {
+                return true;
+            }
+            hx::nap(100);
+        }
+        return false;
+    }
+
+    pid_t pid_;
+    hx::UniqueFd channel_;
+    fs::path state_;
+    bool pinned_ = false;
+};
+
+bool reaches(const std::vector<hx::Rule>& rules, const fs::path& path) {
+    return std::ranges::any_of(rules, [&](const hx::Rule& rule) {
+        std::error_code ec;
+        const fs::path dir = fs::weakly_canonical(rule.path, ec);
+        return !ec && hx::beneath(path, dir);
+    });
+}
+
+fs::path make_judge_state(const fs::path& project) {
+    std::string base = hx::env_or("XDG_STATE_HOME");
+    if (!base.starts_with('/')) {
+        base = hx::env_or("HOME") + "/.local/state";
+    }
+    const fs::path parent = fs::path(base) / "hx" / "judge";
+    std::error_code ec;
+    fs::create_directories(parent, ec);
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    std::array<char, 32> stamp{};
+    const std::size_t length = std::strftime(stamp.data(), stamp.size(), "%Y%m%d-%H%M%S", &local);
+    std::string pattern =
+        (parent / fmt::format("{}-{}-XXXXXX", project.filename().string(), std::string_view(stamp.data(), length)))
+            .string();
+    if (ec || mkdtemp(pattern.data()) == nullptr) {
+        throw UsageError(fmt::format("cannot make the judge's state directory in {}: {}", parent.string(),
+                                     ec ? ec.message() : hx::error_text()));
+    }
+    return fs::canonical(pattern);
+}
+
+std::vector<int> await_judge(int channel) {
+    std::string line;
+    char c = 0;
+    while (line.size() < 4096) {
+        const ssize_t n = read(channel, &c, 1);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0 || c == '\n') {
+            break;
+        }
+        line += c;
+    }
+    std::vector<int> session_cpus;
+    std::istringstream words(line);
+    std::string first;
+    words >> first;
+    for (int cpu = 0; words >> cpu;) {
+        session_cpus.push_back(cpu);
+    }
+    if (first != "ready" || !words.eof()) {
+        throw UsageError(line.empty() ? "the judge did not start" : fmt::format("the judge cannot start: {}", line));
+    }
+    return session_cpus;
+}
+
+Judge spawn_judge(const hx::WallPolicy& policy, const hx::Options& options, const std::string& kit_dir,
+                  const fs::path& project, const fs::path& tmp) {
     const std::string path = policy.unwritable_path();
     const hx::JudgeWalls walls = policy.judge_walls(tmp);
-    return hx::spawn_judge(kit_dir, project, walls, [&](std::vector<std::string> args, const hx::Sandbox& wall) {
-        setenv("PATH", path.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
-        hx::HostConfig config;
-        config.args = std::move(args);
-        config.quiet = options.quiet;
-        config.system_rules = policy.system_rules();
-        return hx::run_module(std::move(config), wall, hx::kJudge, "=judge");
-    });
+    std::error_code ec;
+    const fs::path kit = fs::canonical(kit_dir, ec);
+    if (ec || !fs::is_directory(kit)) {
+        throw UsageError(fmt::format("--judge {}: not a directory", kit_dir));
+    }
+    for (const char* name : {"run", "build", "check"}) {
+        const fs::path script = kit / name;
+        if ((std::string_view(name) == "run" || fs::exists(script)) &&
+            (!fs::is_regular_file(script) || access(script.c_str(), X_OK) != 0)) {
+            throw UsageError(fmt::format("--judge {}: {} must be an executable file", kit.string(), name));
+        }
+    }
+    if (fs::exists(kit / "kit.json") && !fs::is_regular_file(kit / "kit.json")) {
+        throw UsageError(fmt::format("--judge {}: kit.json must be a file", kit.string()));
+    }
+    if (reaches(walls.agent, kit)) {
+        throw UsageError(
+            fmt::format("--judge {}: the agent could read the kit there; keep it outside the project, the "
+                        "system directories and every --ro and --rw path",
+                        kit.string()));
+    }
+    fs::path state = make_judge_state(project);
+    if (reaches(walls.agent, state)) {
+        fs::remove(state, ec);
+        throw UsageError(
+            fmt::format("the judge's state directory {} would be within the agent's reach", state.string()));
+    }
+    std::array<int, 2> ends{};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends.data()) != 0) {
+        throw std::runtime_error(fmt::format("socketpair: {}", hx::error_text()));
+    }
+    hx::UniqueFd parent_end(ends[0]);
+    hx::UniqueFd child_end(ends[1]);
+    static_cast<void>(std::fflush(nullptr));
+    const pid_t pid = fork();
+    if (pid < 0) {
+        throw std::runtime_error(fmt::format("fork: {}", hx::error_text()));
+    }
+    if (pid == 0) {
+        parent_end.reset();
+        int status = kExitFailure;
+        try {
+            setsid();
+            if (dup2(child_end.get(), STDIN_FILENO) < 0 || dup2(child_end.get(), STDOUT_FILENO) < 0) {
+                throw std::runtime_error(fmt::format("judge: dup2: {}", hx::error_text()));
+            }
+            child_end.reset();
+            std::clearerr(stdin);
+            static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
+            const fs::path judge_tmp = state / "tmp";
+            fs::create_directories(judge_tmp);
+            setenv("TMPDIR", judge_tmp.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
+            setenv("PATH", path.c_str(), 1);         // NOLINT(concurrency-mt-unsafe)
+
+            std::vector<hx::Rule> rules = walls.system;
+            rules.push_back({.path = project.string(), .access = hx::Access::Read, .required = true});
+            rules.push_back({.path = kit.string(), .access = hx::Access::Read, .required = true});
+            rules.push_back({.path = state.string(), .access = hx::Access::Write, .required = true});
+            rules.insert(rules.end(), walls.user.begin(), walls.user.end());
+            const hx::Sandbox wall = hx::Sandbox::confine(rules, walls.unix_sockets);
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+
+            hx::HostConfig config;
+            config.args = {kit.string(), state.string()};
+            for (const hx::Rule& rule : walls.user) {
+                config.args.emplace_back(rule.access == hx::Access::Write ? "--rw" : "--ro");
+                config.args.push_back(rule.path);
+            }
+            config.quiet = options.quiet;
+            config.system_rules = policy.system_rules();
+            status = hx::run_module(std::move(config), wall, hx::kJudge, "=judge");
+        } catch (const std::exception& error) {
+            fmt::print(stderr, "hx: judge: {}\n", error.what());
+        }
+        static_cast<void>(std::fflush(stderr));
+        _exit(status);
+    }
+    child_end.reset();
+    const int channel = parent_end.get();
+    Judge judge(pid, std::move(parent_end), std::move(state));
+    if (const std::vector<int> session_cpus = await_judge(channel); !session_cpus.empty()) {
+        judge.pin(session_cpus);
+    }
+    return judge;
 }
 
 int run(const std::vector<std::string_view>& argv) {
@@ -288,7 +479,7 @@ int run(const std::vector<std::string_view>& argv) {
     if (options.judge) {
         policy.check();
     }
-    std::optional<hx::Judge> judge =
+    std::optional<Judge> judge =
         options.judge ? std::optional(spawn_judge(policy, options, *options.judge, project, dirs.tmp())) : std::nullopt;
     const CurlGlobal curl;
     const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), dirs.copies()) : hx::Sandbox::none();

@@ -2,7 +2,7 @@
 --!strict
 
 local http = ext("_http")
-local note, check = http.note, http.check
+local note, check, text_of = http.note, http.check, http.text_of
 
 local M = {}
 
@@ -10,15 +10,6 @@ M.attempts = 3
 M.timeout = 60
 M.highlight_limit = 800
 M.content_limit = 20000
-
-type Result = {
-	title: string,
-	url: string,
-	highlights: { string },
-	content: string?,
-	date: string?,
-	author: string?,
-}
 
 type SearchOptions = { count: number?, content: boolean? }
 
@@ -37,39 +28,11 @@ local function call(name: string, what: string, request: { [string]: unknown }):
 	})
 end
 
-local function results_text(results: { Result }): string
-	if #results == 0 then
-		return "[no results]"
-	end
-	local blocks = {}
-	for i, r in results do
-		local about = {}
-		for _, part in { r.author, r.date and r.date:sub(1, 10) } do
-			if part and part ~= "" then
-				table.insert(about, part)
-			end
-		end
-		local lines = { ("%d. %s"):format(i, r.title) }
-		if #about > 0 then
-			lines[1] ..= " (" .. table.concat(about, ", ") .. ")"
-		end
-		table.insert(lines, "   " .. r.url)
-		local text: string = http.clip(table.concat(r.highlights, " ... "), M.highlight_limit)
-		if text ~= "" then
-			table.insert(lines, "   " .. text)
-		end
-		if r.content then
-			table.insert(lines, "   content:\n" .. r.content)
-		end
-		table.insert(blocks, table.concat(lines, "\n"))
-	end
-	return table.concat(blocks, "\n\n")
-end
-local Results = { __tostring = results_text }
-
-local function text_of(value: unknown): string?
-	return if type(value) == "string" and value ~= "" then value else nil
-end
+local Results = {
+	__tostring = function(results: { http.Source }): string
+		return if #results == 0 then "[no results]" else http.format_sources(results, M.highlight_limit)
+	end,
+}
 
 function M.search(query: string, options: SearchOptions?)
 	check("web.search", query, 1, "query", "string")
@@ -92,18 +55,12 @@ function M.search(query: string, options: SearchOptions?)
 			text = if given.content then { maxCharacters = M.content_limit } else nil,
 		},
 	})
-	local results: { Result } = {}
+	local results: { http.Source } = {}
 	for _, r in type(answer.results) == "table" and answer.results or {} do
-		local highlights = {}
-		for _, h in type(r.highlights) == "table" and r.highlights or {} do
-			if type(h) == "string" then
-				table.insert(highlights, (h:gsub("%s+", " ")))
-			end
-		end
 		table.insert(results, {
 			title = text_of(r.title) or "",
 			url = text_of(r.url) or "",
-			highlights = highlights,
+			highlights = http.highlights(r.highlights, true),
 			content = text_of(r.text),
 			date = text_of(r.publishedDate),
 			author = text_of(r.author),

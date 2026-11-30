@@ -42,6 +42,55 @@ function M.clip(text: string, limit: number): string
 	return text
 end
 
+function M.text_of(value: unknown): string?
+	return if type(value) == "string" and value ~= "" then value else nil
+end
+
+function M.highlights(raw: unknown, collapse: boolean?): { string }
+	local out = {}
+	for _, h in type(raw) == "table" and raw :: { unknown } or {} do
+		if type(h) == "string" then
+			table.insert(out, if collapse then (h:gsub("%s+", " ")) else h)
+		end
+	end
+	return out
+end
+
+export type Source = {
+	title: string,
+	url: string,
+	highlights: { string },
+	content: string?,
+	date: string?,
+	author: string?,
+}
+
+function M.format_sources(results: { Source }, highlight_limit: number): string
+	local blocks = {}
+	for i, s in results do
+		local about = {}
+		for _, part in { s.author, s.date and s.date:sub(1, 10) } do
+			if part and part ~= "" then
+				table.insert(about, part)
+			end
+		end
+		local lines = { ("%d. %s"):format(i, s.title) }
+		if #about > 0 then
+			lines[1] ..= " (" .. table.concat(about, ", ") .. ")"
+		end
+		table.insert(lines, "   " .. s.url)
+		local text = M.clip(table.concat(s.highlights, " ... "), highlight_limit)
+		if text ~= "" then
+			table.insert(lines, "   " .. text)
+		end
+		if s.content then
+			table.insert(lines, "   content:\n" .. s.content)
+		end
+		table.insert(blocks, table.concat(lines, "\n"))
+	end
+	return table.concat(blocks, "\n\n")
+end
+
 type Request = {
 	endpoint: string,
 	body: string,
@@ -54,14 +103,18 @@ type Request = {
 
 function M.call(request: Request): { [string]: any }
 	for attempt = 1, request.attempts do
-		local status, text = host.post(request.endpoint, request.body, {
-			timeout = request.timeout,
-		})
+		local status, text = host.post(request.endpoint, request.body, { timeout = request.timeout })
 		if status == 200 then
 			local ok, value = pcall(json.decode, text)
 			if not ok or type(value) ~= "table" then
-				error(("%s: %s sent an answer that is not JSON: %s"):format(request.label, request.sender,
-					tostring(text):sub(1, 300)), 0)
+				error(
+					("%s: %s sent an answer that is not JSON: %s"):format(
+						request.label,
+						request.sender,
+						tostring(text):sub(1, 300)
+					),
+					0
+				)
 			end
 			return value
 		end
