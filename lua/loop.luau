@@ -1203,8 +1203,9 @@ if host.file_permission and not host.judged then
 		name = "ask_access",
 		lead = true,
 		usage = 'ask_access(path, mode?) -> text: asks the user to grant read ("ro", default) or write ("rw") '
-			.. "access to a path outside the wall and restart hx with it. Call this only after a command or tool "
-			.. "fails with Permission denied on a path the task needs.",
+			.. "access to a path outside the wall and restart hx with it. Call this only when a bash command "
+			.. "fails with Permission denied on a path the task needs (file tools prompt automatically); do not "
+			.. "call it again if the user already declined.",
 		run = function(path: any, mode: any)
 			if type(path) ~= "string" or path == "" then
 				error('ask_access(path, mode?): path is a non-empty string', 0)
@@ -1687,12 +1688,8 @@ function M.system_prompt(): string
 				and "- The kernel confines you: you can write inside this project directory and $TMPDIR, and read "
 					.. "those plus the system directories and the programs on PATH. \"Permission denied\" anywhere "
 					.. "else is that wall. Do not refuse in advance: try what the task needs, and only when the wall "
-					.. "denies it, "
-					.. (if host.file_permission and not host.judged
-						then 'call ask_access(path, "ro" or "rw") to ask the user to grant it; if declined, say so '
-							.. "and stop rather than looking for a way around it."
-						else "say so and stop rather than looking for a way around it. When a program the task "
-							.. "needs is denied, name the path it needs, which the user can open by starting hx with --ro PATH.")
+					.. "denies it, say so and stop rather than looking for a way around it. When a program the task "
+					.. "needs is denied, name the path it needs, which the user can open by starting hx with --ro PATH."
 				or "- Nothing confines you in this session: you act with the user's full access to this machine. Stay "
 					.. "inside this project directory unless the task says otherwise.")
 			.. (if host.file_permission
@@ -3052,12 +3049,17 @@ function M.main(): number
 		talk.permission = function(answered: boolean): boolean?
 			if not answered then
 				host.file_permission("watch")
-			elseif host.file_permission("ask", log_path) then
-				local saved, why = save(system, talk.steps, log_path, true, talk.replies)
-				if not saved then
-					host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
-				else
-					restarting = host.file_permission("commit") == true
+			else
+				local granted = host.file_permission("ask", log_path)
+				if granted then
+					local saved, why = save(system, talk.steps, log_path, true, talk.replies)
+					if not saved then
+						host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
+					else
+						restarting = host.file_permission("commit") == true
+					end
+				elseif granted == false then
+					talk:say("The user declined the access request. Do not ask again for that path; report the denial and stop.")
 				end
 			end
 			return restarting

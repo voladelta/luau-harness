@@ -1421,10 +1421,14 @@ end
             self.assertEqual(current[:len(prior)], prior)
             extra = current[len(prior):]
             grant = {1: "--ro", 3: "--rw"}.get(i)
-            self.assertEqual(len(extra), 3 if grant else 2)
+            declined = i == 0
+            self.assertEqual(len(extra), 3 if (grant or declined) else 2)
             if grant:
                 self.assertEqual(extra[-1]["type"], "user_input")
                 self.assertIn(f"the user approved: {grant}", extra[-1]["content"][0]["text"])
+            elif declined:
+                self.assertEqual(extra[-1]["type"], "user_input")
+                self.assertIn("declined the access request", extra[-1]["content"][0]["text"])
         results = self.tool_results()
         self.assertIn("Permission denied", results[0])
         self.assertIn("Permission denied", results[1])
@@ -1667,7 +1671,8 @@ end
         self.assertIn("Permission denied", denied)
         self.assertIn(f"requested --ro {outside}", requested)
         self.assertIn('"pnl": 99', allowed)
-        self.assertIn("ask_access", self.model.requests[0]["system_instruction"])
+        self.assertIn("ask_access", self.model.requests[0]["tools"][0]["description"])
+        self.assertNotIn("ask_access", self.model.requests[0]["system_instruction"])
         self.assertEqual(self.model.requests[0]["system_instruction"], self.model.requests[2]["system_instruction"])
 
     def test_missing_ro_and_rw_fail_as_usage_errors(self):
