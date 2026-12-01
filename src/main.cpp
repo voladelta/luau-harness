@@ -450,7 +450,17 @@ Judge spawn_judge(const hx::WallPolicy& policy, const hx::Options& options, cons
     return judge;
 }
 
-int run_worker(const hx::Options& options, hx::UniqueFd permission_channel = {}, std::string permission_resume = {}) {
+fs::path project_path() {
+    std::error_code ec;
+    fs::path project = fs::canonical(fs::current_path(ec), ec);
+    if (ec) {
+        throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
+    }
+    return project;
+}
+
+int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, hx::UniqueFd permission_channel = {},
+               std::string permission_resume = {}) {
     if (options.mode == hx::Mode::Help) {
         fmt::print("{}", hx::usage());
         return 0;
@@ -466,16 +476,18 @@ int run_worker(const hx::Options& options, hx::UniqueFd permission_channel = {},
     hx::HostConfig config = hx::build_host_config(options);
     const std::optional<std::string> script = hx::read_script(options);
 
-    std::error_code ec;
-    const fs::path project = fs::canonical(fs::current_path(ec), ec);
-    if (ec) {
-        throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
-    }
+    const fs::path project = project_path();
     const hx::WallPolicy policy(project, options.read_paths, options.write_paths, options.unix_sockets);
-    const SessionDirs dirs(project, options.quiet);
+    std::optional<SessionDirs> owned;
+    if (shared == nullptr) {
+        owned.emplace(project, options.quiet);
+    }
+    const SessionDirs& dirs = shared == nullptr ? *owned : *shared;
+    const fs::path copies = shared == nullptr ? dirs.copies() : make_dir(dirs.copies(), "worker");
     if (permission_channel.valid()) {
         config.permission_channel = std::move(permission_channel);
         config.permission_resume = std::move(permission_resume);
+        std::error_code ec;
         for (hx::Rule& rule : policy.agent_rules(dirs.tmp(), dirs.copies())) {
             const fs::path path = fs::canonical(rule.path, ec);
             if (!ec) {
@@ -503,7 +515,7 @@ int run_worker(const hx::Options& options, hx::UniqueFd permission_channel = {},
     config.system_rules = policy.system_rules();
     config.confined_rules = policy.confined_rules();
     config.project = project;
-    config.copies = dirs.copies();
+    config.copies = copies;
     if (judge) {
         config.judge = judge->share_channel();
         config.judge_pinned = judge->pinned();
@@ -596,6 +608,7 @@ bool confirm_permission(const PermissionRequest& request) {
 }
 
 int supervise_permissions(hx::Options options) {
+    const SessionDirs dirs(project_path(), options.quiet);
     constexpr std::array kSignals{SIGINT, SIGTERM, SIGHUP};
     struct sigaction relay{};
     relay.sa_sigaction = forward_permission_signal;
@@ -629,7 +642,7 @@ int supervise_permissions(hx::Options options) {
             }
             int status = kExitFailure;
             try {
-                status = run_worker(options, std::move(child), resume);
+                status = run_worker(options, &dirs, std::move(child), resume);
             } catch (const UsageError& error) {
                 status = report(error.what(), kExitUsage);
             } catch (const std::exception& error) {

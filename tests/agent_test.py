@@ -1480,6 +1480,33 @@ end
         self.assertIn("has changed since you last read or wrote it", self.tool_results()[-1])
         self.assertEqual(read(note), "user edited during approval")
 
+    def test_repl_restart_keeps_spilled_tool_output(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        output = os.path.join(outside, "output.txt")
+        self.model.script = [
+            call("lua", {"code": "return string.rep('A', 40000)"}, "first-spill"),
+            call("lua", {"code": f"return write({json.dumps(output)}, 'new')"}, "denied"),
+            call("lua", {"code": "return string.rep('B', 40000)"}, "second-spill"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"read the spill after restarting\n")
+            expect(f'grant --rw "{outside}"'.encode())
+            spill = re.search(r"whole output is in (.+?) \.\.\.", self.tool_results()[0])[1]
+            self.assertTrue(os.path.isfile(spill))
+
+            def answer(_):
+                if len(self.model.requests) == 4:
+                    code = f"local text = assert(host.read({json.dumps(spill)})); return text:sub(1, 1)"
+                    return call("lua", {"code": code}, "read-first-spill")
+
+            self.model.answer = answer
+            os.write(master, b"y\n")
+            finish()
+        self.assertEqual(self.tool_results()[-1], "A")
+        self.assertFalse(os.path.exists(spill))
+
     def test_missing_ro_and_rw_fail_as_usage_errors(self):
         for flag in ("--ro", "--rw"):
             missing = os.path.join(self.root, "missing")

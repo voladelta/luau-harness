@@ -120,8 +120,9 @@ local function clip(text: string): string
 	live.spills += 1
 	local agent = live.agent
 	local tmpdir: string = host.env("TMPDIR") or ""
+	local worker = if host.file_permission then ((host.copies :: string):match("[^/]+$") or "") .. "-" else ""
 	local owner = if agent then ("%s-%d-"):format(agent.name, agent.run) else ""
-	local path = if tmpdir ~= "" then ("%s/hx-output-%s%d.txt"):format(tmpdir, owner, live.spills) else nil
+	local path = if tmpdir ~= "" then ("%s/hx-output-%s%s%d.txt"):format(tmpdir, worker, owner, live.spills) else nil
 	local where: string = if path and host.write(path, text) then "; the whole output is in " .. path else ""
 	return head .. (head:sub(-1) == "\n" and "" or "\n")
 		.. ("[... %d bytes omitted%s ...]\n"):format(#text - #head - #tail, where) .. tail
