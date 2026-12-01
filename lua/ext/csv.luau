@@ -147,9 +147,19 @@ function M.parse(text: string, opts: { headers: boolean?, delimiter: string?, nu
 	end
 
 	local headers = raw[1]
+	local seen_headers: { [string]: boolean } = {}
+	for _, name in headers do
+		if seen_headers[name] then
+			error(("csv.parse: duplicate header %q (use headers = false to parse by position)"):format(name), 0)
+		end
+		seen_headers[name] = true
+	end
 	local records: { { [string]: string | number } } = {}
 	for i = 2, #raw do
 		local r = raw[i]
+		if #r > #headers then
+			error(("csv.parse: row %d has %d fields, expected at most %d (use headers = false to parse by position)"):format(i, #r, #headers), 0)
+		end
 		local rec: { [string]: string | number } = {}
 		for j = 1, #headers do
 			local cell = r[j] or ""
@@ -183,6 +193,9 @@ local function format_cell(value: any, delimiter: string, quote_pattern: string)
 end
 
 local function encode_row(cells: { any }, count: number, delimiter: string, quote_pattern: string): string
+	if count == 1 and (cells[1] == nil or tostring(cells[1]) == "") then
+		return '""'
+	end
 	local out: { string } = {}
 	for i = 1, count do
 		out[i] = format_cell(cells[i], delimiter, quote_pattern)

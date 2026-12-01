@@ -49,6 +49,8 @@ check("empty text without headers", #csv.parse("", { headers = false }), 0)
 
 raises("unclosed quote", "unclosed quote", csv.parse, 'a,b\n"oops')
 raises("garbage after closing quote", "unexpected character after closing quote", csv.parse, 'a\n"x"y')
+raises("duplicate headers", "duplicate header", csv.parse, "a,b,a\n1,2,3\n")
+raises("wide row exceeds headers", "has 3 fields, expected at most 2", csv.parse, "a,b\n1,2,3\n")
 raises("bad delimiter", "single byte", csv.parse, "a,b", { delimiter = "::" })
 raises("non-string input", "argument 1 (text) must be a string", csv.parse, 123)
 
@@ -57,6 +59,8 @@ local encoded = csv.encode({
 	{ name = "Bob", note = "line1\nline2" },
 }, { headers = { "name", "note" } })
 check("encode quotes special chars", encoded, 'name,note\nAlice,"hi, ""world"""\nBob,"line1\nline2"\n')
+check("encode quotes single empty column cell", csv.encode({ { a = "" } }), 'a\n""\n')
+check("roundtrip single empty column cell", csv.parse(csv.encode({ { a = "" } }))[1].a, "")
 
 local roundtrip = csv.parse(encoded)
 check("roundtrip row 1", roundtrip[1].note, 'hi, "world"')
