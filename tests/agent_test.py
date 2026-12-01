@@ -14,6 +14,7 @@ import json
 import os
 import pty
 import re
+import select
 import shutil
 import signal
 import socket
@@ -24,6 +25,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 HX = None
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -264,6 +266,37 @@ class AgentTest(unittest.TestCase):
         os.makedirs(os.path.join(self.project, ".hx"), exist_ok=True)
         with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
             f.write("local M = host.load(host.default_loop, '=loop')()\n" + source + "\nreturn M\n")
+
+    @contextmanager
+    def repl(self):
+        master, slave = pty.openpty()
+        with subprocess.Popen([HX], cwd=self.project, env=self.env(), stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            os.close(slave)
+            pending = b""
+
+            def expect(prompt):
+                nonlocal pending
+                deadline = time.monotonic() + 15
+                while prompt not in pending:
+                    ready, _, _ = select.select([process.stderr], [], [], max(0, deadline - time.monotonic()))
+                    self.assertTrue(ready, pending)
+                    chunk = os.read(process.stderr.fileno(), 4096)
+                    self.assertTrue(chunk, pending)
+                    pending += chunk
+                pending = pending.split(prompt, 1)[1]
+
+            def finish():
+                self.assertTrue(select.select([process.stdout], [], [], 15)[0], pending)
+                self.assertEqual(process.stdout.readline(), b"done\n")
+                os.write(master, b"\x04")
+                self.assertEqual(process.wait(timeout=15), 0)
+
+            try:
+                yield master, expect, finish
+            finally:
+                process.kill()
+                os.close(master)
 
     def shell(self, command):
         path = os.path.dirname(HX) + ":" + os.environ["PATH"]
@@ -901,12 +934,14 @@ print(select(3, host.wait(10)))
         blocked = os.path.join(self.root, "not-a-directory")
         open(blocked, "w").close()
         with open(os.path.join(self.project, "where.luau"), "w") as f:
-            f.write("print(host.copies)\n")
+            f.write('print(host.copies)\nprint(host.env("TMPDIR"))\n')
         done = self.run_hx("--run", "where.luau", XDG_CACHE_HOME=blocked)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("hx: note: agents' copies of the project go in the temporary directory, since cannot create a "
                       f"directory in {blocked}/hx/copies", done.stderr)
-        self.assertRegex(os.path.basename(done.stdout.strip()), r"^hx-copies-\w{6}$")
+        copies, tmpdir = done.stdout.splitlines()
+        self.assertRegex(os.path.basename(copies), r"^hx-copies-\w{6}$")
+        self.assertNotEqual(os.path.commonpath([copies, tmpdir]), tmpdir)
         quiet = self.run_hx("-q", "--run", "where.luau", XDG_CACHE_HOME=blocked)
         self.assertEqual((quiet.returncode, quiet.stderr), (0, ""))
 
@@ -1320,6 +1355,232 @@ end
         self.assertIn("readable", result)
         self.assertIn(f"{extra_ro}/g: Permission denied", result)
         self.assertIn("\ny\n", result)
+
+    def test_repl_can_grant_and_resume_the_exact_saved_turn(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        source = os.path.join(outside, "source.txt")
+        target = os.path.join(outside, "target.txt")
+        with open(source, "w") as f:
+            f.write("source text")
+        read_source = f"return read({json.dumps(source)})"
+        write_target = f"return write({json.dumps(target)}, 'changed')"
+        self.model.script = [
+            call("lua", {"code": read_source}, "read-declined"),
+            call("lua", {"code": read_source}, "read-denied"),
+            call("lua", {"code": read_source}, "read-allowed"),
+            call("lua", {"code": write_target}, "write-denied"),
+            call("lua", {"code": write_target}, "write-allowed"),
+            call("lua", {"code": read_source}, "read-still-allowed"),
+            say("done"),
+        ]
+        master, slave = pty.openpty()
+        with subprocess.Popen([HX], cwd=self.project, env=self.env(), stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            os.close(slave)
+            pending = b""
+
+            def expect(prompt):
+                nonlocal pending
+                deadline = time.monotonic() + 15
+                while prompt not in pending:
+                    ready, _, _ = select.select([process.stderr], [], [], max(0, deadline - time.monotonic()))
+                    self.assertTrue(ready, pending)
+                    chunk = os.read(process.stderr.fileno(), 4096)
+                    self.assertTrue(chunk, pending)
+                    pending += chunk
+                pending = pending.split(prompt, 1)[1]
+
+            try:
+                os.write(master, b"read and write\n")
+                read_prompt = f'grant --ro "{source}" and resume? [y/N]'.encode()
+                expect(read_prompt)
+                os.write(master, b"n\n")
+                expect(read_prompt)
+                log_dir = os.path.join(self.project, ".hx", "log")
+                os.makedirs(log_dir)
+                with open(os.path.join(log_dir, "20990101-000000-t9999999999n999999999xother.json"), "w") as f:
+                    json.dump({"steps": [said("wrong log")]}, f)
+                os.write(master, b"y\n")
+                expect(f'grant --rw "{outside}" and resume? [y/N]'.encode())
+                self.assertFalse(os.path.exists(target))
+                os.write(master, b"y\n")
+                self.assertTrue(select.select([process.stdout], [], [], 15)[0], pending)
+                self.assertEqual(process.stdout.readline(), b"done\n")
+                os.write(master, b"\x04")
+                self.assertEqual(process.wait(timeout=15), 0)
+            finally:
+                process.kill()
+                os.close(master)
+
+        requests = self.model.requests
+        self.assertEqual(len(requests), 7)
+        self.assertEqual({request["system_instruction"] for request in requests}, {requests[0]["system_instruction"]})
+        for i, (before, after) in enumerate(zip(requests, requests[1:])):
+            prior, current = before["input"], after["input"]
+            self.assertEqual(current[:len(prior)], prior)
+            extra = current[len(prior):]
+            grant = {1: "--ro", 3: "--rw"}.get(i)
+            self.assertEqual(len(extra), 3 if grant else 2)
+            if grant:
+                self.assertEqual(extra[-1]["type"], "user_input")
+                self.assertIn(f"the user approved: {grant}", extra[-1]["content"][0]["text"])
+        results = self.tool_results()
+        self.assertIn("Permission denied", results[0])
+        self.assertIn("Permission denied", results[1])
+        self.assertIn("source text", results[2])
+        self.assertIn("Permission denied", results[3])
+        self.assertIn("source text", results[5])
+        self.assertEqual(read(target), "changed")
+
+    def test_repl_does_not_prompt_for_file_mode_denial_inside_the_wall(self):
+        become = self.as_ordinary_user()
+        target = os.path.join(self.project, "readonly.txt")
+        with open(target, "w") as f:
+            f.write("original")
+        owner = os.stat(self.project)
+        os.chown(target, owner.st_uid, owner.st_gid)
+        os.chmod(target, 0o444)
+        self.model.script = [call("lua", {"code": "return write('readonly.txt', 'changed')"}), say("done")]
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen([*become, HX], cwd=self.project, env=self.env(TMPDIR=self.home), stdin=slave,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                os.close(slave)
+                try:
+                    os.write(master, b"write a file\n\x04")
+                    out, err = process.communicate(timeout=15)
+                    self.assertEqual((process.returncode, out), (0, b"done\n"), err)
+                    self.assertNotIn(b"and resume? [y/N]", err)
+                finally:
+                    process.kill()
+        finally:
+            os.close(master)
+        self.assertIn("Permission denied", self.tool_results()[0])
+        self.assertEqual(read(target), "original")
+
+    def test_repl_restart_keeps_the_revision_seen_before_approval(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        note = os.path.join(self.project, "note.txt")
+        with open(note, "w") as f:
+            f.write("original")
+        output = os.path.join(outside, "output.txt")
+        self.model.script = [
+            call("lua", {"code": "return read('note.txt')"}, "read-note"),
+            call("lua", {"code": f"return write({json.dumps(output)}, 'new')"}, "denied"),
+            call("lua", {"code": "return write('note.txt', 'stale')"}, "stale-write"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"read and write\n")
+            expect(f'grant --rw "{outside}"'.encode())
+            with open(note, "w") as f:
+                f.write("user edited during approval")
+            os.write(master, b"y\n")
+            finish()
+        self.assertIn("has changed since you last read or wrote it", self.tool_results()[-1])
+        self.assertEqual(read(note), "user edited during approval")
+
+    def test_repl_restart_keeps_spilled_tool_output(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        output = os.path.join(outside, "output.txt")
+        self.model.script = [
+            call("lua", {"code": "return string.rep('A', 40000)"}, "first-spill"),
+            call("lua", {"code": f"return write({json.dumps(output)}, 'new')"}, "denied"),
+            call("lua", {"code": "return string.rep('B', 40000)"}, "second-spill"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"read the spill after restarting\n")
+            expect(f'grant --rw "{outside}"'.encode())
+            spill = re.search(r"whole output is in (.+?) \.\.\.", self.tool_results()[0])[1]
+            self.assertTrue(os.path.isfile(spill))
+
+            def answer(_):
+                if len(self.model.requests) == 4:
+                    code = f"local text = assert(host.read({json.dumps(spill)})); return text:sub(1, 1)"
+                    return call("lua", {"code": code}, "read-first-spill")
+
+            self.model.answer = answer
+            os.write(master, b"y\n")
+            finish()
+        self.assertEqual(self.tool_results()[-1], "A")
+        self.assertFalse(os.path.exists(spill))
+
+    def test_repl_walk_prompts_for_denied_root(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "note.txt"), "w") as f:
+            f.write("original")
+        code = f"local paths, err = host.walk({json.dumps(outside)}); return paths or err"
+        self.model.script = [call("lua", {"code": code}, "denied"), call("lua", {"code": code}, "retry"), say("done")]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"walk outside\n")
+            expect(f'grant --ro "{outside}"'.encode())
+            os.write(master, b"y\n")
+            finish()
+        denied, allowed = self.tool_results()
+        self.assertIn("Permission denied", denied)
+        self.assertIn("note.txt", allowed)
+
+    def test_repl_restart_keeps_reply_budget(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        output = os.path.join(outside, "output.txt")
+        self.overlay("M.max_replies = 2")
+        self.model.script = [
+            call("lua", {"code": f"return write({json.dumps(output)}, 'new')"}, "denied"),
+            call("lua", {"code": "return 'second'"}, "second"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"do work\n")
+            expect(f'grant --rw "{outside}"'.encode())
+            os.write(master, b"y\n")
+            expect(b"stopped after 2 model replies without a final answer")
+            finish()
+        self.assertEqual(len(self.model.requests), 3)
+
+    def test_repl_restart_sweeps_abandoned_copies_and_keeps_patches(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        output = os.path.join(outside, "output.txt")
+        prep = (
+            'local patch = host.copies .. "/done-1.patch"; '
+            'local abandoned = host.copies .. "/abandoned/file.txt"; '
+            'assert(host.write(patch, "diff --git a/x b/x\\n")); '
+            'assert(host.write(abandoned, "scratch")); '
+            'local _, parent_err = host.write(host.copies .. "/../escape", "x"); '
+            'return { patch = patch, abandoned = host.copies .. "/abandoned", parent_err = parent_err }'
+        )
+        self.model.script = [
+            call("lua", {"code": prep}, "prep"),
+            call("lua", {"code": f"return write({json.dumps(output)}, 'new')"}, "denied"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"work with copies\n")
+            expect(f'grant --rw "{outside}"'.encode())
+            info = json.loads(self.tool_results()[0])
+            self.assertIn("Permission denied", info["parent_err"])
+            self.assertTrue(os.path.isdir(info["abandoned"]))
+
+            def answer(_):
+                if len(self.model.requests) == 3:
+                    code = (
+                        f'return {{ patch = assert(host.read({json.dumps(info["patch"])})), '
+                        f'abandoned = host.stat({json.dumps(info["abandoned"])}) ~= nil }}'
+                    )
+                    return call("lua", {"code": code}, "check")
+
+            self.model.answer = answer
+            os.write(master, b"y\n")
+            finish()
+        checked = json.loads(self.tool_results()[-1])
+        self.assertEqual(checked["patch"], "diff --git a/x b/x\n")
+        self.assertFalse(checked["abandoned"])
 
     def test_missing_ro_and_rw_fail_as_usage_errors(self):
         for flag in ("--ro", "--rw"):

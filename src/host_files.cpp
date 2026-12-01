@@ -97,6 +97,13 @@ int fail_wait(lua_State* L, std::string_view path) {
     return errno == ETIMEDOUT ? fail(L, fmt::format("{}: timed out", path)) : fail_errno(L, path);
 }
 
+int fail_file(lua_State* L, std::string_view path, Access access) {
+    const int error = errno;
+    Host::file_denied(L, path, access, error);
+    errno = error;
+    return fail_wait(L, path);
+}
+
 bool write_waiting(lua_State* L, int fd, std::string_view data, double until) {
     while (!data.empty()) {
         const ssize_t n = ::write(fd, data.data(), data.size());
@@ -206,7 +213,7 @@ int read_file_lua(lua_State* L, double deadline) {
     const double until = now() + within_limit(deadline, kLongest);
     const UniqueFd file(::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC));
     if (!file.valid()) {
-        return fail_errno(L, path);
+        return fail_file(L, path, Access::Read);
     }
     struct stat st{};
     if (fstat(file.get(), &st) != 0) {
@@ -247,6 +254,7 @@ int write_file_lua(lua_State* L, double deadline) {
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, ec);
         if (ec) {
+            Host::file_denied(L, path, Access::Write, ec.value());
             return fail(L, fmt::format("{}: {}", parent.string(), ec.message()));
         }
     }
@@ -263,14 +271,14 @@ int write_file_lua(lua_State* L, double deadline) {
             return 1;
         }
         if (!ec && !unable) {
-            return fail_errno(L, path);
+            return fail_file(L, path, Access::Write);
         }
     }
 
     const UniqueFd file = open_in_place(L, path, exists && S_ISFIFO(st.st_mode), until);
     struct stat opened{};
     if (!file.valid() || fstat(file.get(), &opened) != 0) {
-        return fail_wait(L, path);
+        return fail_file(L, path, Access::Write);
     }
     bool written = false;
     if (S_ISREG(opened.st_mode)) {
@@ -299,6 +307,7 @@ int l_list(lua_State* L) {
         names.push_back(std::move(name));
     }
     if (ec) {
+        Host::file_denied(L, path, Access::Read, ec.value());
         return fail(L, fmt::format("{}: {}", path, ec.message()));
     }
     std::sort(names.begin(), names.end());
@@ -352,7 +361,15 @@ int l_walk(lua_State* L) {
     const std::filesystem::path base(root);
     using Options = std::filesystem::directory_options;
     std::filesystem::recursive_directory_iterator it(base, Options::skip_permission_denied, ec);
-    for (const std::filesystem::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+    const std::filesystem::recursive_directory_iterator end;
+    if (!ec && it == end) {
+        std::error_code root_error;
+        const std::filesystem::directory_iterator root_check(base, root_error);
+        if (Host::file_denied(L, root, Access::Read, root_error.value())) {
+            return fail(L, fmt::format("{}: {}", root, root_error.message()));
+        }
+    }
+    for (; !ec && it != end; it.increment(ec)) {
         Host::check_deadline(L);
         std::error_code type_ec;
         const bool dir = it->is_directory(type_ec) && !it->is_symlink(type_ec);

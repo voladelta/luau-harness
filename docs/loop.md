@@ -193,6 +193,11 @@ under the session's name with `-sub-1`, `-sub-2` and so on; so is each agent's, 
 first given a task. The logs hold file contents, so that directory
 carries a `.gitignore` that keeps all of it out of git.
 
+When you approve a new path at the conversation prompt, hx creates `.hx/log/` if needed and resumes the
+exact conversation it just saved. This restart keeps the previous system prompt and completed tool results
+and continues the same turn with only a notice of the approved grant added to the history. Saved tool output in
+the session's temporary directory stays available. Luau globals and running jobs do not survive the restart.
+
 ## The conversation is a state machine
 
 The Interactions API accepts one shape of history only: every `function_call` is answered by exactly one

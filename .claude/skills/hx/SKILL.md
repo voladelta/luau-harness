@@ -59,6 +59,9 @@ hx --rpi [options] TASK...            the agent as the lead of agents (see "Agen
   needs beyond its programs, such as `~/.rustup`, needs `--ro PATH` or `--rw PATH`. Variables that look like
   secrets are taken out of the environment of commands; `--keep-env NAME` keeps one. The network is open.
   `--no-sandbox` takes the wall away: do not pass it unless the user asked.
+- At the conversation prompt, hx can ask for a path after a file tool is denied by the wall. A yes grants
+  that path to a fresh worker and resumes the exact saved turn, including the denial; a no carries on as
+  before. It does not replay calls, ask for shell errors, or prompt in a one-shot or judged run.
 - `--resume LOG` goes on from a conversation saved in `.hx/log/` (a project with `.hx/` saves each one), and
   `--resume last` from the newest. `--endpoint NAME=URL` adds an endpoint an extension reaches with
   `host.post(NAME, body)`; its key comes from `NAME_API_KEY` and never reaches Luau.
@@ -66,8 +69,8 @@ hx --rpi [options] TASK...            the agent as the lead of agents (see "Agen
   reads text nobody vouches for, run hx in a clone and pull from it, since hooks and `.git/config` do not show
   in a diff.
 - To see what a session did, read its log: where a `.hx` directory exists, each session's conversation is saved
-  as JSON in `.hx/log/TIME-ID.json`, and each agent's or sub-agent's beside it as `TIME-ID-sub-N.json`. A project with no
-  `.hx` directory keeps no log.
+  as JSON in `.hx/log/TIME-ID.json`, and each agent's or sub-agent's beside it as `TIME-ID-sub-N.json`. Approving
+  a path creates `.hx/log/` if needed; otherwise a project with no `.hx` directory keeps no log.
 - `hx --help` has every option and variable.
 
 ## From inside a session

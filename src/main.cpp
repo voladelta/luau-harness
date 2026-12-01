@@ -11,6 +11,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -119,7 +120,9 @@ hx::UniqueFd hold_dir(const fs::path& dir) {
 
 class SessionDirs {
   public:
-    SessionDirs(const fs::path& project, bool quiet) : tmp_(make_dir(temp_base(), "hx")) {
+    SessionDirs(const fs::path& project, bool quiet) {
+        const fs::path system_tmp = temp_base();
+        tmp_ = make_dir(system_tmp, "hx");
         held_[0] = hold_dir(tmp_);
         setenv("TMPDIR", tmp_.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
         try {
@@ -138,7 +141,7 @@ class SessionDirs {
                 }
             }
             if (copies_.empty()) {
-                copies_ = make_dir(temp_base(), "hx-copies");
+                copies_ = make_dir(system_tmp, "hx-copies");
             }
         } catch (...) {
             remove_tree(tmp_);
@@ -449,9 +452,39 @@ Judge spawn_judge(const hx::WallPolicy& policy, const hx::Options& options, cons
     return judge;
 }
 
-int run(const std::vector<std::string_view>& argv) {
-    close_inherited_fds();
-    const hx::Options options = hx::parse_args(argv);
+fs::path project_path() {
+    std::error_code ec;
+    fs::path project = fs::canonical(fs::current_path(ec), ec);
+    if (ec) {
+        throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
+    }
+    return project;
+}
+
+void sweep_worker_copies(const fs::path& dir) noexcept {
+    std::error_code ec;
+    const fs::file_status status = fs::symlink_status(dir, ec);
+    if (ec || fs::is_symlink(status) || !fs::is_directory(status)) {
+        return;
+    }
+    bool kept = false;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        const bool is_patch =
+            !it->is_symlink(entry_ec) && it->is_regular_file(entry_ec) && it->path().extension() == ".patch";
+        if (is_patch) {
+            kept = true;
+            continue;
+        }
+        remove_tree(it->path());
+    }
+    if (!kept) {
+        remove_tree(dir);
+    }
+}
+
+int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, const fs::path& worker_copies = {},
+               hx::UniqueFd permission_channel = {}, std::string permission_resume = {}) {
     if (options.mode == hx::Mode::Help) {
         fmt::print("{}", hx::usage());
         return 0;
@@ -467,13 +500,27 @@ int run(const std::vector<std::string_view>& argv) {
     hx::HostConfig config = hx::build_host_config(options);
     const std::optional<std::string> script = hx::read_script(options);
 
-    std::error_code ec;
-    const fs::path project = fs::canonical(fs::current_path(ec), ec);
-    if (ec) {
-        throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
-    }
+    const fs::path project = project_path();
     const hx::WallPolicy policy(project, options.read_paths, options.write_paths, options.unix_sockets);
-    const SessionDirs dirs(project, options.quiet);
+    std::optional<SessionDirs> owned;
+    if (shared == nullptr) {
+        shared = &owned.emplace(project, options.quiet);
+    }
+    const SessionDirs& dirs = *shared;
+    const fs::path& copies = worker_copies.empty() ? dirs.copies() : worker_copies;
+    const fs::path copies_read = worker_copies.empty() ? fs::path{} : dirs.copies();
+    if (permission_channel.valid()) {
+        config.permission_channel = std::move(permission_channel);
+        config.permission_resume = std::move(permission_resume);
+        std::error_code ec;
+        for (hx::Rule& rule : policy.agent_rules(dirs.tmp(), copies, copies_read)) {
+            const fs::path path = fs::canonical(rule.path, ec);
+            if (!ec) {
+                rule.path = path.string();
+                config.file_grants.push_back(std::move(rule));
+            }
+        }
+    }
 
     static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
     if (options.judge) {
@@ -482,7 +529,7 @@ int run(const std::vector<std::string_view>& argv) {
     std::optional<Judge> judge =
         options.judge ? std::optional(spawn_judge(policy, options, *options.judge, project, dirs.tmp())) : std::nullopt;
     const CurlGlobal curl;
-    const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), dirs.copies()) : hx::Sandbox::none();
+    const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), copies, copies_read) : hx::Sandbox::none();
     if (sandbox.confined() && !sandbox.blocks_unix_sockets()) {
         fmt::print(stderr,
                    "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from connecting to unix sockets "
@@ -493,7 +540,7 @@ int run(const std::vector<std::string_view>& argv) {
     config.system_rules = policy.system_rules();
     config.confined_rules = policy.confined_rules();
     config.project = project;
-    config.copies = dirs.copies();
+    config.copies = copies;
     if (judge) {
         config.judge = judge->share_channel();
         config.judge_pinned = judge->pinned();
@@ -514,6 +561,187 @@ int report(const char* message, int status) noexcept {
     static_cast<void>(std::fputs(message, stderr));
     static_cast<void>(std::fputc('\n', stderr));
     return status;
+}
+
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+volatile std::sig_atomic_t permission_worker = 0;
+
+// NOLINTNEXTLINE(misc-const-correctness)
+void forward_permission_signal(int sig, siginfo_t* info, void* /*context*/) {
+    const int error = errno;
+    if (permission_worker > 0 && info->si_code != SI_KERNEL) {
+        static_cast<void>(kill(permission_worker, sig));
+    }
+    errno = error;
+}
+
+struct PermissionRequest {
+    std::string path;
+    std::string log;
+    bool write;
+};
+
+std::optional<PermissionRequest> permission_request(std::string_view message, const hx::Options& options,
+                                                    const fs::path& copies_root) {
+    const std::size_t split = message.find('\0');
+    if (split == std::string_view::npos || split < 2 || (message.front() != 'r' && message.front() != 'w')) {
+        return std::nullopt;
+    }
+    PermissionRequest request{
+        .path = std::string(message.substr(1, split - 1)),
+        .log = std::string(message.substr(split + 1)),
+        .write = message.front() == 'w',
+    };
+    std::error_code ec;
+    const fs::path path = fs::canonical(request.path, ec);
+    constexpr std::string_view kLog = ".hx/log/";
+    const std::string_view log(request.log);
+    if (ec || path != request.path || !log.starts_with(kLog) || !log.ends_with(".json") ||
+        log.substr(kLog.size()).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") !=
+            std::string_view::npos) {
+        return std::nullopt;
+    }
+    if (request.write &&
+        hx::allows_file({{.path = copies_root.string(), .access = hx::Access::Write, .required = true}}, path,
+                        hx::Access::Write)) {
+        return std::nullopt;
+    }
+    auto reads = options.read_paths;
+    auto writes = options.write_paths;
+    (request.write ? writes : reads).push_back(request.path);
+    const fs::path project = fs::current_path(ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    try {
+        hx::WallPolicy(project, std::move(reads), std::move(writes), options.unix_sockets).check();
+    } catch (const UsageError&) {
+        return std::nullopt;
+    }
+    return request;
+}
+
+bool confirm_permission(const PermissionRequest& request) {
+    fmt::print(stderr, "hx: grant {} {:?} and resume? [y/N] ", request.write ? "--rw" : "--ro", request.path);
+    static_cast<void>(std::fflush(stderr));
+    char first = 0;
+    if (read(STDIN_FILENO, &first, 1) != 1 || first == '\n') {
+        return false;
+    }
+    bool yes = first == 'y' || first == 'Y';
+    for (char byte = 0; read(STDIN_FILENO, &byte, 1) == 1;) {
+        if (byte == '\n') {
+            return yes;
+        }
+        yes = false;
+    }
+    return false;
+}
+
+int supervise_permissions(hx::Options options) {
+    const SessionDirs dirs(project_path(), options.quiet);
+    constexpr std::array kSignals{SIGINT, SIGTERM, SIGHUP};
+    struct sigaction relay{};
+    relay.sa_sigaction = forward_permission_signal;
+    relay.sa_flags = SA_SIGINFO;
+    sigemptyset(&relay.sa_mask);
+    std::array<struct sigaction, kSignals.size()> original{};
+    for (std::size_t i = 0; i < kSignals.size(); ++i) {
+        sigaction(kSignals.at(i), &relay, &original.at(i));
+    }
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    const pid_t supervisor = getpid();
+    std::string resume;
+    while (true) {
+        const fs::path worker_copies = make_dir(dirs.copies(), "worker");
+        std::array<int, 2> ends{};
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends.data()) != 0) {
+            throw std::runtime_error(fmt::format("socketpair: {}", hx::error_text()));
+        }
+        hx::UniqueFd parent(ends[0]);
+        hx::UniqueFd child(ends[1]);
+        const pid_t pid = fork();
+        if (pid < 0) {
+            throw std::runtime_error(fmt::format("fork: {}", hx::error_text()));
+        }
+        if (pid == 0) {
+            parent.reset();
+            for (std::size_t i = 0; i < kSignals.size(); ++i) {
+                sigaction(kSignals.at(i), &original.at(i), nullptr);
+            }
+            if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor) {
+                _exit(kExitFailure);
+            }
+            int status = kExitFailure;
+            try {
+                status = run_worker(options, &dirs, worker_copies, std::move(child), resume);
+            } catch (const UsageError& error) {
+                status = report(error.what(), kExitUsage);
+            } catch (const std::exception& error) {
+                status = report(error.what(), kExitFailure);
+            }
+            static_cast<void>(std::fflush(nullptr));
+            _exit(status);
+        }
+        permission_worker = pid;
+        child.reset();
+        std::optional<PermissionRequest> approved;
+        bool restart = false;
+        std::array<char, 8192> buffer{};
+        while (true) {
+            const ssize_t got = recv(parent.get(), buffer.data(), buffer.size(), MSG_TRUNC);
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got <= 0) {
+                break;
+            }
+            if (std::cmp_less_equal(got, buffer.size())) {
+                const std::string_view message(buffer.data(), static_cast<std::size_t>(got));
+                if (message == "+" && approved) {
+                    restart = true;
+                    break;
+                }
+                approved = permission_request(message, options, dirs.copies());
+                if (approved && !confirm_permission(*approved)) {
+                    approved.reset();
+                }
+            } else {
+                approved.reset();
+            }
+            const char reply = approved ? 'y' : 'n';
+            if (send(parent.get(), &reply, 1, MSG_NOSIGNAL) != 1) {
+                break;
+            }
+        }
+        parent.reset();
+        int status = 0;
+        pid_t waited = 0;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        permission_worker = 0;
+        if (waited < 0) {
+            throw std::runtime_error(fmt::format("waitpid: {}", hx::error_text()));
+        }
+        if (!restart || !approved || status != 0) {
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        }
+        sweep_worker_copies(worker_copies);
+        resume = fmt::format("{} {:?}", approved->write ? "--rw" : "--ro", approved->path);
+        (approved->write ? options.write_paths : options.read_paths).push_back(std::move(approved->path));
+        options.resume = std::move(approved->log);
+    }
+}
+
+int run(const std::vector<std::string_view>& argv) {
+    close_inherited_fds();
+    hx::Options options = hx::parse_args(argv);
+    if (options.mode == hx::Mode::Agent && options.args.empty() && !options.no_input && !options.judge &&
+        options.sandbox && isatty(STDIN_FILENO) != 0) {
+        return supervise_permissions(std::move(options));
+    }
+    return run_worker(options);
 }
 
 }  // namespace
