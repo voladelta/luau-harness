@@ -934,12 +934,14 @@ print(select(3, host.wait(10)))
         blocked = os.path.join(self.root, "not-a-directory")
         open(blocked, "w").close()
         with open(os.path.join(self.project, "where.luau"), "w") as f:
-            f.write("print(host.copies)\n")
+            f.write('print(host.copies)\nprint(host.env("TMPDIR"))\n')
         done = self.run_hx("--run", "where.luau", XDG_CACHE_HOME=blocked)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("hx: note: agents' copies of the project go in the temporary directory, since cannot create a "
                       f"directory in {blocked}/hx/copies", done.stderr)
-        self.assertRegex(os.path.basename(done.stdout.strip()), r"^hx-copies-\w{6}$")
+        copies, tmpdir = done.stdout.splitlines()
+        self.assertRegex(os.path.basename(copies), r"^hx-copies-\w{6}$")
+        self.assertNotEqual(os.path.commonpath([copies, tmpdir]), tmpdir)
         quiet = self.run_hx("-q", "--run", "where.luau", XDG_CACHE_HOME=blocked)
         self.assertEqual((quiet.returncode, quiet.stderr), (0, ""))
 

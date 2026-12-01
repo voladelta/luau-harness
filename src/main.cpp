@@ -120,7 +120,9 @@ hx::UniqueFd hold_dir(const fs::path& dir) {
 
 class SessionDirs {
   public:
-    SessionDirs(const fs::path& project, bool quiet) : tmp_(make_dir(temp_base(), "hx")) {
+    SessionDirs(const fs::path& project, bool quiet) {
+        const fs::path system_tmp = temp_base();
+        tmp_ = make_dir(system_tmp, "hx");
         held_[0] = hold_dir(tmp_);
         setenv("TMPDIR", tmp_.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
         try {
@@ -139,7 +141,7 @@ class SessionDirs {
                 }
             }
             if (copies_.empty()) {
-                copies_ = make_dir(temp_base(), "hx-copies");
+                copies_ = make_dir(system_tmp, "hx-copies");
             }
         } catch (...) {
             remove_tree(tmp_);
@@ -459,8 +461,26 @@ fs::path project_path() {
     return project;
 }
 
-int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, hx::UniqueFd permission_channel = {},
-               std::string permission_resume = {}) {
+void sweep_worker_copies(const fs::path& dir) noexcept {
+    std::error_code ec;
+    bool kept = false;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        const bool is_patch =
+            !it->is_symlink(entry_ec) && it->is_regular_file(entry_ec) && it->path().extension() == ".patch";
+        if (is_patch) {
+            kept = true;
+            continue;
+        }
+        remove_tree(it->path());
+    }
+    if (!kept) {
+        remove_tree(dir);
+    }
+}
+
+int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, const fs::path& worker_copies = {},
+               hx::UniqueFd permission_channel = {}, std::string permission_resume = {}) {
     if (options.mode == hx::Mode::Help) {
         fmt::print("{}", hx::usage());
         return 0;
@@ -483,7 +503,7 @@ int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, 
         shared = &owned.emplace(project, options.quiet);
     }
     const SessionDirs& dirs = *shared;
-    const fs::path copies = owned ? dirs.copies() : make_dir(dirs.copies(), "worker");
+    const fs::path& copies = worker_copies.empty() ? dirs.copies() : worker_copies;
     if (permission_channel.valid()) {
         config.permission_channel = std::move(permission_channel);
         config.permission_resume = std::move(permission_resume);
@@ -622,6 +642,7 @@ int supervise_permissions(hx::Options options) {
     const pid_t supervisor = getpid();
     std::string resume;
     while (true) {
+        const fs::path worker_copies = make_dir(dirs.copies(), "worker");
         std::array<int, 2> ends{};
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends.data()) != 0) {
             throw std::runtime_error(fmt::format("socketpair: {}", hx::error_text()));
@@ -642,7 +663,7 @@ int supervise_permissions(hx::Options options) {
             }
             int status = kExitFailure;
             try {
-                status = run_worker(options, &dirs, std::move(child), resume);
+                status = run_worker(options, &dirs, worker_copies, std::move(child), resume);
             } catch (const UsageError& error) {
                 status = report(error.what(), kExitUsage);
             } catch (const std::exception& error) {
@@ -695,6 +716,7 @@ int supervise_permissions(hx::Options options) {
         if (!restart || !approved || status != 0) {
             return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         }
+        sweep_worker_copies(worker_copies);
         resume = fmt::format("{} {:?}", approved->write ? "--rw" : "--ro", approved->path);
         (approved->write ? options.write_paths : options.read_paths).push_back(std::move(approved->path));
         options.resume = std::move(approved->log);
