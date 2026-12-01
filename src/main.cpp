@@ -581,7 +581,8 @@ struct PermissionRequest {
     bool write;
 };
 
-std::optional<PermissionRequest> permission_request(std::string_view message, const hx::Options& options) {
+std::optional<PermissionRequest> permission_request(std::string_view message, const hx::Options& options,
+                                                    const fs::path& copies_root) {
     const std::size_t split = message.find('\0');
     if (split == std::string_view::npos || split < 2 || (message.front() != 'r' && message.front() != 'w')) {
         return std::nullopt;
@@ -598,6 +599,11 @@ std::optional<PermissionRequest> permission_request(std::string_view message, co
     if (ec || path != request.path || !log.starts_with(kLog) || !log.ends_with(".json") ||
         log.substr(kLog.size()).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") !=
             std::string_view::npos) {
+        return std::nullopt;
+    }
+    if (request.write &&
+        hx::allows_file({{.path = copies_root.string(), .access = hx::Access::Write, .required = true}}, path,
+                        hx::Access::Write)) {
         return std::nullopt;
     }
     auto reads = options.read_paths;
@@ -696,7 +702,7 @@ int supervise_permissions(hx::Options options) {
                     restart = true;
                     break;
                 }
-                approved = permission_request(message, options);
+                approved = permission_request(message, options, dirs.copies());
                 if (approved && !confirm_permission(*approved)) {
                     approved.reset();
                 }
