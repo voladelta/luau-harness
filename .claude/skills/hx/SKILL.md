@@ -45,9 +45,9 @@ hx --rpi [options] TASK...            the agent as the lead of agents (see "Agen
 ```
 
 - Start it in the project directory. It refuses `/`, the home directory and any directory that holds it.
-- It needs `GEMINI_API_KEY` in the environment; `HX_KEY_ENV=NAME` reads the key from another variable.
-  `--model carbon|argon|neon|hydrogen|NAME` or `HX_MODEL` picks the model, `gemini-4-neon` by default. `--run`
-  needs no key.
+- It needs `GEMINI_API_KEY` in the environment. `--model carbon|argon|neon|hydrogen|NAME` picks the model,
+  `gemini-4-hydrogen` by default, and `--effort low|medium|high|xhigh` sets the thinking level (`high` by default;
+  `xhigh` falls back to `high` on models without it). `--run` needs no key.
 - The answer goes to stdout, progress and errors to stderr: `hx -q "..." > answer.txt`. Exit status: 0 done, 1 the
   run failed, 2 bad usage or hx cannot start here, 130 interrupted, 143 terminated.
 - When no person is at the terminal, pass `--no-input` and the task as words or on stdin. Stdin is read only when
@@ -137,8 +137,9 @@ return {
   globals are its own, and what it prints goes into the tool result.
 - Report failure with `error(message, 0)`. Return text, or a table: a table shows as JSON, unless its metatable
   has `__tostring`.
-- A name that starts with `_` is a helper for other extensions and is not listed. `bytes`, `text`, `path`, `search`, `http`,
-  `web`, `exa` and `_http` are built in; a project's file of the same name takes the place of one.
+- A name that starts with `_` is a helper for other extensions and is not listed. `bytes`, `text`, `path`, `csv`,
+  `data`, `search`, `http`, `web`, `exa` and `_http` are built in; a project's file of the same name takes the
+  place of one.
 - Keep it as small as the chore. Try it before you report: from inside, call it; from outside,
 
 ```
@@ -172,9 +173,9 @@ Group commits by area, newest first. Run scripts/authors.sh for the credits line
 returns it. What it leaves alone keeps up with hx; `--full` copies the whole loop instead, which the project then
 owns. Change these through `M`:
 
-- Settings: `M.max_replies` (200), `M.compact_at` (150000 prompt tokens), `M.compact_keep` (0.3 of the
-  conversation kept as it was), `M.max_output_tokens` (unset: the API's 65,536), `M.output_limit` (30000 bytes
-  of a result), `M.call_seconds` (600), `M.layout_lines` (60), `M.skill_dirs`.
+- Settings: `M.effort` (`"high"` by default), `M.max_replies` (200), `M.compact_at` (150000 prompt tokens),
+  `M.compact_keep` (0.3 of the conversation kept as it was), `M.max_output_tokens` (unset: the API's 65,536),
+  `M.output_limit` (30000 bytes of a result), `M.call_seconds` (600), `M.layout_lines` (60), `M.skill_dirs`.
 - Parts to replace or wrap: `M.system_prompt`, `M.layout`, `M.request`, `M.turn`, `M.compact`,
   `M.compact_prompt`, `M.functions`, `M.tools`.
 - Lead-turn hooks: `M.before_turn(task)` can return context for the first request. `M.before_finish(reply, text)`
@@ -261,7 +262,7 @@ with a `main` function is a module: `main()` runs, and the number it returns is 
 | `host.log(text)`, `host.input(prompt)` | a line to stderr; a line from stdin, or `nil` at its end |
 | `host.sleep(seconds)`, `host.env(name)` | |
 | `host.wall_time()`, `host.printable(text)` | epoch `seconds, nanoseconds`; `text` without terminal control characters (other than tab and newline) or reordering marks |
-| `host.args`, `host.cwd`, `host.model`, `host.sandboxed`, `host.quiet`, `host.tty`, `host.interactive`, `host.judged`, `host.judge_pinned`, `host.copies`, `host.workflow`, `host.resume`, `host.default_loop` | values, not calls (`tty` for stdout, `interactive` for a prompt, `judged` for `--judge`, `judge_pinned` when its kit gave it CPUs of its own, `copies` for the session's copies of the project, `workflow` for `"rpi"` or `nil`, `resume` for `--resume` or `nil`) |
+| `host.args`, `host.cwd`, `host.model`, `host.effort`, `host.sandboxed`, `host.quiet`, `host.tty`, `host.interactive`, `host.judged`, `host.judge_pinned`, `host.copies`, `host.workflow`, `host.resume`, `host.default_loop` | values, not calls (`tty` for stdout, `interactive` for a prompt, `judged` for `--judge`, `judge_pinned` when its kit gave it CPUs of its own, `copies` for the session's copies of the project, `workflow` for `"rpi"` or `nil`, `resume` for `--resume` or `nil`) |
 | `host.endpoints`, `host.extensions`, `host.skills` | read-only tables: reachable endpoints (`true` when keyed or keyless), built-in extension sources and built-in `SKILL.md` texts |
 | `json.encode(value, {indent=})`, `json.decode(text)`, `json.array(t)`, `json.null` | keys are written sorted; `indent` puts a member on each line |
 
@@ -306,8 +307,8 @@ that alters one changes its paragraph too.
 | This skill, which is built into hx | `.claude/skills/hx/SKILL.md` |
 | A built-in skill for hx's model alone, such as `rpi` (each directory is one, by its name) | `lua/skills/NAME/SKILL.md` |
 | A primitive | `src/host*.cpp`, and the lists in `src/host.h`, `lua/loop.luau` and `docs/host.md` |
-| Options, secrets, what the wall lets in | `src/cli.cpp`, `src/policy.cpp`, `src/sandbox.cpp` |
-| The judge | `lua/judge.luau`, `src/judge.cpp` |
+| Options, secrets, what the wall lets in | `src/cli.cpp`, `src/sandbox.cpp` |
+| The judge | `lua/judge.luau`, `src/main.cpp` |
 
 ```
 cmake --preset release && cmake --build --preset release && ctest --preset release
