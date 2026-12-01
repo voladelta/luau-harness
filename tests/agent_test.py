@@ -1421,10 +1421,14 @@ end
             self.assertEqual(current[:len(prior)], prior)
             extra = current[len(prior):]
             grant = {1: "--ro", 3: "--rw"}.get(i)
-            self.assertEqual(len(extra), 3 if grant else 2)
+            declined = i == 0
+            self.assertEqual(len(extra), 3 if (grant or declined) else 2)
             if grant:
                 self.assertEqual(extra[-1]["type"], "user_input")
                 self.assertIn(f"the user approved: {grant}", extra[-1]["content"][0]["text"])
+            elif declined:
+                self.assertEqual(extra[-1]["type"], "user_input")
+                self.assertIn("declined the access request", extra[-1]["content"][0]["text"])
         results = self.tool_results()
         self.assertIn("Permission denied", results[0])
         self.assertIn("Permission denied", results[1])
@@ -1629,6 +1633,47 @@ end
                 self.assertNotIn(b"grant --ro", err)
         finally:
             os.close(master)
+
+    def test_oneshot_tty_ask_access_after_bash_denial(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        state = os.path.join(outside, "paper_state.json")
+        with open(state, "w") as f:
+            f.write('{"pnl": 99}\n')
+        cmd = f'cat "{state}"'
+        self.model.script = [
+            call("lua", {"code": f"return bash({json.dumps(cmd)})"}, "bash-denied"),
+            call("lua", {"code": f'return ask_access({json.dumps(outside)}, "ro")'}, "ask"),
+            call("lua", {"code": f"return bash({json.dumps(cmd)})"}, "bash-retry"),
+            say("done"),
+        ]
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen([HX, "report paper pos and pnl"], cwd=self.project, env=self.env(), stdin=slave,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                os.close(slave)
+                pending = b""
+                prompt = f'grant --ro "{outside}" and resume? [y/N]'.encode()
+                deadline = time.monotonic() + 15
+                while prompt not in pending:
+                    ready, _, _ = select.select([process.stderr], [], [], max(0, deadline - time.monotonic()))
+                    self.assertTrue(ready, pending)
+                    chunk = os.read(process.stderr.fileno(), 4096)
+                    self.assertTrue(chunk, pending)
+                    pending += chunk
+                os.write(master, b"y\n")
+                out, err = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 0, pending + err)
+                self.assertEqual(out, b"done\n")
+        finally:
+            os.close(master)
+        denied, requested, allowed = self.tool_results()
+        self.assertIn("Permission denied", denied)
+        self.assertIn(f"requested --ro {outside}", requested)
+        self.assertIn('"pnl": 99', allowed)
+        self.assertIn("ask_access", self.model.requests[0]["tools"][0]["description"])
+        self.assertNotIn("ask_access", self.model.requests[0]["system_instruction"])
+        self.assertEqual(self.model.requests[0]["system_instruction"], self.model.requests[2]["system_instruction"])
 
     def test_missing_ro_and_rw_fail_as_usage_errors(self):
         for flag in ("--ro", "--rw"):

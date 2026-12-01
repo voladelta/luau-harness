@@ -1198,6 +1198,32 @@ M.functions = {
 
 local at_work: (writers_only: boolean?) -> { string }
 
+if host.file_permission and not host.judged then
+	table.insert(M.functions, {
+		name = "ask_access",
+		lead = true,
+		usage = 'ask_access(path, mode?) -> text: asks the user to grant read ("ro", default) or write ("rw") '
+			.. "access to a path outside the wall and restart hx with it. Call this only when a bash command "
+			.. "fails with Permission denied on a path the task needs (file tools prompt automatically); do not "
+			.. "call it again if the user already declined.",
+		run = function(path: any, mode: any)
+			if type(path) ~= "string" or path == "" then
+				error('ask_access(path, mode?): path is a non-empty string', 0)
+			end
+			local access = if mode == nil then "ro" else mode
+			if access ~= "ro" and access ~= "rw" then
+				error('ask_access(path, mode?): mode must be "ro" or "rw"', 0)
+			end
+			local ok, detail = host.file_permission("request", path, access)
+			if not ok then
+				return "cannot request access: " .. tostring(detail)
+			end
+			return ("requested --%s %s; the user will be prompted after this call. If approved, hx restarts with "
+				.. "that grant; otherwise the request was declined."):format(access, tostring(detail))
+		end,
+	})
+end
+
 if host.judged then
 	table.insert(M.functions, {
 		name = "submit",
@@ -3023,12 +3049,17 @@ function M.main(): number
 		talk.permission = function(answered: boolean): boolean?
 			if not answered then
 				host.file_permission("watch")
-			elseif host.file_permission("ask", log_path) then
-				local saved, why = save(system, talk.steps, log_path, true, talk.replies)
-				if not saved then
-					host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
-				else
-					restarting = host.file_permission("commit") == true
+			else
+				local granted = host.file_permission("ask", log_path)
+				if granted then
+					local saved, why = save(system, talk.steps, log_path, true, talk.replies)
+					if not saved then
+						host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
+					else
+						restarting = host.file_permission("commit") == true
+					end
+				elseif granted == false then
+					talk:say("The user declined the access request. Do not ask again for that path; report the denial and stop.")
 				end
 			end
 			return restarting

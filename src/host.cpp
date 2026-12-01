@@ -597,27 +597,52 @@ int Host::l_write(lua_State* L) {
     return write_file_lua(L, of(L).deadline_);
 }
 
-bool Host::file_denied(lua_State* L, std::string_view path, Access access, int error) {
-    Host& host = of(L);
-    if (!host.watch_denials_ || host.is_child_ || !host.file_denial_.empty() || (error != EACCES && error != EPERM)) {
-        return false;
-    }
+namespace {
+
+std::optional<std::string> denial_target(const std::vector<Rule>& grants, std::string_view path, Access access,
+                                         std::string* why = nullptr) {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::path target = fs::absolute(path, ec);
     if (!ec) {
         target = fs::weakly_canonical(target, ec);
     }
-    if (ec || allows_file(host.config_.file_grants, target, access)) {
-        return false;
+    if (ec) {
+        if (why != nullptr) {
+            *why = ec.message();
+        }
+        return std::nullopt;
+    }
+    if (allows_file(grants, target, access)) {
+        if (why != nullptr) {
+            *why = "already granted";
+        }
+        return std::nullopt;
     }
     while (!fs::exists(target, ec)) {
         if (access == Access::Read || ec || target == target.root_path() || target.empty()) {
-            return false;
+            if (why != nullptr) {
+                *why = ec ? ec.message() : "no such file or directory";
+            }
+            return std::nullopt;
         }
         target = target.parent_path();
     }
-    host.file_denial_ = (access == Access::Write ? "w" : "r") + target.native();
+    return target.native();
+}
+
+}  // namespace
+
+bool Host::file_denied(lua_State* L, std::string_view path, Access access, int error) {
+    Host& host = of(L);
+    if (!host.watch_denials_ || host.is_child_ || !host.file_denial_.empty() || (error != EACCES && error != EPERM)) {
+        return false;
+    }
+    const std::optional<std::string> target = denial_target(host.config_.file_grants, path, access);
+    if (!target) {
+        return false;
+    }
+    host.file_denial_ = (access == Access::Write ? "w" : "r") + *target;
     return true;
 }
 
@@ -631,6 +656,35 @@ int Host::l_file_permission(lua_State* L) {
         host.watch_denials_ = true;
         host.file_denial_.clear();
         return 0;
+    }
+    if (action == "request") {
+        const std::string_view path = luaL_checkstring(L, 2);
+        const std::string_view mode = luaL_checkstring(L, 3);
+        const Access access = mode == "rw" ? Access::Write : Access::Read;
+        if (mode != "ro" && mode != "rw") {
+            luaL_error(L, "mode must be ro or rw");
+        }
+        if (!host.watch_denials_) {
+            lua_pushboolean(L, 0);
+            lua_pushliteral(L, "permission prompts are not active");
+            return 2;
+        }
+        if (!host.file_denial_.empty()) {
+            lua_pushboolean(L, 0);
+            lua_pushliteral(L, "a permission request is already pending for this reply");
+            return 2;
+        }
+        std::string why;
+        const std::optional<std::string> target = denial_target(host.config_.file_grants, path, access, &why);
+        if (!target) {
+            lua_pushboolean(L, 0);
+            lua_pushlstring(L, why.data(), why.size());
+            return 2;
+        }
+        host.file_denial_ = (access == Access::Write ? "w" : "r") + *target;
+        lua_pushboolean(L, 1);
+        lua_pushlstring(L, target->data(), target->size());
+        return 2;
     }
     const int fd = host.config_.permission_channel.get();
     if (action == "commit") {
