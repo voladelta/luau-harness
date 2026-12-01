@@ -352,8 +352,10 @@ class LiveTest(unittest.TestCase):
                             f"model dumped sales.csv with read():\n{code}")
         self.assertRegex(code, r"""ext\s*\(\s*['"](csv|data)['"]\s*\)""",
                          f"model did not use ext('csv') or ext('data'):\n{code}")
-        disk_loads = re.findall(r"""(?:host\.read|\.load)\s*\(\s*['"]sales\.csv['"]""", code)
-        self.assertGreaterEqual(len(disk_loads), 1, f"expected sales.csv to be loaded:\n{code}")
+        raw_reads = re.findall(r"""host\.read\s*\(\s*['"]sales\.csv['"]""", code)
+        cached_loads = re.findall(r"""\.load\s*\(\s*['"]sales\.csv['"]""", code)
+        self.assertGreaterEqual(len(raw_reads) + len(cached_loads), 1, f"expected sales.csv to be loaded:\n{code}")
+        self.assertLessEqual(len(raw_reads), 1, f"model reread sales.csv with raw host.read():\n{code}")
         self.assertNotRegex(code, r"\b(python3?|awk|jq)\b", f"model shelled out instead of using Luau:\n{code}")
 
 
