@@ -2401,7 +2401,7 @@ end
         self.assertIn("without EXA_API_KEY", results[3])
         self.assertIn("no EXA_API_KEY", results[4])
         system = self.model.requests[0]["system_instruction"]
-        for name in ("bytes", "http", "path", "search", "text"):
+        for name in ("bytes", "csv", "data", "http", "path", "search", "text"):
             description = read(REPO, "lua", "ext", name + ".luau").splitlines()[0].removeprefix("-- ")
             self.assertIn(f"- {name} (built in): {description}", system.splitlines())
         for keyed in ("- web", "- exa"):

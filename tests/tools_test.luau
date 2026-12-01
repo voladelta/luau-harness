@@ -123,6 +123,12 @@ raises("and a change to the file there is seen", "has changed since you last rea
 host.write(dir .. "unread.txt", "never read here")
 check("a file never read is overwritten when nobody shares the directory", tools.write(dir .. "unread.txt", "x"), ("wrote 1 bytes to %sunread.txt"):format(dir))
 
+host.write(dir .. "host_read.txt", "v1\n")
+check("host.read inside lua records seen revision", loop.tools[1].run({ code = ("return host.read(%q)"):format(dir .. "host_read.txt") }), "v1\n")
+host.sleep(0.01)
+host.write(dir .. "host_read.txt", "v2\n")
+raises("write catches external change after host.read", "has changed since you last read or wrote it", tools.write, dir .. "host_read.txt", "mine\n")
+
 local png = "\137PNG\r\n\26\n" .. string.rep("\0", 20)
 host.write(dir .. "shot.png", png)
 host.write(dir .. "anim.webp", "RIFF\4\0\0\0WEBPVP8 ")
