@@ -48,6 +48,9 @@ struct HostConfig {
     bool judge_pinned = false;
     std::string workflow;
     std::string resume;
+    UniqueFd permission_channel;
+    std::vector<Rule> file_grants;
+    std::string permission_resume;
 };
 
 class Host {
@@ -59,6 +62,7 @@ class Host {
 
     void open(lua_State* L);
     static void check_deadline(lua_State* L);
+    static void file_denied(lua_State* L, std::string_view path, Access access, int error);
 
   private:
     struct CurlDeleter {
@@ -80,6 +84,7 @@ class Host {
     static int l_sh(lua_State* L);
     static int l_read(lua_State* L);
     static int l_write(lua_State* L);
+    static int l_file_permission(lua_State* L);
     static int l_judge(lua_State* L);
     static int l_judge_owed(lua_State* L);
     static int l_spawn(lua_State* L);
@@ -100,6 +105,8 @@ class Host {
     std::vector<Spawned> spawned_;
     int spawn_count_ = 0;
     bool is_child_ = false;
+    bool watch_denials_ = false;
+    std::string file_denial_;
 };
 
 void install_signal_handlers();

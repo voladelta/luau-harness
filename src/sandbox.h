@@ -69,6 +69,8 @@ class WallPolicy {
 
     void check() const;
     [[nodiscard]] std::vector<Rule> system_rules() const;
+    [[nodiscard]] std::vector<Rule> agent_rules(const std::filesystem::path& tmp,
+                                                const std::filesystem::path& copies) const;
     [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp, const std::filesystem::path& copies) const;
     [[nodiscard]] JudgeWalls judge_walls(const std::filesystem::path& tmp) const;
     [[nodiscard]] std::vector<Rule> confined_rules() const;
@@ -86,6 +88,7 @@ class WallPolicy {
     bool unix_sockets_;
 };
 
+[[nodiscard]] bool allows_file(const std::vector<Rule>& rules, const std::filesystem::path& path, Access access);
 [[nodiscard]] std::vector<int> usable_cpus();
 void pin_cpus(const std::vector<int>& cpus);
 

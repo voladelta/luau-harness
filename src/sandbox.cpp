@@ -620,13 +620,23 @@ std::vector<Rule> WallPolicy::confined_rules() const {
 
 Sandbox WallPolicy::confine(const fs::path& tmp, const fs::path& copies) const {
     check();
-    std::vector<Rule> rules = agent_rules(tmp);
-    rules.push_back({.path = copies.string(), .access = Access::Write, .required = true});
     try {
-        return Sandbox::confine(rules, unix_sockets_);
+        return Sandbox::confine(agent_rules(tmp, copies), unix_sockets_);
     } catch (const SandboxError& error) {
         throw UsageError(fmt::format("no sandbox: {}. Pass --no-sandbox to run without one.", error.what()));
     }
+}
+
+std::vector<Rule> WallPolicy::agent_rules(const fs::path& tmp, const fs::path& copies) const {
+    std::vector<Rule> rules = agent_rules(tmp);
+    rules.push_back({.path = copies.string(), .access = Access::Write, .required = true});
+    return rules;
+}
+
+bool allows_file(const std::vector<Rule>& rules, const fs::path& path, Access access) {
+    return std::ranges::any_of(rules, [&](const Rule& rule) {
+        return (access == Access::Read || rule.access != Access::Read) && beneath(path, fs::path(rule.path));
+    });
 }
 
 JudgeWalls WallPolicy::judge_walls(const fs::path& tmp) const {

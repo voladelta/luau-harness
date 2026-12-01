@@ -597,6 +597,66 @@ int Host::l_write(lua_State* L) {
     return write_file_lua(L, of(L).deadline_);
 }
 
+void Host::file_denied(lua_State* L, std::string_view path, Access access, int error) {
+    Host& host = of(L);
+    if (!host.watch_denials_ || host.is_child_ || !host.file_denial_.empty() || (error != EACCES && error != EPERM)) {
+        return;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path target = fs::absolute(path, ec);
+    if (!ec) {
+        target = fs::weakly_canonical(target, ec);
+    }
+    if (ec || allows_file(host.config_.file_grants, target, access)) {
+        return;
+    }
+    while (!fs::exists(target, ec)) {
+        if (access == Access::Read || ec || target == target.root_path() || target.empty()) {
+            return;
+        }
+        target = target.parent_path();
+    }
+    host.file_denial_ = (access == Access::Write ? "w" : "r") + target.native();
+}
+
+int Host::l_file_permission(lua_State* L) {
+    Host& host = of(L);
+    const std::string_view action = luaL_checkstring(L, 1);
+    if (!host.config_.permission_channel.valid() || host.is_child_) {
+        return 0;
+    }
+    if (action == "watch") {
+        host.watch_denials_ = true;
+        host.file_denial_.clear();
+        return 0;
+    }
+    const int fd = host.config_.permission_channel.get();
+    if (action == "commit") {
+        lua_pushboolean(L, send(fd, "+", 1, MSG_NOSIGNAL) == 1 ? 1 : 0);
+        return 1;
+    }
+    if (action != "ask") {
+        luaL_error(L, "unknown file permission action");
+    }
+    host.watch_denials_ = false;
+    std::string request = std::exchange(host.file_denial_, {});
+    if (request.empty()) {
+        return 0;
+    }
+    request.push_back('\0');
+    request += check_cstring(L, 2);
+    if (send(fd, request.data(), request.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(request.size())) {
+        raise_if_signaled(L);
+        return 0;
+    }
+    char reply = 0;
+    const ssize_t got = recv(fd, &reply, 1, 0);
+    raise_if_signaled(L);
+    lua_pushboolean(L, got == 1 && reply == 'y' ? 1 : 0);
+    return 1;
+}
+
 int Host::l_judge(lua_State* L) {
     Host& host = of(L);
     constexpr std::size_t kMaxLine = std::size_t{64} << 10;
@@ -728,6 +788,7 @@ int Host::l_spawn(lua_State* L) {
             host.is_child_ = true;
             host.spawned_.clear();
             host.config_.judge.reset();
+            host.config_.permission_channel.reset();
             host.judge_owed_ = 0;
             host.deadline_ = 0;
             ++host.tries_;
@@ -945,6 +1006,13 @@ void Host::open(lua_State* L) {
     std::error_code ec;
     set_text(L, "cwd", std::filesystem::current_path(ec).string());
     set_flag(L, "interactive", config_.interactive);
+    if (config_.permission_channel.valid()) {
+        lua_pushcfunction(L, l_file_permission, "file_permission");
+        lua_setfield(L, -2, "file_permission");
+        if (!config_.permission_resume.empty()) {
+            set_text(L, "permission_resume", config_.permission_resume);
+        }
+    }
     set_flag(L, "quiet", config_.quiet);
     set_flag(L, "sandboxed", sandboxed_);
     set_text(L, "default_loop", config_.default_loop);

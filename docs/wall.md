@@ -25,6 +25,13 @@ that directory named: `--ro ~/.pyenv`, say. A `PATH` entry, trust root or git fi
 or under a `--rw` path is inside already and gets no rule of its own, so the model cannot later put a link under
 a name the wall would open again.
 
+At the conversation prompt, if a file tool is denied access outside the wall's grants, hx asks whether to
+grant that path and resume. Only `y` (or `Y`) approves. A yes saves the conversation, including the denied
+tool result, and starts a new worker with that grant and any earlier grants. Existing files are granted
+individually; a write to a new file grants its nearest existing directory. The model continues from the
+saved result; hx doesn't replay the tool call. A no leaves the wall unchanged. This doesn't apply to one-shot
+or judged runs, shell output, or ordinary file permissions inside the wall.
+
 Git reads your name, aliases and ignore rules inside: `~/.gitconfig`, and `config`, `ignore` and `attributes` in
 `$XDG_CONFIG_HOME/git` (`~/.config/git` by default). Nothing else in that directory opens, so the tokens
 `git credential-store` keeps in `credentials` beside them stay outside. A token written into the configuration

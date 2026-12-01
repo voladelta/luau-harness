@@ -218,11 +218,16 @@ end
 
 local is_view: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 
+local private_host_keys = { file_permission = true, permission_resume = true }
+
 local function read_only(name: string, real: { [any]: any }, own: { [string]: any }?): any
 	local view = {}
 	is_view[view] = true
 	setmetatable(view, table.freeze({
 		__index = function(_, key: any): any
+			if name == "host" and private_host_keys[key] then
+				return nil
+			end
 			local mine = if own and type(key) == "string" then own[key] else nil
 			if mine ~= nil then
 				return mine
@@ -235,7 +240,9 @@ local function read_only(name: string, real: { [any]: any }, own: { [string]: an
 		__iter = function()
 			local key = nil
 			return function(): (any, any)
-				key = next(real, key)
+				repeat
+					key = next(real, key)
+				until name ~= "host" or not private_host_keys[key]
 				if key == nil then
 					return nil, nil
 				end
@@ -1658,6 +1665,9 @@ function M.system_prompt(): string
 					.. "needs is denied, name the path it needs, which the user can open by starting hx with --ro PATH."
 				or "- Nothing confines you in this session: you act with the user's full access to this machine. Stay "
 					.. "inside this project directory unless the task says otherwise.")
+			.. (if host.file_permission
+				then "\n- When hx tells you the user approved a new path after a denial, continue the task with that grant."
+				else "")
 			.. "\n- Do the task you were given, as its instructions say. When it is unclear, or doing it would take "
 			.. "a step it did not ask for, stop and ask: end your reply with the question."
 			.. "\n- Reading, searching and running the project's own checks need no permission. Before a step that "
@@ -1742,7 +1752,12 @@ end
 local Conversation = {}
 Conversation.__index = Conversation
 M.Conversation = Conversation
-type ConversationFields = { steps: { Step }, model: string?, on_answer: ((Conversation) -> ())? }
+type ConversationFields = {
+	steps: { Step },
+	model: string?,
+	on_answer: ((Conversation) -> ())?,
+	permission: ((boolean) -> boolean?)?,
+}
 type Conversation = typeof(setmetatable({} :: ConversationFields, Conversation))
 type State = "idle" | "ready" | "owing"
 
@@ -2136,12 +2151,19 @@ local function turn(system: string, talk: Conversation)
 		local calls = talk:reply(reply.steps)
 		if #calls > 0 then
 			show_text(reply)
+			local permission = talk.permission
+			if permission then
+				permission(false)
+			end
 			talk:answer(function(call)
 				if cut_off then
 					return "error: this call was cut off by the output limit and did not run. Send it again, smaller.", true
 				end
 				return run_tool(call)
 			end)
+			if permission and permission(true) then
+				return
+			end
 			local worst, due = live.repeats.worst, nil
 			for i, at in M.repeat_reminders do
 				if worst and worst.count >= at and at > reminded then
@@ -2197,13 +2219,14 @@ end
 local started_at, started_ns = host.wall_time()
 local log_path = (".hx/log/%s-t%dn%09dx%s.json"):format(os.date("%Y%m%d-%H%M%S", started_at), started_at, started_ns,
 	(host.env("TMPDIR") :: string? or ""):match("([%w]+)/*$") or "0")
-local function save(system: string, steps: { Step }, path: string)
-	if not (live.agent and live.agent.copy) and host.list(".hx") then
+local function save(system: string, steps: { Step }, path: string, force: boolean?): (boolean?, string?)
+	if not (live.agent and live.agent.copy) and (force or host.list(".hx")) then
 		if not host.read(".hx/log/.gitignore") then
 			host.write(".hx/log/.gitignore", "*\n")
 		end
-		host.write(path, json.encode({ system = system, steps = steps }))
+		return host.write(path, json.encode({ system = system, steps = steps }))
 	end
+	return nil
 end
 
 local sub_logs: { [Conversation]: string } = {}
@@ -2921,7 +2944,7 @@ function M.resume_log(named: string): string
 	return ".hx/log/" .. newest
 end
 
-function M.resumed(talk: Conversation, named: string)
+function M.resumed(talk: Conversation, named: string): string?
 	local path = M.resume_log(named)
 	local ok, saved = pcall(json.decode, or_raise(host.read(path)))
 	if not ok or type(saved) ~= "table" or type(saved.steps) ~= "table" then
@@ -2934,6 +2957,7 @@ function M.resumed(talk: Conversation, named: string)
 	end
 	talk:abandon("the session ended before this call was answered")
 	progress(("hx: going on from %s, %d steps"):format(path, #talk.steps))
+	return if type(saved.system) == "string" then saved.system else nil
 end
 
 local function lead_turn(system: string, talk: Conversation, task: string)
@@ -2963,7 +2987,10 @@ function M.main(): number
 	end
 	local task = table.concat(host.args, " ")
 	if host.resume then
-		M.resumed(talk, host.resume)
+		local saved_system = M.resumed(talk, host.resume)
+		if host.permission_resume and saved_system then
+			system = saved_system
+		end
 	end
 
 	if not host.interactive then
@@ -2986,8 +3013,50 @@ function M.main(): number
 		return 0
 	end
 
+	local restarting = false
+	if host.file_permission and not host.judged then
+		talk.permission = function(answered: boolean): boolean?
+			if not answered then
+				host.file_permission("watch")
+			elseif host.file_permission("ask", log_path) then
+				local saved, why = save(system, talk.steps, log_path, true)
+				if not saved then
+					host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
+				else
+					restarting = host.file_permission("commit") == true
+				end
+			end
+			return restarting
+		end
+	end
+	local function run_turn(fn: (...any) -> (), ...: any)
+		local ok, err = host.try(fn, system, talk, ...)
+		if not ok then
+			if err == "terminated" then
+				save(system, talk.steps, log_path)
+				host.log(PASTE_OFF)
+				error(err, 0)
+			end
+			if err == "interrupted" then
+				talk:abandon("interrupted by the user")
+				host.log("[interrupted]")
+			else
+				talk:abandon("the turn failed: " .. tostring(err))
+				host.log(M.printable("[the turn failed: " .. tostring(err) .. "]"))
+			end
+		end
+		if not restarting then
+			save(system, talk.steps, log_path)
+		end
+	end
+
 	progress(("hx: %s in %s. Ctrl-C stops a turn, Ctrl-D leaves."):format(M.model, host.cwd))
-	while true do
+	if host.permission_resume and talk:state() == "ready" then
+		talk:say("hx restarted with the access the user approved: " .. host.permission_resume
+			.. ". The denied call was not replayed. Continue the task.")
+		run_turn(M.turn)
+	end
+	while not restarting do
 		local prompt = PASTE_ON .. "> "
 		local read_ok, line = host.try(M.read_message, function()
 			local text = host.input(prompt)
@@ -3002,26 +3071,13 @@ function M.main(): number
 			break
 		end
 		if not line:match("^%s*$") then
-			local ok, err = host.try(lead_turn, system, talk, line)
-			if not ok then
-				if err == "terminated" then
-					save(system, talk.steps, log_path)
-					host.log(PASTE_OFF)
-					error(err, 0)
-				end
-				if err == "interrupted" then
-					talk:abandon("interrupted by the user")
-					host.log("[interrupted]")
-				else
-					talk:abandon("the turn failed: " .. tostring(err))
-					host.log(M.printable("[the turn failed: " .. tostring(err) .. "]"))
-				end
-			end
-			save(system, talk.steps, log_path)
+			run_turn(lead_turn, line)
 		end
 	end
 	host.log(PASTE_OFF)
-	report()
+	if not restarting then
+		report()
+	end
 	return 0
 end
 
