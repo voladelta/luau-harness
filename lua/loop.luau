@@ -3018,26 +3018,6 @@ function M.main(): number
 		end
 	end
 
-	if not host.interactive then
-		if task == "" then
-			local lines = {}
-			for line in host.input do
-				table.insert(lines, line)
-			end
-			task = table.concat(lines, "\n")
-		end
-		if task:match("^%s*$") then
-			error('no task: give it as arguments, as in hx "fix the tests", or on stdin', 0)
-		end
-		local ok, err = host.try(lead_turn, system, talk, task)
-		save(system, talk.steps, log_path)
-		report()
-		if not ok then
-			error(err, 0)
-		end
-		return 0
-	end
-
 	local restarting = false
 	if host.file_permission and not host.judged then
 		talk.permission = function(answered: boolean): boolean?
@@ -3053,6 +3033,36 @@ function M.main(): number
 			end
 			return restarting
 		end
+	end
+
+	if not host.interactive then
+		local ok, err
+		if host.permission_resume and talk:state() == "ready" then
+			talk:say("hx restarted with the access the user approved: " .. host.permission_resume
+				.. ". The denied call was not replayed. Continue the task.")
+			ok, err = host.try(M.turn, system, talk)
+		else
+			if task == "" then
+				local lines = {}
+				for line in host.input do
+					table.insert(lines, line)
+				end
+				task = table.concat(lines, "\n")
+			end
+			if task:match("^%s*$") then
+				error('no task: give it as arguments, as in hx "fix the tests", or on stdin', 0)
+			end
+			ok, err = host.try(lead_turn, system, talk, task)
+		end
+		if not restarting then
+			talk.replies = nil
+			save(system, talk.steps, log_path)
+			report()
+		end
+		if not ok then
+			error(err, 0)
+		end
+		return 0
 	end
 	local function run_turn(fn: (...any) -> (), ...: any)
 		local ok, err = host.try(fn, system, talk, ...)

@@ -59,9 +59,10 @@ hx --rpi [options] TASK...            the agent as the lead of agents (see "Agen
   needs beyond its programs, such as `~/.rustup`, needs `--ro PATH` or `--rw PATH`. Variables that look like
   secrets are taken out of the environment of commands; `--keep-env NAME` keeps one. The network is open.
   `--no-sandbox` takes the wall away: do not pass it unless the user asked.
-- At the conversation prompt, hx can ask for a path after a file tool is denied by the wall. A yes grants
-  that path to a fresh worker and resumes the exact saved turn, including the denial; a no carries on as
-  before. It does not replay calls, ask for shell errors, or prompt in a one-shot or judged run.
+- When stdin is a terminal (unless `--no-input` or `--judge` is set), hx can ask for a path after a file tool is
+  denied by the wall. A yes grants that path to a fresh worker and resumes the exact saved turn, including the
+  denial; a no carries on as before. It does not replay calls, ask for shell errors, or prompt in non-terminal,
+  `--no-input`, or judged runs.
 - `--resume LOG` goes on from a conversation saved in `.hx/log/` (a project with `.hx/` saves each one), and
   `--resume last` from the newest. `--endpoint NAME=URL` adds an endpoint an extension reaches with
   `host.post(NAME, body)`; its key comes from `NAME_API_KEY` and never reaches Luau.
