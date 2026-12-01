@@ -88,7 +88,7 @@ stderr, so `hx "..." > answer.txt` captures the answer. Every option, variable a
 - hx is written for Gemini. The model endpoint is fixed at start and must speak Gemini's Interactions API, with
   the key in an `x-goog-api-key` header; `tests/request_test.luau` checks the requests. The model can change for
   a turn, a sub-agent's say, when its conversation names another: every model is asked through the one endpoint
-  with the one key. `gemini-4-neon` is the default; `tests/live_test.py` runs against the live API.
+  with the one key. `gemini-4-hydrogen` is the default; `tests/live_test.py` runs against the live API.
 - Agents share one project directory unless a task asks for a copy. Nothing keeps two agents in the project from
   writing the same file or from building in the same directory at once but the lead's plan; one given
   `copy = true` works alone and hands back a patch.
