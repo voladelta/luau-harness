@@ -361,7 +361,15 @@ int l_walk(lua_State* L) {
     const std::filesystem::path base(root);
     using Options = std::filesystem::directory_options;
     std::filesystem::recursive_directory_iterator it(base, Options::skip_permission_denied, ec);
-    for (const std::filesystem::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+    const std::filesystem::recursive_directory_iterator end;
+    if (!ec && it == end) {
+        std::error_code root_error;
+        const std::filesystem::directory_iterator root_check(base, root_error);
+        if (Host::file_denied(L, root, Access::Read, root_error.value())) {
+            return fail(L, fmt::format("{}: {}", root, root_error.message()));
+        }
+    }
+    for (; !ec && it != end; it.increment(ec)) {
         Host::check_deadline(L);
         std::error_code type_ec;
         const bool dir = it->is_directory(type_ec) && !it->is_symlink(type_ec);

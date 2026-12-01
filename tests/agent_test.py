@@ -1507,6 +1507,22 @@ end
         self.assertEqual(self.tool_results()[-1], "A")
         self.assertFalse(os.path.exists(spill))
 
+    def test_repl_walk_prompts_for_denied_root(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "note.txt"), "w") as f:
+            f.write("original")
+        code = f"local paths, err = host.walk({json.dumps(outside)}); return paths or err"
+        self.model.script = [call("lua", {"code": code}, "denied"), call("lua", {"code": code}, "retry"), say("done")]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"walk outside\n")
+            expect(f'grant --ro "{outside}"'.encode())
+            os.write(master, b"y\n")
+            finish()
+        denied, allowed = self.tool_results()
+        self.assertIn("Permission denied", denied)
+        self.assertIn("note.txt", allowed)
+
     def test_missing_ro_and_rw_fail_as_usage_errors(self):
         for flag in ("--ro", "--rw"):
             missing = os.path.join(self.root, "missing")

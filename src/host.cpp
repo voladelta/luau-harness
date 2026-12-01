@@ -597,10 +597,10 @@ int Host::l_write(lua_State* L) {
     return write_file_lua(L, of(L).deadline_);
 }
 
-void Host::file_denied(lua_State* L, std::string_view path, Access access, int error) {
+bool Host::file_denied(lua_State* L, std::string_view path, Access access, int error) {
     Host& host = of(L);
     if (!host.watch_denials_ || host.is_child_ || !host.file_denial_.empty() || (error != EACCES && error != EPERM)) {
-        return;
+        return false;
     }
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -609,15 +609,16 @@ void Host::file_denied(lua_State* L, std::string_view path, Access access, int e
         target = fs::weakly_canonical(target, ec);
     }
     if (ec || allows_file(host.config_.file_grants, target, access)) {
-        return;
+        return false;
     }
     while (!fs::exists(target, ec)) {
         if (access == Access::Read || ec || target == target.root_path() || target.empty()) {
-            return;
+            return false;
         }
         target = target.parent_path();
     }
     host.file_denial_ = (access == Access::Write ? "w" : "r") + target.native();
+    return true;
 }
 
 int Host::l_file_permission(lua_State* L) {

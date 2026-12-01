@@ -62,7 +62,7 @@ class Host {
 
     void open(lua_State* L);
     static void check_deadline(lua_State* L);
-    static void file_denied(lua_State* L, std::string_view path, Access access, int error);
+    static bool file_denied(lua_State* L, std::string_view path, Access access, int error);
 
   private:
     struct CurlDeleter {
