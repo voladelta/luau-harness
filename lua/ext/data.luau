@@ -30,6 +30,10 @@ local function make_extractor(fname: string, key: any, optional: boolean?): (any
 	error(("data.%s: argument 2 (key) must be a string or function, not %s"):format(fname, type(key)), 0)
 end
 
+local function is_missing(value: any): boolean
+	return value == nil or value == json.null
+end
+
 local function is_record(value: any): boolean
 	if type(value) ~= "table" then
 		return false
@@ -62,7 +66,7 @@ end
 local summary_mt = {
 	__tostring = function(self: any): string
 		local count: number = self.count
-		local columns: { { name: string, non_empty: number, types: { string } } } = self.columns
+		local columns: { { name: string | number, non_empty: number, types: { string } } } = self.columns
 		local sample: { any } = self.sample
 		if count == 0 then
 			return "0 rows"
@@ -74,7 +78,8 @@ local summary_mt = {
 				#columns, #columns == 1 and "column" or "columns"))
 			for _, col in columns do
 				local kinds = if #col.types > 0 then table.concat(col.types, "|") else "empty"
-				table.insert(lines, ("  %s: %s (%d/%d)"):format(col.name, kinds, col.non_empty, count))
+				local label = if type(col.name) == "number" then ("[%d]"):format(col.name) else col.name
+				table.insert(lines, ("  %s: %s (%d/%d)"):format(label, kinds, col.non_empty, count))
 			end
 		else
 			table.insert(lines, ("%d %s"):format(count, count == 1 and "item" or "items"))
@@ -103,6 +108,8 @@ function M.summary(rows: { any }, n: number?): any
 
 	local col_map: { [string]: { non_empty: number, types: { [string]: boolean } } } = {}
 	local col_names: { string } = {}
+	local pos_map: { [number]: { non_empty: number, types: { [string]: boolean } } } = {}
+	local max_pos = 0
 	for i = 1, #rows do
 		local row = rows[i]
 		if is_record(row) then
@@ -114,25 +121,54 @@ function M.summary(rows: { any }, n: number?): any
 						col_map[k] = info
 						table.insert(col_names, k)
 					end
-					if v ~= nil and v ~= "" then
+					if not is_missing(v) and v ~= "" then
 						info.non_empty += 1
 						info.types[type(v)] = true
 					end
+				end
+			end
+		elseif type(row) == "table" then
+			local len = #row
+			if len > max_pos then
+				max_pos = len
+			end
+			for j = 1, len do
+				local info = pos_map[j]
+				if not info then
+					info = { non_empty = 0, types = {} }
+					pos_map[j] = info
+				end
+				local v = row[j]
+				if not is_missing(v) and v ~= "" then
+					info.non_empty += 1
+					info.types[type(v)] = true
 				end
 			end
 		end
 	end
 	table.sort(col_names)
 
-	local columns: { { name: string, non_empty: number, types: { string } } } = {}
-	for _, name in col_names do
-		local info = col_map[name]
-		local kinds: { string } = {}
-		for t in info.types do
-			table.insert(kinds, t)
+	local columns: { { name: string | number, non_empty: number, types: { string } } } = {}
+	if #col_names > 0 then
+		for _, name in col_names do
+			local info = col_map[name]
+			local kinds: { string } = {}
+			for t in info.types do
+				table.insert(kinds, t)
+			end
+			table.sort(kinds)
+			table.insert(columns, { name = name, non_empty = info.non_empty, types = kinds })
 		end
-		table.sort(kinds)
-		table.insert(columns, { name = name, non_empty = info.non_empty, types = kinds })
+	elseif max_pos > 0 then
+		for j = 1, max_pos do
+			local info = pos_map[j] or { non_empty = 0, types = {} }
+			local kinds: { string } = {}
+			for t in info.types do
+				table.insert(kinds, t)
+			end
+			table.sort(kinds)
+			table.insert(columns, { name = j, non_empty = info.non_empty, types = kinds })
+		end
 	end
 
 	return setmetatable({
@@ -179,18 +215,20 @@ end
 function M.map(rows: { any }, fn: any): { any }
 	check("map", rows, 1, "rows", "table")
 	local ftype = type(fn)
-	if ftype ~= "function" and ftype ~= "string" and ftype ~= "table" then
-		error(("data.map: argument 2 (fn) must be a function, string or table, not %s"):format(ftype), 0)
+	if ftype ~= "function" and ftype ~= "string" and ftype ~= "number" and ftype ~= "table" then
+		error(("data.map: argument 2 (fn) must be a function, string, number or table, not %s"):format(ftype), 0)
 	end
 	local out: { any } = {}
 	if ftype == "function" then
 		for i = 1, #rows do
-			out[i] = fn(rows[i], i)
+			local v = fn(rows[i], i)
+			out[i] = if v == nil then json.null else v
 		end
-	elseif ftype == "string" then
+	elseif ftype == "string" or ftype == "number" then
 		for i = 1, #rows do
 			local row = rows[i]
-			out[i] = if type(row) == "table" then row[fn] else nil
+			local v = if type(row) == "table" then row[fn] else nil
+			out[i] = if v == nil then json.null else v
 		end
 	else
 		for i = 1, #rows do
@@ -224,7 +262,7 @@ function M.group_by(rows: { any }, key: any): { [any]: { any } }
 	for i = 1, #rows do
 		local row = rows[i]
 		local k = extract(row, i)
-		if k ~= nil then
+		if not is_missing(k) then
 			local bucket = groups[k]
 			if not bucket then
 				bucket = {}
@@ -242,7 +280,7 @@ function M.count_by(rows: { any }, key: any?): { [any]: number }
 	local counts: { [any]: number } = {}
 	for i = 1, #rows do
 		local k = extract(rows[i], i)
-		if k ~= nil then
+		if not is_missing(k) then
 			counts[k] = (counts[k] or 0) + 1
 		end
 	end
@@ -271,7 +309,8 @@ function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
 	local decorated: { { row: any, key: any, index: number } } = {}
 	for i = 1, #rows do
 		local row = rows[i]
-		decorated[i] = { row = row, key = extract(row, i), index = i }
+		local k = extract(row, i)
+		decorated[i] = { row = row, key = if is_missing(k) then nil else k, index = i }
 	end
 	table.sort(decorated, function(a, b)
 		if a.key == b.key then
@@ -304,7 +343,7 @@ function M.unique(rows: { any }, key: any?): { any }
 	for i = 1, #rows do
 		local row = rows[i]
 		local k = extract(row, i)
-		if k == nil then
+		if is_missing(k) then
 			if not seen_nil then
 				seen_nil = true
 				table.insert(out, row)
