@@ -1525,6 +1525,63 @@ end
         self.assertIn("Permission denied", denied)
         self.assertIn("note.txt", allowed)
 
+    def test_repl_restart_keeps_reply_budget(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        output = os.path.join(outside, "output.txt")
+        self.overlay("M.max_replies = 2")
+        self.model.script = [
+            call("lua", {"code": f"return write({json.dumps(output)}, 'new')"}, "denied"),
+            call("lua", {"code": "return 'second'"}, "second"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"do work\n")
+            expect(f'grant --rw "{outside}"'.encode())
+            os.write(master, b"y\n")
+            expect(b"stopped after 2 model replies without a final answer")
+            finish()
+        self.assertEqual(len(self.model.requests), 3)
+
+    def test_repl_restart_sweeps_abandoned_copies_and_keeps_patches(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        output = os.path.join(outside, "output.txt")
+        prep = (
+            'local patch = host.copies .. "/done-1.patch"; '
+            'local abandoned = host.copies .. "/abandoned/file.txt"; '
+            'assert(host.write(patch, "diff --git a/x b/x\\n")); '
+            'assert(host.write(abandoned, "scratch")); '
+            'local _, parent_err = host.write(host.copies .. "/../escape", "x"); '
+            'return { patch = patch, abandoned = host.copies .. "/abandoned", parent_err = parent_err }'
+        )
+        self.model.script = [
+            call("lua", {"code": prep}, "prep"),
+            call("lua", {"code": f"return write({json.dumps(output)}, 'new')"}, "denied"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"work with copies\n")
+            expect(f'grant --rw "{outside}"'.encode())
+            info = json.loads(self.tool_results()[0])
+            self.assertIn("Permission denied", info["parent_err"])
+            self.assertTrue(os.path.isdir(info["abandoned"]))
+
+            def answer(_):
+                if len(self.model.requests) == 3:
+                    code = (
+                        f'return {{ patch = assert(host.read({json.dumps(info["patch"])})), '
+                        f'abandoned = host.stat({json.dumps(info["abandoned"])}) ~= nil }}'
+                    )
+                    return call("lua", {"code": code}, "check")
+
+            self.model.answer = answer
+            os.write(master, b"y\n")
+            finish()
+        checked = json.loads(self.tool_results()[-1])
+        self.assertEqual(checked["patch"], "diff --git a/x b/x\n")
+        self.assertFalse(checked["abandoned"])
+
     def test_missing_ro_and_rw_fail_as_usage_errors(self):
         for flag in ("--ro", "--rw"):
             missing = os.path.join(self.root, "missing")

@@ -60,6 +60,7 @@ local live: {
 	printed: { string }?,
 	agent: { name: string, run: number, copy: boolean }?,
 	seen: { [string]: string },
+	replies: number,
 	wrote: { string },
 	shared_since: number?,
 	images: { Part }?,
@@ -74,6 +75,7 @@ local live: {
 	printed = nil,
 	agent = nil,
 	seen = {},
+	replies = 0,
 	wrote = {},
 	shared_since = nil,
 	images = nil,
@@ -2146,7 +2148,14 @@ local function turn(system: string, talk: Conversation)
 	local max_replies = M.max_replies
 	local retries = M.finish_retries
 	local before_finish = if live.turns == 1 and not live.agent then M.before_finish else nil
-	for count = 1, max_replies do
+	local spent = if not live.agent then live.replies else 0
+	if not live.agent then
+		live.replies = 0
+	end
+	for count = spent + 1, max_replies do
+		if not live.agent then
+			live.replies = count
+		end
 		local reply = ask(system, talk)
 		local cut_off = reply.status == "incomplete"
 		local calls = talk:reply(reply.steps)
@@ -2197,6 +2206,9 @@ local function turn(system: string, talk: Conversation)
 					if feedback == "" then "an empty string" else "a " .. type(feedback)), 0)
 			end
 			if feedback == nil then
+				if not live.agent then
+					live.replies = 0
+				end
 				show_text(reply)
 				return
 			end
@@ -2206,6 +2218,9 @@ local function turn(system: string, talk: Conversation)
 			retries -= 1
 			talk:say(M.finish_feedback:format(feedback))
 		end
+	end
+	if not live.agent then
+		live.replies = 0
 	end
 	talk:say(("You have used all %d replies this task allows. Do not call any more tools. Write your final "
 		.. "report now: what you changed, what you checked, what is left."):format(max_replies))
@@ -2225,7 +2240,12 @@ local function save(system: string, steps: { Step }, path: string, force: boolea
 		if not host.read(".hx/log/.gitignore") then
 			host.write(".hx/log/.gitignore", "*\n")
 		end
-		return host.write(path, json.encode({ system = system, steps = steps, seen = if force then live.seen else nil }))
+		return host.write(path, json.encode({
+			system = system,
+			steps = steps,
+			seen = if force then live.seen else nil,
+			replies = if force then live.replies else nil,
+		}))
 	end
 	return nil
 end
@@ -2958,6 +2978,11 @@ function M.resumed(talk: Conversation, named: string): string?
 				live.seen[path] = revision
 			end
 		end
+	end
+	if host.permission_resume and type(saved.replies) == "number" and saved.replies >= 0
+		and math.floor(saved.replies) == saved.replies
+	then
+		live.replies = saved.replies
 	end
 	local problem = talk:problem()
 	if problem then
