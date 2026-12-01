@@ -1198,6 +1198,31 @@ M.functions = {
 
 local at_work: (writers_only: boolean?) -> { string }
 
+if host.file_permission and not host.judged then
+	table.insert(M.functions, {
+		name = "ask_access",
+		lead = true,
+		usage = 'ask_access(path, mode?) -> text: asks the user to grant read ("ro", default) or write ("rw") '
+			.. "access to a path outside the wall and restart hx with it. Call this only after a command or tool "
+			.. "fails with Permission denied on a path the task needs.",
+		run = function(path: any, mode: any)
+			if type(path) ~= "string" or path == "" then
+				error('ask_access(path, mode?): path is a non-empty string', 0)
+			end
+			local access = if mode == nil then "ro" else mode
+			if access ~= "ro" and access ~= "rw" then
+				error('ask_access(path, mode?): mode must be "ro" or "rw"', 0)
+			end
+			local ok, detail = host.file_permission("request", path, access)
+			if not ok then
+				return "cannot request access: " .. tostring(detail)
+			end
+			return ("requested --%s %s; the user will be prompted after this call. If approved, hx restarts with "
+				.. "that grant; otherwise the request was declined."):format(access, tostring(detail))
+		end,
+	})
+end
+
 if host.judged then
 	table.insert(M.functions, {
 		name = "submit",
@@ -1662,8 +1687,12 @@ function M.system_prompt(): string
 				and "- The kernel confines you: you can write inside this project directory and $TMPDIR, and read "
 					.. "those plus the system directories and the programs on PATH. \"Permission denied\" anywhere "
 					.. "else is that wall. Do not refuse in advance: try what the task needs, and only when the wall "
-					.. "denies it, say so and stop rather than looking for a way around it. When a program the task "
-					.. "needs is denied, name the path it needs, which the user can open by starting hx with --ro PATH."
+					.. "denies it, "
+					.. (if host.file_permission and not host.judged
+						then 'call ask_access(path, "ro" or "rw") to ask the user to grant it; if declined, say so '
+							.. "and stop rather than looking for a way around it."
+						else "say so and stop rather than looking for a way around it. When a program the task "
+							.. "needs is denied, name the path it needs, which the user can open by starting hx with --ro PATH.")
 				or "- Nothing confines you in this session: you act with the user's full access to this machine. Stay "
 					.. "inside this project directory unless the task says otherwise.")
 			.. (if host.file_permission
