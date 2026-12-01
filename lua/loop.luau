@@ -60,7 +60,6 @@ local live: {
 	printed: { string }?,
 	agent: { name: string, run: number, copy: boolean }?,
 	seen: { [string]: string },
-	replies: number,
 	wrote: { string },
 	shared_since: number?,
 	images: { Part }?,
@@ -75,7 +74,6 @@ local live: {
 	printed = nil,
 	agent = nil,
 	seen = {},
-	replies = 0,
 	wrote = {},
 	shared_since = nil,
 	images = nil,
@@ -1760,6 +1758,7 @@ type ConversationFields = {
 	model: string?,
 	on_answer: ((Conversation) -> ())?,
 	permission: ((boolean) -> boolean?)?,
+	replies: number?,
 }
 type Conversation = typeof(setmetatable({} :: ConversationFields, Conversation))
 type State = "idle" | "ready" | "owing"
@@ -2148,14 +2147,10 @@ local function turn(system: string, talk: Conversation)
 	local max_replies = M.max_replies
 	local retries = M.finish_retries
 	local before_finish = if live.turns == 1 and not live.agent then M.before_finish else nil
-	local spent = if not live.agent then live.replies else 0
-	if not live.agent then
-		live.replies = 0
-	end
+	local spent = talk.replies or 0
+	talk.replies = nil
 	for count = spent + 1, max_replies do
-		if not live.agent then
-			live.replies = count
-		end
+		talk.replies = count
 		local reply = ask(system, talk)
 		local cut_off = reply.status == "incomplete"
 		local calls = talk:reply(reply.steps)
@@ -2206,9 +2201,7 @@ local function turn(system: string, talk: Conversation)
 					if feedback == "" then "an empty string" else "a " .. type(feedback)), 0)
 			end
 			if feedback == nil then
-				if not live.agent then
-					live.replies = 0
-				end
+				talk.replies = nil
 				show_text(reply)
 				return
 			end
@@ -2219,9 +2212,7 @@ local function turn(system: string, talk: Conversation)
 			talk:say(M.finish_feedback:format(feedback))
 		end
 	end
-	if not live.agent then
-		live.replies = 0
-	end
+	talk.replies = nil
 	talk:say(("You have used all %d replies this task allows. Do not call any more tools. Write your final "
 		.. "report now: what you changed, what you checked, what is left."):format(max_replies))
 	local reply = ask(system, talk)
@@ -2235,7 +2226,7 @@ end
 local started_at, started_ns = host.wall_time()
 local log_path = (".hx/log/%s-t%dn%09dx%s.json"):format(os.date("%Y%m%d-%H%M%S", started_at), started_at, started_ns,
 	(host.env("TMPDIR") :: string? or ""):match("([%w]+)/*$") or "0")
-local function save(system: string, steps: { Step }, path: string, force: boolean?): (boolean?, string?)
+local function save(system: string, steps: { Step }, path: string, force: boolean?, replies: number?): (boolean?, string?)
 	if not (live.agent and live.agent.copy) and (force or host.list(".hx")) then
 		if not host.read(".hx/log/.gitignore") then
 			host.write(".hx/log/.gitignore", "*\n")
@@ -2244,7 +2235,7 @@ local function save(system: string, steps: { Step }, path: string, force: boolea
 			system = system,
 			steps = steps,
 			seen = if force then live.seen else nil,
-			replies = if force then live.replies else nil,
+			replies = if force then replies else nil,
 		}))
 	end
 	return nil
@@ -2982,7 +2973,7 @@ function M.resumed(talk: Conversation, named: string): string?
 	if host.permission_resume and type(saved.replies) == "number" and saved.replies >= 0
 		and math.floor(saved.replies) == saved.replies
 	then
-		live.replies = saved.replies
+		talk.replies = saved.replies
 	end
 	local problem = talk:problem()
 	if problem then
@@ -3003,6 +2994,7 @@ local function lead_turn(system: string, talk: Conversation, task: string)
 	if context and context ~= "" then
 		talk:say(context)
 	end
+	talk.replies = nil
 	M.turn(system, talk)
 end
 
@@ -3052,7 +3044,7 @@ function M.main(): number
 			if not answered then
 				host.file_permission("watch")
 			elseif host.file_permission("ask", log_path) then
-				local saved, why = save(system, talk.steps, log_path, true)
+				local saved, why = save(system, talk.steps, log_path, true, talk.replies)
 				if not saved then
 					host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
 				else
@@ -3079,6 +3071,7 @@ function M.main(): number
 			end
 		end
 		if not restarting then
+			talk.replies = nil
 			save(system, talk.steps, log_path)
 		end
 	end
