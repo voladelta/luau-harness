@@ -391,6 +391,38 @@ end
 
 local load_cache: { [string]: { revision: string, parser: any, value: any } } = {}
 
+local function file_revision(path: string): string?
+	local pending = ext("path").join(host.cwd or "/", path):split("/")
+	local resolved, hops = "", 0
+	while #pending > 0 do
+		local part = table.remove(pending, 1) :: string
+		if part == ".." then
+			resolved = resolved:match("^(.*)/[^/]*$") or ""
+		elseif part ~= "" and part ~= "." then
+			local stat = host.stat(resolved .. "/" .. part)
+			if stat and stat.type == "link" and stat.target then
+				if hops >= 40 then
+					return nil
+				end
+				hops += 1
+				local target = stat.target:split("/")
+				if stat.target:sub(1, 1) == "/" then
+					resolved = ""
+				end
+				pending = table.move(pending, 1, #pending, #target + 1, target)
+			else
+				resolved ..= "/" .. part
+			end
+		end
+	end
+	local whole = if resolved == "" then "/" else resolved
+	local stat = host.stat(whole)
+	if stat and stat.type == "file" and stat.revision then
+		return whole .. "\0" .. stat.revision
+	end
+	return nil
+end
+
 local function parse_jsonl(text: string): { any }
 	local out: { any } = {}
 	local line_no = 0
@@ -411,10 +443,10 @@ end
 function M.load(path: string, parser: ((string) -> any)?): any
 	check("load", path, 1, "path", "string")
 	check("load", parser, 2, "parser", "function", true)
-	local stat = host.stat(path)
-	if stat and stat.revision then
+	local before = file_revision(path)
+	if before then
 		local cached = load_cache[path]
-		if cached and cached.revision == stat.revision and cached.parser == parser then
+		if cached and cached.revision == before and cached.parser == parser then
 			return cached.value
 		end
 	end
@@ -443,9 +475,11 @@ function M.load(path: string, parser: ((string) -> any)?): any
 			error(("data.load: unknown extension for %q; pass a parser function"):format(path), 0)
 		end
 	end
-	local after = host.stat(path)
-	if after and after.revision then
-		load_cache[path] = { revision = after.revision, parser = parser, value = value }
+	local after = file_revision(path)
+	if before and after and before == after then
+		load_cache[path] = { revision = after, parser = parser, value = value }
+	else
+		load_cache[path] = nil
 	end
 	return value
 end

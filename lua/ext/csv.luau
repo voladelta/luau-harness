@@ -278,6 +278,38 @@ end
 
 local load_cache: { [string]: { revision: string, rows: { any }, headers: { string }? } } = {}
 
+local function file_revision(path: string): string?
+	local pending = ext("path").join(host.cwd or "/", path):split("/")
+	local resolved, hops = "", 0
+	while #pending > 0 do
+		local part = table.remove(pending, 1) :: string
+		if part == ".." then
+			resolved = resolved:match("^(.*)/[^/]*$") or ""
+		elseif part ~= "" and part ~= "." then
+			local stat = host.stat(resolved .. "/" .. part)
+			if stat and stat.type == "link" and stat.target then
+				if hops >= 40 then
+					return nil
+				end
+				hops += 1
+				local target = stat.target:split("/")
+				if stat.target:sub(1, 1) == "/" then
+					resolved = ""
+				end
+				pending = table.move(pending, 1, #pending, #target + 1, target)
+			else
+				resolved ..= "/" .. part
+			end
+		end
+	end
+	local whole = if resolved == "" then "/" else resolved
+	local stat = host.stat(whole)
+	if stat and stat.type == "file" and stat.revision then
+		return whole .. "\0" .. stat.revision
+	end
+	return nil
+end
+
 function M.load(path: string, opts: { headers: boolean?, delimiter: string?, numbers: boolean? }?): ({ any }, { string }?)
 	check("load", path, 1, "path", "string")
 	check("load", opts, 2, "opts", "table", true)
@@ -292,10 +324,10 @@ function M.load(path: string, opts: { headers: boolean?, delimiter: string?, num
 	local use_headers = if options.headers == nil then true else options.headers
 	local use_numbers = options.numbers == true
 	local key = ("%s\0%s\0%s\0%s"):format(path, tostring(use_headers), delimiter, tostring(use_numbers))
-	local stat = host.stat(path)
-	if stat and stat.revision then
+	local before = file_revision(path)
+	if before then
 		local cached = load_cache[key]
-		if cached and cached.revision == stat.revision then
+		if cached and cached.revision == before then
 			return cached.rows, cached.headers
 		end
 	end
@@ -304,9 +336,11 @@ function M.load(path: string, opts: { headers: boolean?, delimiter: string?, num
 		error("csv.load: " .. tostring(err), 0)
 	end
 	local rows, headers = M.parse(text, opts)
-	local after = host.stat(path)
-	if after and after.revision then
-		load_cache[key] = { revision = after.revision, rows = rows, headers = headers }
+	local after = file_revision(path)
+	if before and after and before == after then
+		load_cache[key] = { revision = after, rows = rows, headers = headers }
+	else
+		load_cache[key] = nil
 	end
 	return rows, headers
 end
