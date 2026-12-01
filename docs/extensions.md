@@ -55,8 +55,10 @@ data:
 
 | Call | Returns |
 |---|---|
-| `ext("csv").parse(text, {headers?, delimiter?, numbers?})` | RFC 4180 CSV/TSV parser (strips UTF-8 BOM, handles quotes, escaped `""`, embedded newlines, CRLF). With `headers = true` (default), returns `{records}, header_names`; with `headers = false`, returns an array of arrays. `numbers = true` coerces finite decimal strings to numbers |
+| `ext("csv").load(path, {headers?, delimiter?, numbers?})` | reads and parses a CSV/TSV file, cached by `host.stat(path).revision` so repeated calls are O(1) and any write to the file automatically reloads |
+| `ext("csv").parse(text, {headers?, delimiter?, numbers?})` | RFC 4180 CSV/TSV parser (strips UTF-8 BOM, handles quotes, escaped `""`, embedded newlines, CRLF). With `headers = true` (default), returns `{records}, header_names` and rejects duplicate headers or wider rows; with `headers = false`, returns an array of arrays. `numbers = true` coerces finite decimal strings to numbers |
 | `ext("csv").encode(rows, {headers?, delimiter?})` | formats an array of records or arrays as CSV/TSV, quoting fields as needed; when `headers` is omitted for records, uses the sorted union of keys |
+| `ext("data").load(path, parser?)` | loads and parses `.json`, `.jsonl`/`.ndjson`, `.csv`, `.tsv`, or any file with a custom `parser(text)` function, cached by `host.stat(path).revision` so writes invalidate the cache automatically |
 | `ext("data").summary(rows, n?)` | `{count, columns, sample}` with a compact text form showing row count, per-column types and non-empty counts, and the first `n` (default 3) sample rows |
 | `ext("data").filter(rows, fn_or_match)` | elements matching predicate `fn(row, i)` or exact key-value table `{col = val}` |
 | `ext("data").map(rows, fn_or_keys)` | maps with `fn(row, i)`, plucks a single key string, or projects a list of keys |

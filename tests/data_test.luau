@@ -91,4 +91,34 @@ raises("filter bad pred", "function or table", data.filter, rows, 42)
 raises("map bad fn", "function, string or table", data.map, rows, 42)
 raises("group_by nil key", "string or function", data.group_by, rows, nil)
 
+host.write("items.json", '[{"id":1,"v":"a"}]')
+local j1 = data.load("items.json")
+check("load json", j1[1].v, "a")
+check("load json caches by revision", data.load("items.json"), j1)
+host.sleep(0.01)
+host.write("items.json", '[{"id":1,"v":"b"}]')
+local j2 = data.load("items.json")
+check("load json reloads after write", j2[1].v, "b")
+check("load json returns new table after write", j2 ~= j1, true)
+
+host.write("events.jsonl", '{"n":1}\n\n{"n":2}\n')
+local jl = data.load("events.jsonl")
+check("load jsonl count", #jl, 2)
+check("load jsonl second item", jl[2].n, 2)
+
+host.write("t.csv", "a,b\n1,2\n")
+check("load csv via data.load", data.load("t.csv")[1].b, "2")
+host.write("t.tsv", "a\tb\n3\t4\n")
+check("load tsv via data.load", data.load("t.tsv")[1].b, "4")
+
+host.write("custom.txt", "x=10")
+local custom_parser = function(s: string)
+	return { raw = s }
+end
+local c1 = data.load("custom.txt", custom_parser)
+check("load custom parser", c1.raw, "x=10")
+check("load custom parser caches", data.load("custom.txt", custom_parser), c1)
+raises("load unknown extension without parser", "unknown extension", data.load, "custom.txt")
+raises("load missing file", "data.load:", data.load, "no_such_file.json")
+
 checks.done("data")

@@ -1,4 +1,4 @@
--- table/record ops without dumping raw data: summary(rows, n?), filter(rows, fn_or_match), map(rows, fn_or_keys), reduce(rows, fn, init), group_by(rows, key), count_by(rows, key?), sort_by(rows, key?, desc?), unique(rows, key?), stats(rows, key?)
+-- table/record ops without dumping raw data: load(path, parser?) (cached by file revision; auto-parses json/jsonl/csv/tsv), summary(rows, n?), filter(rows, fn_or_match), map(rows, fn_or_keys), reduce(rows, fn, init), group_by(rows, key), count_by(rows, key?), sort_by(rows, key?, desc?), unique(rows, key?), stats(rows, key?)
 --!strict
 
 local M = {}
@@ -348,6 +348,67 @@ function M.stats(rows: { any }, key: any?): { count: number, sum: number, min: n
 		max = max_v,
 		mean = if count > 0 then sum / count else nil,
 	}
+end
+
+local load_cache: { [string]: { revision: string, parser: any, value: any } } = {}
+
+local function parse_jsonl(text: string): { any }
+	local out: { any } = {}
+	local line_no = 0
+	for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+		line_no += 1
+		local trimmed = line:gsub("\r$", ""):match("^%s*(.-)%s*$") :: string
+		if trimmed ~= "" then
+			local value, err = json.decode(trimmed)
+			if value == nil and err then
+				error(("data.load: invalid JSON on line %d: %s"):format(line_no, err), 0)
+			end
+			table.insert(out, value)
+		end
+	end
+	return out
+end
+
+function M.load(path: string, parser: ((string) -> any)?): any
+	check("load", path, 1, "path", "string")
+	check("load", parser, 2, "parser", "function", true)
+	local stat = host.stat(path)
+	if stat and stat.revision then
+		local cached = load_cache[path]
+		if cached and cached.revision == stat.revision and cached.parser == parser then
+			return cached.value
+		end
+	end
+	local text, err = host.read(path)
+	if text == nil then
+		error("data.load: " .. tostring(err), 0)
+	end
+	local value: any
+	if parser then
+		value = parser(text)
+	else
+		local ext_name = path:lower():match("%.([^./\\]+)$")
+		if ext_name == "json" then
+			local decoded, jerr = json.decode(text)
+			if decoded == nil and jerr then
+				error("data.load: " .. jerr, 0)
+			end
+			value = decoded
+		elseif ext_name == "jsonl" or ext_name == "ndjson" then
+			value = parse_jsonl(text)
+		elseif ext_name == "csv" then
+			value = ext("csv").parse(text)
+		elseif ext_name == "tsv" then
+			value = ext("csv").parse(text, { delimiter = "\t" })
+		else
+			error(("data.load: unknown extension for %q; pass a parser function"):format(path), 0)
+		end
+	end
+	local after = host.stat(path)
+	if after and after.revision then
+		load_cache[path] = { revision = after.revision, parser = parser, value = value }
+	end
+	return value
 end
 
 return M

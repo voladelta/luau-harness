@@ -1,4 +1,4 @@
--- CSV/TSV as data: parse(text, {headers?, delimiter?, numbers?}) -> {table}, headers; encode(rows, {headers?, delimiter?}) -> text
+-- CSV/TSV as data: load(path, {headers?, delimiter?, numbers?}) -> {table}, headers (cached by file revision); parse(text, opts?) -> {table}, headers; encode(rows, {headers?, delimiter?}) -> text
 --!strict
 
 local M = {}
@@ -274,6 +274,41 @@ function M.encode(rows: { any }, opts: { headers: (boolean | { string })?, delim
 		table.insert(lines, encode_row(cells, #cols, delimiter, quote_pattern))
 	end
 	return table.concat(lines, "\n") .. "\n"
+end
+
+local load_cache: { [string]: { revision: string, rows: { any }, headers: { string }? } } = {}
+
+function M.load(path: string, opts: { headers: boolean?, delimiter: string?, numbers: boolean? }?): ({ any }, { string }?)
+	check("load", path, 1, "path", "string")
+	check("load", opts, 2, "opts", "table", true)
+	local options = opts or {}
+	if options.headers ~= nil and type(options.headers) ~= "boolean" then
+		error(("csv.load: headers must be a boolean, not %s"):format(type(options.headers)), 0)
+	end
+	if options.numbers ~= nil and type(options.numbers) ~= "boolean" then
+		error(("csv.load: numbers must be a boolean, not %s"):format(type(options.numbers)), 0)
+	end
+	local delimiter = check_delimiter("load", options.delimiter)
+	local use_headers = if options.headers == nil then true else options.headers
+	local use_numbers = options.numbers == true
+	local key = ("%s\0%s\0%s\0%s"):format(path, tostring(use_headers), delimiter, tostring(use_numbers))
+	local stat = host.stat(path)
+	if stat and stat.revision then
+		local cached = load_cache[key]
+		if cached and cached.revision == stat.revision then
+			return cached.rows, cached.headers
+		end
+	end
+	local text, err = host.read(path)
+	if text == nil then
+		error("csv.load: " .. tostring(err), 0)
+	end
+	local rows, headers = M.parse(text, opts)
+	local after = host.stat(path)
+	if after and after.revision then
+		load_cache[key] = { revision = after.revision, rows = rows, headers = headers }
+	end
+	return rows, headers
 end
 
 return M
