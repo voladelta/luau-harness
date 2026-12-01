@@ -463,6 +463,10 @@ fs::path project_path() {
 
 void sweep_worker_copies(const fs::path& dir) noexcept {
     std::error_code ec;
+    const fs::file_status status = fs::symlink_status(dir, ec);
+    if (ec || fs::is_symlink(status) || !fs::is_directory(status)) {
+        return;
+    }
     bool kept = false;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code entry_ec;
@@ -504,11 +508,12 @@ int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, 
     }
     const SessionDirs& dirs = *shared;
     const fs::path& copies = worker_copies.empty() ? dirs.copies() : worker_copies;
+    const fs::path copies_read = worker_copies.empty() ? fs::path{} : dirs.copies();
     if (permission_channel.valid()) {
         config.permission_channel = std::move(permission_channel);
         config.permission_resume = std::move(permission_resume);
         std::error_code ec;
-        for (hx::Rule& rule : policy.agent_rules(dirs.tmp(), dirs.copies())) {
+        for (hx::Rule& rule : policy.agent_rules(dirs.tmp(), copies, copies_read)) {
             const fs::path path = fs::canonical(rule.path, ec);
             if (!ec) {
                 rule.path = path.string();
@@ -524,7 +529,7 @@ int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, 
     std::optional<Judge> judge =
         options.judge ? std::optional(spawn_judge(policy, options, *options.judge, project, dirs.tmp())) : std::nullopt;
     const CurlGlobal curl;
-    const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), dirs.copies()) : hx::Sandbox::none();
+    const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), copies, copies_read) : hx::Sandbox::none();
     if (sandbox.confined() && !sandbox.blocks_unix_sockets()) {
         fmt::print(stderr,
                    "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from connecting to unix sockets "

@@ -69,9 +69,10 @@ class WallPolicy {
 
     void check() const;
     [[nodiscard]] std::vector<Rule> system_rules() const;
-    [[nodiscard]] std::vector<Rule> agent_rules(const std::filesystem::path& tmp,
-                                                const std::filesystem::path& copies) const;
-    [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp, const std::filesystem::path& copies) const;
+    [[nodiscard]] std::vector<Rule> agent_rules(const std::filesystem::path& tmp, const std::filesystem::path& copies,
+                                                const std::filesystem::path& copies_read = {}) const;
+    [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp, const std::filesystem::path& copies,
+                                  const std::filesystem::path& copies_read = {}) const;
     [[nodiscard]] JudgeWalls judge_walls(const std::filesystem::path& tmp) const;
     [[nodiscard]] std::vector<Rule> confined_rules() const;
     [[nodiscard]] std::string unwritable_path() const;
