@@ -249,7 +249,7 @@ local function read_only(name: string, real: { [any]: any }, own: { [string]: an
 	return table.freeze(view)
 end
 
-local saw_path: ((string) -> ())? = nil
+local stat_before_read: ((string) -> (string, { type: string, mtime: number, revision: string, target: string? }?))? = nil
 
 local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, trace: boolean): { [string]: any }
 	local parts: { [string]: any } = {
@@ -270,10 +270,14 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 			if trace and type(path) == "string" then
 				progress("  read " .. M.printable(path))
 			end
+			local key: string?, stat: { revision: string }? = nil, nil
+			if type(path) == "string" and stat_before_read then
+				key, stat = stat_before_read(path)
+			end
 			local text, err = real.read(path, ...)
 			if text ~= nil then
-				if type(path) == "string" and saw_path then
-					saw_path(path)
+				if key and stat then
+					live.seen[key] = stat.revision
 				end
 				return text
 			end
@@ -811,6 +815,7 @@ local function tracked(path: string): (string, { type: string, mtime: number, re
 	local whole = if resolved == "" then "/" else resolved
 	return whole, host.stat(whole)
 end
+stat_before_read = tracked
 
 local function file_clock(): number
 	local marker = ("%s/hx-clock%s"):format(host.env("TMPDIR") or "/tmp", if live.agent then "-" .. live.agent.name else "")
@@ -824,7 +829,6 @@ local function saw(path: string)
 		live.seen[key] = stat.revision
 	end
 end
-saw_path = saw
 
 local function wrote(path: string)
 	saw(path)
