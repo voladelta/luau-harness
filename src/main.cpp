@@ -737,8 +737,8 @@ int supervise_permissions(hx::Options options) {
 int run(const std::vector<std::string_view>& argv) {
     close_inherited_fds();
     hx::Options options = hx::parse_args(argv);
-    if (options.mode == hx::Mode::Agent && options.args.empty() && !options.no_input && !options.judge &&
-        options.sandbox && isatty(STDIN_FILENO) != 0) {
+    if (options.mode == hx::Mode::Agent && !options.no_input && !options.judge && options.sandbox &&
+        isatty(STDIN_FILENO) != 0) {
         return supervise_permissions(std::move(options));
     }
     return run_worker(options);
