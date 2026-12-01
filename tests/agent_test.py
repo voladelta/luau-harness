@@ -25,6 +25,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 HX = None
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -265,6 +266,37 @@ class AgentTest(unittest.TestCase):
         os.makedirs(os.path.join(self.project, ".hx"), exist_ok=True)
         with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
             f.write("local M = host.load(host.default_loop, '=loop')()\n" + source + "\nreturn M\n")
+
+    @contextmanager
+    def repl(self):
+        master, slave = pty.openpty()
+        with subprocess.Popen([HX], cwd=self.project, env=self.env(), stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            os.close(slave)
+            pending = b""
+
+            def expect(prompt):
+                nonlocal pending
+                deadline = time.monotonic() + 15
+                while prompt not in pending:
+                    ready, _, _ = select.select([process.stderr], [], [], max(0, deadline - time.monotonic()))
+                    self.assertTrue(ready, pending)
+                    chunk = os.read(process.stderr.fileno(), 4096)
+                    self.assertTrue(chunk, pending)
+                    pending += chunk
+                pending = pending.split(prompt, 1)[1]
+
+            def finish():
+                self.assertTrue(select.select([process.stdout], [], [], 15)[0], pending)
+                self.assertEqual(process.stdout.readline(), b"done\n")
+                os.write(master, b"\x04")
+                self.assertEqual(process.wait(timeout=15), 0)
+
+            try:
+                yield master, expect, finish
+            finally:
+                process.kill()
+                os.close(master)
 
     def shell(self, command):
         path = os.path.dirname(HX) + ":" + os.environ["PATH"]
@@ -1424,6 +1456,29 @@ end
             os.close(master)
         self.assertIn("Permission denied", self.tool_results()[0])
         self.assertEqual(read(target), "original")
+
+    def test_repl_restart_keeps_the_revision_seen_before_approval(self):
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        note = os.path.join(self.project, "note.txt")
+        with open(note, "w") as f:
+            f.write("original")
+        output = os.path.join(outside, "output.txt")
+        self.model.script = [
+            call("lua", {"code": "return read('note.txt')"}, "read-note"),
+            call("lua", {"code": f"return write({json.dumps(output)}, 'new')"}, "denied"),
+            call("lua", {"code": "return write('note.txt', 'stale')"}, "stale-write"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"read and write\n")
+            expect(f'grant --rw "{outside}"'.encode())
+            with open(note, "w") as f:
+                f.write("user edited during approval")
+            os.write(master, b"y\n")
+            finish()
+        self.assertIn("has changed since you last read or wrote it", self.tool_results()[-1])
+        self.assertEqual(read(note), "user edited during approval")
 
     def test_missing_ro_and_rw_fail_as_usage_errors(self):
         for flag in ("--ro", "--rw"):

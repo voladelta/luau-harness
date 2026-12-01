@@ -2224,7 +2224,7 @@ local function save(system: string, steps: { Step }, path: string, force: boolea
 		if not host.read(".hx/log/.gitignore") then
 			host.write(".hx/log/.gitignore", "*\n")
 		end
-		return host.write(path, json.encode({ system = system, steps = steps }))
+		return host.write(path, json.encode({ system = system, steps = steps, seen = if force then live.seen else nil }))
 	end
 	return nil
 end
@@ -2951,6 +2951,13 @@ function M.resumed(talk: Conversation, named: string): string?
 		error(("--resume: %s is not a conversation hx saved"):format(path), 0)
 	end
 	talk.steps = saved.steps
+	if host.permission_resume and type(saved.seen) == "table" then
+		for path, revision in saved.seen do
+			if type(path) == "string" and type(revision) == "string" then
+				live.seen[path] = revision
+			end
+		end
+	end
 	local problem = talk:problem()
 	if problem then
 		error(("--resume: %s cannot be gone on from: %s"):format(path, problem), 0)
