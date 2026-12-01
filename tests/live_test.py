@@ -295,6 +295,67 @@ class LiveTest(unittest.TestCase):
         self.assertNotEqual(answer.strip(), "")
         self.assertEqual(self.log["steps"][-1]["type"], "model_output")
 
+    def test_a_csv_is_loaded_once_into_a_global_and_analyzed_in_luau(self):
+        import csv
+        import io
+        import re
+
+        regions = ("US", "EU", "APAC")
+        statuses = ("paid", "paid", "open", "refunded")
+        categories = ("books", "hardware", "software", "cloud")
+        bump = {"cloud": 200, "software": 120, "hardware": 40, "books": 0}
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(["id", "region", "status", "category", "amount", "note"])
+        eu_paid_total = 0
+        status_counts = {}
+        cat_paid = {}
+        for i in range(1, 501):
+            region = regions[i % 3]
+            status = statuses[i % 4]
+            cat = categories[(i * 3) % 4]
+            amount = ((i * 37) % 200) + 10 + bump[cat]
+            note = f'order {i}, "verified"'
+            writer.writerow([i, region, status, cat, amount, note])
+            status_counts[status] = status_counts.get(status, 0) + 1
+            if status == "paid":
+                if region == "EU":
+                    eu_paid_total += amount
+                cat_paid[cat] = cat_paid.get(cat, 0) + amount
+        self.write("sales.csv", buf.getvalue())
+
+        args = []
+        if os.environ.get("HX_LIVE_MODEL"):
+            args += ["--model", os.environ["HX_LIVE_MODEL"]]
+        if os.environ.get("HX_LIVE_EFFORT"):
+            args += ["--effort", os.environ["HX_LIVE_EFFORT"]]
+
+        answer = self.run_hx(
+            "Analyze sales.csv in two steps: first load it and inspect its structure, then in a second call compute "
+            "(1) the total amount for paid orders in the EU region, "
+            "(2) the row count per status, and "
+            "(3) the top 2 categories by total amount across all paid orders. "
+            "Report the exact numbers.",
+            args=tuple(args),
+        )
+        plain = answer.replace(",", "")
+        self.assertIn(str(eu_paid_total), plain, answer)
+        for st, cnt in status_counts.items():
+            self.assertIn(str(cnt), plain, f"missing count {cnt} for {st} in:\n{answer}")
+        top2 = sorted(cat_paid.items(), key=lambda kv: -kv[1])[:2]
+        for cat, total in top2:
+            self.assertIn(cat, answer.lower(), answer)
+            self.assertIn(str(total), plain, answer)
+
+        code = self.all_code()
+        self.assertNotRegex(code, r"(?<![.\w])read\s*\(\s*['\"]sales\.csv['\"]",
+                            f"model dumped sales.csv with read():\n{code}")
+        self.assertRegex(code, r"""ext\s*\(\s*['"]csv['"]\s*\)""",
+                         f"model did not use ext('csv'):\n{code}")
+        host_reads = re.findall(r"""host\.read\s*\(\s*['"]sales\.csv['"]\s*\)""", code)
+        self.assertEqual(len(host_reads), 1, f"expected sales.csv to be loaded once into a global:\n{code}")
+        self.assertNotRegex(code, r"\b(python3?|awk|jq)\b", f"model shelled out instead of using Luau:\n{code}")
+
 
 def run_all_at_once():
     import concurrent.futures

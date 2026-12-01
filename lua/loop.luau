@@ -943,7 +943,8 @@ M.functions = {
 		usage = "read(path, offset?, limit?) -> text: whole lines of a text file from line offset (default 1), up "
 			.. "to limit lines (default 2000) or what a result holds, each as `NUMBER: text`; the numbers are not part "
 			.. "of the file. When that is not the whole file, it ends with the range and the offset to go on from. "
-			.. "For the file's exact contents, as data, use host.read(path).",
+			.. "For data files (CSV, JSON, logs) or exact contents to process in Luau, load once with host.read(path) "
+			.. "into a global variable instead of paging with read().",
 		run = function(path: any, offset: any, limit: any): string
 			check("read", path, 1, "path", "string")
 			check("read", offset, 2, "offset", "whole number", true)
@@ -1231,7 +1232,8 @@ local function lua_description(): string
 		"Run Luau code in the project directory. This is how you act: the code calls the functions below. The "
 			.. "result is what the code prints and then what it returns; a function's value shows only when you "
 			.. "print or return it, and a returned table shows as JSON unless it has a text form of its own, as "
-			.. "search results do. Globals persist between calls. A result "
+			.. "search results do. Globals (assigned without local) persist between calls: keep loaded files, parsed "
+			.. "tables and helpers in globals instead of re-reading or re-parsing them. A result "
 			.. "longer than " .. M.output_limit .. " bytes keeps its start and end, and the whole of it goes to a "
 			.. "file the result names. A call is stopped after " .. M.call_seconds .. " seconds.",
 		"",
@@ -1258,7 +1260,8 @@ local function lua_description(): string
 	table.insert(lines, "Do the work in Luau: parsing, counting, deciding and building text and files belong in "
 		.. "your code, with string patterns, string.pack and string.unpack for binary data, ext(\"bytes\") for hex, "
 		.. "base64, sha256 and hmac, ext(\"text\") to replace literal "
-		.. "text without pattern traps, ext(\"path\") for paths, ext(\"http\") for HTTP as data, and os.date. "
+		.. "text without pattern traps, ext(\"path\") for paths, ext(\"csv\") for CSV/TSV, ext(\"data\") for "
+		.. "inspecting and transforming tables, ext(\"http\") for HTTP as data, and os.date. "
 		.. "Commands run programs: the build, tests, git, rg, curl, and tools that turn data into data, such as bc "
 		.. "for exact arithmetic on "
 		.. "large integers. Join them in Luau: json.decode(host.sh({\"curl\", \"-sfL\", url}, {split = true}).out), or "
@@ -1651,9 +1654,13 @@ function M.system_prompt(): string
 		"# Tools\n\n"
 			.. "- Read AGENTS.md and README.md first if they exist in the project, unless the user asks not to, so you "
 			.. "follow the project's conventions and know its layout before exploring further."
-			.. "\n- Use read(), not bash() with cat, sed, head or tail, to look at text files; its offset and limit "
-			.. "read a range of lines or go on through a large file. Read a file before you edit it, unless "
+			.. "\n- Use read(), not bash() with cat, sed, head or tail, to inspect source and prose files; its offset "
+			.. "and limit read a range of lines or go on through a large file. Read a file before you edit it, unless "
 			.. "you wrote or edited it yourself in this session."
+			.. "\n- For data files (CSV, JSON, JSONL, logs, large tables), do not dump or page them into context with "
+			.. "read(). Load the file once into a global variable (without `local`, so it persists across calls) using "
+			.. "host.read(path) with ext(\"csv\").parse or json.decode, inspect its shape with ext(\"data\").summary, "
+			.. "and filter, aggregate or transform it in Luau — printing only the summary or computed result."
 			.. "\n- To search, call ext(\"search\"): grep(pattern, {dir?, glob?, fixed?, ignore_case?, limit?}) "
 			.. "returns the matches as data and shows them as path:line: text, and files(glob?) lists the files git "
 			.. "does not ignore. pattern is a regex, not a Luau pattern: a literal dot is \\., or pass fixed = true "
