@@ -480,10 +480,10 @@ int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, 
     const hx::WallPolicy policy(project, options.read_paths, options.write_paths, options.unix_sockets);
     std::optional<SessionDirs> owned;
     if (shared == nullptr) {
-        owned.emplace(project, options.quiet);
+        shared = &owned.emplace(project, options.quiet);
     }
-    const SessionDirs& dirs = shared == nullptr ? *owned : *shared;
-    const fs::path copies = shared == nullptr ? dirs.copies() : make_dir(dirs.copies(), "worker");
+    const SessionDirs& dirs = *shared;
+    const fs::path copies = owned ? dirs.copies() : make_dir(dirs.copies(), "worker");
     if (permission_channel.valid()) {
         config.permission_channel = std::move(permission_channel);
         config.permission_resume = std::move(permission_resume);
