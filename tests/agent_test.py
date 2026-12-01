@@ -1209,6 +1209,10 @@ end
         self.assertEqual(done.returncode, 2)
         self.assertIn("--quiet takes no value", done.stderr)
 
+    def test_y_is_an_alias_for_no_sandbox(self):
+        done = self.run_hx("-y", "--run", "-", stdin="print(host.sandboxed)")
+        self.assertEqual((done.returncode, done.stdout), (0, "false\n"), done.stderr)
+
     def test_model_flag_and_equals_form(self):
         done = self.run_hx("--model=from-flag", "go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)

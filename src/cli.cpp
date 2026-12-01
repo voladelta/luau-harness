@@ -74,7 +74,7 @@ options:
                     PASSWORD, PASSWD, CREDENTIALS, _PAT or _PWD) in the environment of commands
   --unix-sockets    before Landlock ABI 9, let commands create unix sockets; they can then connect to
                     any socket by path, the D-Bus session bus and ssh-agent included
-  --no-sandbox      run without Landlock (the model can then touch anything you can)
+  -y, --no-sandbox  run without Landlock (the model can then touch anything you can)
   --built-in-loop   run the loop built into hx and leave .hx/loop.luau unread; without this, a
                     .hx/loop.luau that does not load stops hx
   -q, --quiet       leave out progress lines on stderr; the answer and errors still show
@@ -424,7 +424,7 @@ Options parse_args(const std::vector<std::string_view>& argv) {
         } else if (arg == "--unix-sockets") {
             option.flag();
             options.unix_sockets = true;
-        } else if (arg == "--no-sandbox") {
+        } else if (arg == "-y" || arg == "--no-sandbox") {
             option.flag();
             options.sandbox = false;
         } else if (arg == "-q" || arg == "--quiet") {

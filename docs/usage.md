@@ -30,7 +30,7 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | `--endpoint NAME=URL` | one more endpoint for `host.post(NAME, body)`, for an extension of your own. Its key is read from `NAME_API_KEY`, upper-cased with `-` as `_` (`my-api` has `MY_API_API_KEY`), taken out of the environment like the other keys and sent as a Bearer token to that URL only. May be given more than once |
 | `--keep-env NAME` | keep a secret-looking variable in the environment of commands |
 | `--unix-sockets` | before Landlock ABI 9, let commands create unix sockets (see [The wall](wall.md)) |
-| `--no-sandbox` | run without Landlock; the model is told it is not confined |
+| `-y`, `--no-sandbox` | run without Landlock; the model is told it is not confined |
 | `--built-in-loop` | run the loop built into hx and leave `.hx/loop.luau` unread. Without it, a `.hx/loop.luau` that does not load stops hx with exit status 2 |
 | `-q`, `--quiet` | leave out progress lines; the answer, warnings and errors still show |
 | `--no-input` | never prompt: with no task and stdin a terminal, fail instead of waiting |
