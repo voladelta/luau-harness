@@ -271,8 +271,11 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 				progress("  read " .. M.printable(path))
 			end
 			local text, err = real.read(path, ...)
-			if text ~= nil and type(path) == "string" and saw_path then
-				saw_path(path)
+			if text ~= nil then
+				if type(path) == "string" and saw_path then
+					saw_path(path)
+				end
+				return text
 			end
 			return text, err
 		end,
