@@ -249,6 +249,8 @@ local function read_only(name: string, real: { [any]: any }, own: { [string]: an
 	return table.freeze(view)
 end
 
+local saw_path: ((string) -> ())? = nil
+
 local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, trace: boolean): { [string]: any }
 	local parts: { [string]: any } = {
 		log = function(text: any, ...: any)
@@ -264,6 +266,16 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 		load = function(source: any, name: any, env: any, ...: any)
 			return real.load(source, name, if env == nil then fresh_globals() else env, ...)
 		end,
+		read = function(path: any, ...: any)
+			if trace and type(path) == "string" then
+				progress("  read " .. M.printable(path))
+			end
+			local text, err = real.read(path, ...)
+			if text ~= nil and type(path) == "string" and saw_path then
+				saw_path(path)
+			end
+			return text, err
+		end,
 	}
 	if trace then
 		parts.sh = function(command: any, ...: any)
@@ -274,12 +286,6 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 				end
 			end
 			return real.sh(command, ...)
-		end
-		parts.read = function(path: any, ...: any)
-			if type(path) == "string" then
-				progress("  read " .. M.printable(path))
-			end
-			return real.read(path, ...)
 		end
 		parts.write = function(path: any, ...: any)
 			if type(path) == "string" then
@@ -815,6 +821,7 @@ local function saw(path: string)
 		live.seen[key] = stat.revision
 	end
 end
+saw_path = saw
 
 local function wrote(path: string)
 	saw(path)
@@ -1658,9 +1665,10 @@ function M.system_prompt(): string
 			.. "and limit read a range of lines or go on through a large file. Read a file before you edit it, unless "
 			.. "you wrote or edited it yourself in this session."
 			.. "\n- For data files (CSV, JSON, JSONL, logs, large tables), do not dump or page them into context with "
-			.. "read(). Load the file once into a global variable (without `local`, so it persists across calls) using "
-			.. "host.read(path) with ext(\"csv\").parse or json.decode, inspect its shape with ext(\"data\").summary, "
-			.. "and filter, aggregate or transform it in Luau — printing only the summary or computed result."
+			.. "read(). Load with ext(\"data\").load(path) or ext(\"csv\").load(path) (which cache by file revision "
+			.. "and reload automatically after any write), or host.read(path) into a global (without `local`, "
+			.. "reloading if the file is modified), inspect the shape with ext(\"data\").summary, and filter, "
+			.. "aggregate or transform in Luau — printing only the summary or computed result."
 			.. "\n- To search, call ext(\"search\"): grep(pattern, {dir?, glob?, fixed?, ignore_case?, limit?}) "
 			.. "returns the matches as data and shows them as path:line: text, and files(glob?) lists the files git "
 			.. "does not ignore. pattern is a regex, not a Luau pattern: a literal dot is \\., or pass fixed = true "
