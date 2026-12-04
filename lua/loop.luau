@@ -45,9 +45,7 @@ M.call_seconds = 600
 M.request_seconds = 900
 M.max_output_tokens = nil :: number?
 M.effort = host.effort :: string?
-M.repeat_reminders = { 3, 5, 8 }
 
-type Repeats = { counts: { [string]: number }, worst: { call: string, count: number }? }
 type Count = { model: string, replies: number, input: number, cached: number, output: number }
 local live: {
 	usage: { Count },
@@ -55,8 +53,6 @@ local live: {
 	subs: number,
 	turns: number,
 	ext_cache: { [string]: { source: string, value: any } },
-	wrappers: { [Function]: (...any) -> ...any },
-	repeats: Repeats,
 	printed: { string }?,
 	agent: { name: string, run: number, copy: boolean }?,
 	seen: { [string]: string },
@@ -69,8 +65,6 @@ local live: {
 	subs = 0,
 	turns = 0,
 	ext_cache = {},
-	wrappers = {},
-	repeats = { counts = {}, worst = nil },
 	printed = nil,
 	agent = nil,
 	seen = {},
@@ -78,7 +72,6 @@ local live: {
 	shared_since = nil,
 	images = nil,
 }
-setmetatable(live.wrappers, { __mode = "k" })
 
 local function progress(text: string)
 	if not host.quiet then
@@ -160,48 +153,6 @@ local ext_dir = ".hx/ext/"
 local function as_json(value: any): string?
 	local ok, text = pcall(json.encode, value == nil and json.null or value)
 	return ok and text or nil
-end
-
-local function digest(text: string): string
-	if #text <= 256 then
-		return text
-	end
-	local data, hash, tail = buffer.fromstring(text), 0, #text - #text % 4
-	for at = 0, tail - 4, 4 do
-		hash = (hash * 65599 + buffer.readu32(data, at)) % 4294967291
-	end
-	for at = tail, #text - 1 do
-		hash = (hash * 65599 + buffer.readu8(data, at)) % 4294967291
-	end
-	return ("%d:%d"):format(#text, hash)
-end
-
-local function counted(fn: Function): (...any) -> ...any
-	return function(...)
-		local results = table.pack(fn.run(...))
-		local result = results[1]
-		local text: string? = nil
-		if result ~= "[exit 0]" then
-			text = if type(result) == "string" then result else as_json(result)
-		end
-		if not text then
-			return table.unpack(results, 1, results.n)
-		end
-		local args = {}
-		for i = 1, select("#", ...) do
-			local value = (select(i, ...))
-			args[i] = as_json(value) or tostring(value)
-		end
-		local call = ("%s(%s)"):format(fn.name, table.concat(args, ", "))
-		local key = digest(call) .. "\0" .. digest(text)
-		local repeats = live.repeats
-		local count = (repeats.counts[key] or 0) + 1
-		repeats.counts[key] = count
-		if not repeats.worst or count > repeats.worst.count then
-			repeats.worst = { call = call, count = count }
-		end
-		return table.unpack(results, 1, results.n)
-	end
 end
 
 local function capture_print(...: any)
@@ -336,9 +287,7 @@ local function make_lookup(trace: boolean): (any, string) -> any
 	local function resolve(env: any, name: string): any
 		for _, fn in M.functions do
 			if fn.name == name and offered(fn) then
-				local wrapper = live.wrappers[fn] or counted(fn)
-				live.wrappers[fn] = wrapper
-				return wrapper
+				return fn.run
 			end
 		end
 		if name == "print" then
@@ -2143,20 +2092,6 @@ function M.compact(system: string, talk: Conversation)
 	talk:restart(text, if start then table.move(talk.steps, start, #talk.steps, 1, {}) else nil)
 end
 
-function M.repeat_reminder(call: string, count: number, first: boolean): string
-	if #call > 500 then
-		call = call:sub(1, 500) .. ("... (%d more bytes)"):format(#call - 500)
-	end
-	if first then
-		return ("%s has now returned the same result %d times. If it is something you are waiting on rather than "
-			.. "something your own work changes, stop now and report what you found, without looking further. "
-			.. "Otherwise change what you do, not what you check, before you run it again."):format(call, count)
-	end
-	return ("%s has returned the same result %d times in this task, so asking again is not making progress. Do not "
-		.. "call it again, and do not change what it checks to make it give another answer. Unless you know an "
-		.. "action that will change the result, finish now and say what you found."):format(call, count)
-end
-
 local function show_text(reply: Reply)
 	local text = text_of(reply.steps)
 	if text == "" then
@@ -2169,13 +2104,13 @@ local function show_text(reply: Reply)
 end
 
 function M.agents_reminder(names: { string }): string
-	return ("Your agents are still at work: %s. What they are doing ends half done when this session does. Wait for "
-		.. "their reports with agents(), check the work, then finish. If you mean to stop without them, say so in "
-		.. "your answer."):format(table.concat(names, ", "))
+	return ("Your last reply was not shown to the user because your agents are still at work: %s. What they are "
+		.. "doing ends half done when this session does. Wait for their reports with agents(), check the work, then "
+		.. "write your final reply. If you mean to stop without them, write your final reply again in full and say "
+		.. "so."):format(table.concat(names, ", "))
 end
 
 local function turn(system: string, talk: Conversation)
-	local reminded = 0
 	local waited = false
 	local max_replies = M.max_replies
 	local retries = M.finish_retries
@@ -2202,16 +2137,6 @@ local function turn(system: string, talk: Conversation)
 			if permission and permission(true) then
 				return
 			end
-			local worst, due = live.repeats.worst, nil
-			for i, at in M.repeat_reminders do
-				if worst and worst.count >= at and at > reminded then
-					due = i
-				end
-			end
-			if due and worst then
-				reminded = M.repeat_reminders[due]
-				talk:say(M.repeat_reminder(worst.call, worst.count, due == 1))
-			end
 			if reply.usage and (reply.usage.initial_input_tokens or 0) > M.compact_at then
 				M.compact(system, talk)
 			end
@@ -2221,9 +2146,6 @@ local function turn(system: string, talk: Conversation)
 		else
 			local busy = if live.turns == 1 and not live.agent and not waited then at_work() else {}
 			if #busy > 0 then
-				if not before_finish then
-					show_text(reply)
-				end
 				waited = true
 				talk:say(M.agents_reminder(busy))
 				continue
@@ -2287,18 +2209,15 @@ local function sub_log(talk: Conversation): string
 end
 
 function M.turn(system: string, talk: Conversation)
-	local outer = live.repeats
 	local path: string? = if live.turns > 0 then sub_log(talk) else nil
 	if path and not talk.on_answer then
 		talk.on_answer = function()
 			save(system, talk.steps, path)
 		end
 	end
-	live.repeats = { counts = {}, worst = nil }
 	live.turns += 1
 	local ok, err = pcall(turn, system, talk)
 	live.turns -= 1
-	live.repeats = outer
 	if path then
 		save(system, talk.steps, path)
 	end

@@ -473,63 +473,6 @@ end
         self.assertEqual(done.stdout, "ok\n")
         self.assertEqual(self.model.requests[0], self.model.requests[1])
 
-    def reminders(self):
-        return [[p["text"] for p in r["input"][-1]["content"]] if r["input"][-1]["type"] == "user_input" else []
-                for r in self.model.requests[1:]]
-
-    def test_a_repeated_call_gets_a_reminder(self):
-        same = [call("bash", {"command": "echo same", "timeout": 5}, f"c{i}") for i in range(5)]
-        done = self.run_hx("go", script=[*same, say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        reminders = self.reminders()
-        self.assertEqual([len(r) for r in reminders], [0, 0, 1, 0, 1])
-        self.assertIn('bash("echo same", 5) has now returned the same result 3 times', reminders[2][0])
-        self.assertIn('bash("echo same", 5) has returned the same result 5 times in this task', reminders[4][0])
-
-    def test_a_silent_command_that_succeeds_is_not_counted(self):
-        same = [call("bash", {"command": "true"}, f"c{i}") for i in range(5)]
-        done = self.run_hx("go", script=[*same, say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([len(r) for r in self.reminders()], [0, 0, 0, 0, 0])
-
-    def test_a_loop_inside_one_call_is_counted_too(self):
-        loop = "for i = 1, 6 do print(i, bash('echo not ready')) end"
-        done = self.run_hx("go", script=[call("lua", {"code": loop}), say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        reminders = self.reminders()
-        self.assertEqual([len(r) for r in reminders], [1])
-        self.assertIn('bash("echo not ready") has returned the same result 6 times', reminders[0][0])
-
-    def test_a_call_polled_between_other_calls_still_counts(self):
-        poll = lambda i: call("bash", {"command": "echo not ready"}, f"p{i}")
-        wait = lambda i: call("bash", {"command": f"sleep 0.{i}"}, f"w{i}")
-        done = self.run_hx("go", script=[poll(1), wait(1), poll(2), wait(2), poll(3), say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([len(r) for r in self.reminders()], [0, 0, 0, 0, 1])
-
-    def test_a_call_whose_result_changes_does_not_count(self):
-        runs = [call("bash", {"command": "echo x >> log; wc -l < log"}, f"c{i}") for i in range(4)]
-        done = self.run_hx("go", script=[*runs, say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([len(r) for r in self.reminders()], [0, 0, 0, 0])
-
-    def test_a_long_result_is_counted_by_all_of_it(self):
-        loop = ('local a = string.rep("a", 300000) '
-                'for i = 1, 4 do write("big", a:sub(1, 150000) .. i .. a:sub(150002)) bash("cat big") end '
-                'for i = 1, 3 do bash("cat big") end')
-        done = self.run_hx("go", script=[call("lua", {"code": loop}), say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        reminders = self.reminders()
-        self.assertEqual([len(r) for r in reminders], [1])
-        self.assertIn('bash("cat big") has now returned the same result 4 times', reminders[0][0])
-
-    def test_loading_an_extension_again_is_not_counted(self):
-        done = self.run_hx("go", script=[call("lua", {"code": "for i = 1, 6 do ext('web') end return 'ok'"}),
-                                         say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.tool_results(), ["ok"])
-        self.assertEqual([len(r) for r in self.reminders()], [0])
-
     def test_the_log_is_saved_during_the_turn(self):
         os.makedirs(os.path.join(self.project, ".hx"))
         done = self.run_hx("go", script=[call("bash", {"command": "echo first"}, "c1"),
@@ -1046,12 +989,13 @@ end
         self.assertRegex(still, r"^\[agent slow: still at work, \d+ s so far\]\n\n"
                          r"agents\(\) with no tasks waits for the agents still at work\.$")
         self.assertEqual(lead[2]["input"][-1], said(
-                         "Your agents are still at work: slow. What they are doing ends half done when this session "
-                         "does. Wait for their reports with agents(), check the work, then finish. If you mean to "
-                         "stop without them, say so in your answer."))
+                         "Your last reply was not shown to the user because your agents are still at work: slow. What "
+                         "they are doing ends half done when this session does. Wait for their reports with agents(), "
+                         "check the work, then write your final reply. If you mean to stop without them, write your "
+                         "final reply again in full and say so."))
         self.assertRegex(report, r"^\[agent slow: done in \d+ s\]\n\[its conversation: \.hx/log/[\w-]+-sub-1\.json\]\nlate\.txt is made$")
         self.assertEqual(read(self.project, "late.txt"), "late\n")
-        self.assertEqual(done.stdout, "All done.\nNow it is.\n")
+        self.assertEqual(done.stdout, "Now it is.\n")
         self.model.requests.clear()
         self.model.answer = agent_answers({
             "wait": [call("bash", {"command": "echo $$ > agent.pid; sleep 300"}, "a1"), say("never")]})
@@ -1060,7 +1004,7 @@ end
                                  'while not host.read("agent.pid") do host.sleep(0.05) end\nreturn told'}, "c1"),
             say("Stopping."), say("Stopping without it.")])
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout, "Stopping.\nStopping without it.\n")
+        self.assertEqual(done.stdout, "Stopping without it.\n")
         self.assert_gone(int(read(self.project, "agent.pid")))
 
     def test_before_finish_withholds_a_draft_while_agents_work(self):
@@ -1078,7 +1022,7 @@ end
         self.assertIn("Completion check: Accepted reply.", done.stderr)
         self.assertNotIn("Completion check: Unchecked draft.", done.stderr)
         lead = [request for request in self.model.requests if task_of(request) == "go"]
-        self.assertIn("Your agents are still at work: slow.", lead[-1]["input"][-1]["content"][0]["text"])
+        self.assertIn("your agents are still at work: slow.", lead[-1]["input"][-1]["content"][0]["text"])
 
     def test_a_stop_ends_the_agents_and_what_they_run(self):
         self.model.answer = agent_answers({

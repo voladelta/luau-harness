@@ -81,8 +81,8 @@ the agents' steps, which is what keeps a long job inside its context.
   started is killed, its report says it was stopped, and it has the conversation it had before that task. One
   that was still waiting for a place is taken off the list. Ctrl-C reaches the agents as it reaches hx, and each ends its run; an agent stopped that way keeps
   the conversation it had before the task. When hx exits, every agent still at work is killed with what it
-  started. A lead that answers while agents are at work would end them that way, so it is told once, and its next
-  answer stands.
+  started. A lead that answers while agents are at work would end them that way, so that reply is withheld and it is
+  told once; its next answer stands.
 
 ## The rpi workflow
 

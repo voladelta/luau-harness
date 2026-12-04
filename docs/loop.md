@@ -124,10 +124,9 @@ session. It needs nothing but git: no tree command has to be installed. `M.layou
 `M.layout`.
 
 A project function may run a `lua` call inside the running one (`M.tools[1].run`), or a whole `M.turn` on another
-`Conversation`, as a sub-agent. The nested call keeps the outer call's printed lines, and the nested turn counts
-repeats on its own and leaves the outer turn's counts alone. The model's globals are shared by both. Such a
-sub-agent runs inside the session's process, while the session waits for it; the `agents` function runs several
-at once, each in a process of its own (see [Agents](agents.md)).
+`Conversation`, as a sub-agent. The nested call keeps the outer call's printed lines, and the model's globals are
+shared by both. Such a sub-agent runs inside the session's process, while the session waits for it; the `agents`
+function runs several at once, each in a process of its own (see [Agents](agents.md)).
 
 `hx` brings the built-in `search` extension (`ext("search").grep` and `ext("search").files`, see
 [Extensions](extensions.md)), and the system prompt tells the model to use it first rather than plain shell
@@ -135,14 +134,11 @@ searches. When `rg` is on the `PATH`, `search` uses it, and the system prompt al
 through `bash` for what `search` does not cover, since it is faster than plain grep and skips what `.gitignore`
 names; where `rg` is not on the `PATH`, the prompt does not name it.
 
-Some habits of the model are handled in the loop rather than left to the prompt: a function call that gets the same
-result for the 3rd, 5th and 8th time in a task, whatever ran in between, gets a reminder to stop and report, and to
-try something else only when it knows an action that will change the result (results are compared by length and a
-hash, so a long one is not kept); a reply with nothing in it is retried like a busy server; a function called by
-its name as if it were a tool gets an error that says it is a function and how code sent to `lua` calls it; a
-task that runs out of replies gets one more, to report where it stands; and a model that answers while its agents
-are still at work is told once that its answer would end them half way.
-For notes to the model that need no code, write `.hx/prompt.md`.
+Some habits of the model are handled in the loop rather than left to the prompt: a reply with nothing in it is
+retried like a busy server; a function called by its name as if it were a tool gets an error that says it is a
+function and how code sent to `lua` calls it; a task that runs out of replies gets one more, to report where it
+stands; and a model that answers while its agents are still at work is told once that its answer would end them half
+way. For notes to the model that need no code, write `.hx/prompt.md`.
 
 ## The request
 

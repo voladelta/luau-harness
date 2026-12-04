@@ -461,8 +461,7 @@ table.insert(loop.functions, { name = "subagent", usage = "subagent() -> text", 
 	loop.turn("system", talk)
 	return "the sub-agent is done"
 end })
-local same = "return bash('echo same')"
-replies = { calls(same), calls(same), calls("return subagent()"), calls(same), done, calls(same), done }
+replies = { calls("return subagent()"), calls("return bash('echo same')"), done, done }
 local talk = loop.Conversation.new()
 talk:say("the task")
 host.write(".hx/here", "")
@@ -481,15 +480,6 @@ check("with the system prompt it ran on", sub.system, "system")
 check("from its task", sub.steps and sub.steps[1].content[1].text, "a sub-task")
 check("to its last reply", sub.steps and #sub.steps, 4)
 host.sh("rm -rf .hx")
-local reminders = {}
-for i, step in talk.steps do
-	if i > 1 and step.type == "user_input" then
-		table.insert(reminders, step.content[1].text)
-	end
-end
-check("a nested turn neither resets the outer turn's counts nor adds to them", #reminders, 1)
-check("so the outer turn's third call is its third",
-	(reminders[1] or ""):find('bash("echo same") has now returned the same result 3 times', 1, true) ~= nil, true)
 loop.request = request
 table.remove(loop.functions)
 table.remove(loop.functions)
