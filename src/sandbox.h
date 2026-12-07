@@ -90,6 +90,7 @@ class WallPolicy {
     bool unix_sockets_;
 };
 
+[[nodiscard]] bool holds_home(const std::filesystem::path& project);
 [[nodiscard]] std::optional<std::filesystem::path> resolve_trusted(const std::filesystem::path& path,
                                                                    const std::vector<std::filesystem::path>& writable);
 [[nodiscard]] bool allows_file(const std::vector<Rule>& rules, const std::filesystem::path& path, Access access);

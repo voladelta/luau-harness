@@ -522,7 +522,7 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
     if (mutating && !path) {
         throw UsageError("cannot find config directory: set HOME or XDG_CONFIG_HOME");
     }
-    if (mutating && project) {
+    if (mutating && project && (action.scope == ConfigScope::Local || (*project != "/" && !holds_home(*project)))) {
         const std::vector<fs::path> writable{*project};
         const std::optional<fs::path> trusted = resolve_trusted(*path, writable);
         if (!trusted || beneath(*trusted, *project)) {

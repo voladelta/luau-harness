@@ -4312,6 +4312,11 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
         self.assertEqual(rejected.returncode, 2)
         self.assertIn("must be an absolute path that does not traverse a writable directory", rejected.stderr)
 
+        from_home = self.run_hx("config", "-g", "--reset", "--effort", "medium", "-y", cwd=self.home)
+        self.assertEqual(from_home.returncode, 0, from_home.stderr)
+        with open(cfg_path) as f:
+            self.assertEqual(json.load(f), {"effort": "medium", "no-sandbox": True})
+
 
 JOBS = int(os.environ.get("HX_TEST_JOBS") or 2 * (os.cpu_count() or 1))
 

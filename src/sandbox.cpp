@@ -332,12 +332,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-bool holds_home(const fs::path& project) {
-    std::error_code ec;
-    const fs::path home = fs::canonical(env_or("HOME", ""), ec);
-    return !ec && !home.empty() && beneath(home, project);
-}
-
 bool within(const fs::path& path, const std::vector<fs::path>& roots) {
     return std::ranges::any_of(roots, [&](const fs::path& root) { return beneath(path, root); });
 }
@@ -424,6 +418,12 @@ void keep_off(std::vector<Rule>& rules, Rule rule, const fs::path& project) {
 }
 
 }  // namespace
+
+bool holds_home(const fs::path& project) {
+    std::error_code ec;
+    const fs::path home = fs::canonical(env_or("HOME", ""), ec);
+    return !ec && !home.empty() && beneath(home, project);
+}
 
 std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<fs::path>& writable) {
     constexpr int kMaxLinks = 40;
