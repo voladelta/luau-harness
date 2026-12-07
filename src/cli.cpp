@@ -14,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -23,6 +24,7 @@
 #include <fmt/format.h>
 
 #include "embedded.h"
+#include "sandbox.h"
 #include "sys.h"
 #include "vm.h"
 
@@ -45,10 +47,13 @@ usage:
                                       measurements confirm count; KIT must lie outside the wall
   hx --rpi [options] [TASK...]        run the agent as a lead, on Carbon: it researches and plans, agents
                                       on Hydrogen implement side by side, and it verifies their work
+  hx config [-g|-l] [options]         view or save default options globally (-g/--global) or for this
+                                      project (-l/--local); run 'hx config --help' for details
 
 examples:
   hx "add a --json flag to the export command and test it"
   hx --rpi "move the config loader to TOML, with its tests and docs"
+  hx config -g --effort medium -y
   { echo review this change; git diff; } | hx
   hx --ro ~/.rustup --ro ~/.cargo --rw ~/.cargo/registry "fix the failing test"
   hx -q "summarise the README" > summary.txt
@@ -74,13 +79,17 @@ options:
                     PASSWORD, PASSWD, CREDENTIALS, _PAT or _PWD) in the environment of commands
   --unix-sockets    before Landlock ABI 9, let commands create unix sockets; they can then connect to
                     any socket by path, the D-Bus session bus and ssh-agent included
-  -y, --no-sandbox  run without Landlock (the model can then touch anything you can)
+  -y, --no-sandbox  run without Landlock (the model can then touch anything you can); --sandbox turns it
+                    back on to override saved config
   --built-in-loop   run the loop built into hx and leave .hx/loop.luau unread; without this, a
                     .hx/loop.luau that does not load stops hx
   -q, --quiet       leave out progress lines on stderr; the answer and errors still show
   --no-input        never prompt; with no task and stdin a terminal, fail instead
   -h, --help        show this text
   --version         show the version
+
+  Boolean flags saved in config can be overridden per run with --sandbox, --no-quiet, --input, --no-rpi,
+  --no-built-in-loop and --no-unix-sockets.
 
   Options go before the task: every word from the first one that is not an option on is the task.
   A value can follow its option as the next word or after =, as in --ro=PATH.
@@ -143,9 +152,57 @@ constexpr const char* kRpiWorkflow = "rpi";
 constexpr std::string_view kEfforts[] = {"low", "medium", "high", "xhigh"};
 
 constexpr std::string_view kOptionNames[] = {
-    "--model",         "--effort", "--ro",       "--rw",  "--keep-env", "--unix-sockets", "--no-sandbox", "--quiet",
-    "--no-input",      "--init",   "--full",     "--run", "--help",     "--version",      "--judge",      "--rpi",
-    "--built-in-loop", "--resume", "--endpoint",
+    "--model",
+    "--effort",
+    "--ro",
+    "--rw",
+    "--keep-env",
+    "--unix-sockets",
+    "--no-sandbox",
+    "--sandbox",
+    "--quiet",
+    "--no-quiet",
+    "--no-input",
+    "--input",
+    "--init",
+    "--full",
+    "--run",
+    "--help",
+    "--version",
+    "--judge",
+    "--rpi",
+    "--no-rpi",
+    "--built-in-loop",
+    "--no-built-in-loop",
+    "--no-unix-sockets",
+    "--resume",
+    "--endpoint",
+};
+
+constexpr std::string_view kConfigOptionNames[] = {
+    "--global",
+    "--local",
+    "--unset",
+    "--reset",
+    "--help",
+    "--model",
+    "--effort",
+    "--ro",
+    "--rw",
+    "--keep-env",
+    "--unix-sockets",
+    "--no-unix-sockets",
+    "--no-sandbox",
+    "--sandbox",
+    "--quiet",
+    "--no-quiet",
+    "--no-input",
+    "--input",
+    "--rpi",
+    "--no-rpi",
+    "--built-in-loop",
+    "--no-built-in-loop",
+    "--endpoint",
 };
 
 std::size_t distance(std::string_view a, std::string_view b) {
@@ -165,10 +222,11 @@ std::size_t distance(std::string_view a, std::string_view b) {
     return row[b.size()];
 }
 
-UsageError unknown_option(std::string_view arg) {
+UsageError unknown_option_from(std::string_view arg, std::span<const std::string_view> names,
+                               std::string_view help_hint) {
     std::string_view best;
     std::size_t best_distance = 3;
-    for (const std::string_view name : kOptionNames) {
+    for (const std::string_view name : names) {
         if (const std::size_t d = distance(arg, name); d < best_distance) {
             best = name;
             best_distance = d;
@@ -178,8 +236,17 @@ UsageError unknown_option(std::string_view arg) {
     if (!best.empty()) {
         message += fmt::format("; did you mean {}?", best);
     }
-    message += "\nRun 'hx --help' for the options. To give a task that starts with -, put -- before it.";
+    message += help_hint;
     return UsageError{message};
+}
+
+UsageError unknown_option(std::string_view arg) {
+    return unknown_option_from(
+        arg, kOptionNames, "\nRun 'hx --help' for the options. To give a task that starts with -, put -- before it.");
+}
+
+UsageError unknown_config_option(std::string_view arg) {
+    return unknown_option_from(arg, kConfigOptionNames, "\nRun 'hx config --help' for the config options.");
 }
 
 class OptionWord {
@@ -379,6 +446,168 @@ std::string ca_bundle() {
     return {};
 }
 
+std::string canonical_grant(std::string_view flag, std::string_view path) {
+    std::error_code ec;
+    const fs::path resolved = fs::canonical(path, ec);
+    if (ec) {
+        throw UsageError(fmt::format("{} {}: {}", flag, path, ec.message()));
+    }
+    return resolved.string();
+}
+
+std::vector<std::string> trusted_saved_grants(std::string_view flag, const std::vector<std::string>& paths,
+                                              const std::vector<fs::path>& writable) {
+    std::vector<std::string> resolved;
+    resolved.reserve(paths.size());
+    for (const std::string& path : paths) {
+        const std::optional<fs::path> trusted = path.starts_with('/') ? resolve_trusted(path, writable) : std::nullopt;
+        if (!trusted) {
+            throw UsageError(fmt::format(
+                "saved {} {:?} must be an absolute path that does not traverse a writable directory", flag, path));
+        }
+        resolved.push_back(trusted->string());
+    }
+    return resolved;
+}
+
+Options parse_config_args(const std::vector<std::string_view>& argv) {
+    Options options;
+    options.mode = Mode::Config;
+    ConfigAction& action = options.config;
+    std::vector<Endpoint> seen_endpoints;
+    for (std::size_t i = 1; i < argv.size(); ++i) {
+        const std::string_view word = argv[i];
+        if (word.size() < 2 || !word.starts_with('-')) {
+            throw UsageError(fmt::format("hx config takes options, not {:?}", word));
+        }
+        OptionWord option(argv, i);
+        const std::string_view arg = option.name();
+        if (arg == "-h" || arg == "--help") {
+            action.help = true;
+            return options;
+        }
+        if (arg == "-g" || arg == "--global") {
+            option.flag();
+            if (action.scope == ConfigScope::Local) {
+                throw UsageError("choose either -g/--global or -l/--local, not both");
+            }
+            action.scope = ConfigScope::Global;
+        } else if (arg == "-l" || arg == "--local") {
+            option.flag();
+            if (action.scope == ConfigScope::Global) {
+                throw UsageError("choose either -g/--global or -l/--local, not both");
+            }
+            action.scope = ConfigScope::Local;
+        } else if (arg == "--reset") {
+            option.flag();
+            action.reset = true;
+        } else if (arg == "--unset") {
+            action.unset.push_back(canonical_config_key(option.value("KEY")));
+        } else if (arg == "--model") {
+            action.set.model = option.value("NAME");
+        } else if (arg == "--effort") {
+            std::string level = option.value("LEVEL");
+            check_effort(level);
+            action.set.effort = std::move(level);
+        } else if (arg == "-y" || arg == "--no-sandbox") {
+            option.flag();
+            action.set.no_sandbox = true;
+        } else if (arg == "--sandbox") {
+            option.flag();
+            action.set.no_sandbox = false;
+        } else if (arg == "-q" || arg == "--quiet") {
+            option.flag();
+            action.set.quiet = true;
+        } else if (arg == "--no-quiet") {
+            option.flag();
+            action.set.quiet = false;
+        } else if (arg == "--no-input") {
+            option.flag();
+            action.set.no_input = true;
+        } else if (arg == "--input") {
+            option.flag();
+            action.set.no_input = false;
+        } else if (arg == "--rpi") {
+            option.flag();
+            action.set.rpi = true;
+        } else if (arg == "--no-rpi") {
+            option.flag();
+            action.set.rpi = false;
+        } else if (arg == "--built-in-loop") {
+            option.flag();
+            action.set.built_in_loop = true;
+        } else if (arg == "--no-built-in-loop") {
+            option.flag();
+            action.set.built_in_loop = false;
+        } else if (arg == "--unix-sockets") {
+            option.flag();
+            action.set.unix_sockets = true;
+        } else if (arg == "--no-unix-sockets") {
+            option.flag();
+            action.set.unix_sockets = false;
+        } else if (arg == "--ro") {
+            if (!action.set.read_paths) {
+                action.set.read_paths.emplace();
+            }
+            action.set.read_paths->push_back(canonical_grant("--ro", option.value("PATH")));
+        } else if (arg == "--rw") {
+            if (!action.set.write_paths) {
+                action.set.write_paths.emplace();
+            }
+            action.set.write_paths->push_back(canonical_grant("--rw", option.value("PATH")));
+        } else if (arg == "--keep-env") {
+            if (!action.set.keep_env) {
+                action.set.keep_env.emplace();
+            }
+            action.set.keep_env->push_back(option.value("NAME"));
+        } else if (arg == "--endpoint") {
+            std::string pair = option.value("NAME=URL");
+            seen_endpoints.push_back(named_endpoint(pair, seen_endpoints));
+            if (!action.set.endpoints) {
+                action.set.endpoints.emplace();
+            }
+            action.set.endpoints->push_back(std::move(pair));
+        } else if (arg == "--run" || arg == "--init" || arg == "--full" || arg == "--judge" || arg == "--resume" ||
+                   arg == "--version") {
+            throw UsageError(fmt::format("{} cannot be saved in config", arg));
+        } else {
+            throw unknown_config_option(arg);
+        }
+    }
+    const bool mutating = !is_empty(action.set) || !action.unset.empty() || action.reset;
+    if (mutating && action.scope == ConfigScope::All) {
+        throw UsageError("hx config needs -g/--global or -l/--local to change settings");
+    }
+    return options;
+}
+
+void merge_unique(std::vector<std::string>& dest, const std::vector<std::string>& src) {
+    for (const std::string& item : src) {
+        if (std::ranges::find(dest, item) == dest.end()) {
+            dest.push_back(item);
+        }
+    }
+}
+
+void merge_endpoints(std::vector<Endpoint>& dest, const std::vector<Endpoint>& src) {
+    for (const Endpoint& endpoint : src) {
+        if (const auto found = std::ranges::find(dest, endpoint.name, &Endpoint::name); found != dest.end()) {
+            *found = endpoint;
+        } else {
+            dest.push_back(endpoint);
+        }
+    }
+}
+
+void merge_endpoint_pairs(std::vector<Endpoint>& dest, const std::vector<std::string>& pairs) {
+    std::vector<Endpoint> layer;
+    layer.reserve(pairs.size());
+    for (const std::string& pair : pairs) {
+        layer.push_back(named_endpoint(pair, layer));
+    }
+    merge_endpoints(dest, layer);
+}
+
 }  // namespace
 
 std::string_view usage() noexcept {
@@ -386,6 +615,9 @@ std::string_view usage() noexcept {
 }
 
 Options parse_args(const std::vector<std::string_view>& argv) {
+    if (!argv.empty() && argv[0] == "config") {
+        return parse_config_args(argv);
+    }
     Options options;
     std::size_t i = 0;
     for (; i < argv.size(); ++i) {
@@ -407,8 +639,10 @@ Options parse_args(const std::vector<std::string_view>& argv) {
             options.keep_env.push_back(option.value("NAME"));
         } else if (arg == "--model") {
             options.model = option.value("NAME");
+            options.cli_set.model = options.model;
         } else if (arg == "--effort") {
             options.effort = option.value("LEVEL");
+            options.cli_set.effort = options.effort;
         } else if (arg == "--judge") {
             options.judge = option.value("KIT");
         } else if (arg == "--endpoint") {
@@ -418,21 +652,51 @@ Options parse_args(const std::vector<std::string_view>& argv) {
         } else if (arg == "--rpi") {
             option.flag();
             options.rpi = true;
+            options.cli_set.rpi = true;
+        } else if (arg == "--no-rpi") {
+            option.flag();
+            options.rpi = false;
+            options.cli_set.rpi = false;
         } else if (arg == "--built-in-loop") {
             option.flag();
             options.built_in_loop = true;
+            options.cli_set.built_in_loop = true;
+        } else if (arg == "--no-built-in-loop") {
+            option.flag();
+            options.built_in_loop = false;
+            options.cli_set.built_in_loop = false;
         } else if (arg == "--unix-sockets") {
             option.flag();
             options.unix_sockets = true;
+            options.cli_set.unix_sockets = true;
+        } else if (arg == "--no-unix-sockets") {
+            option.flag();
+            options.unix_sockets = false;
+            options.cli_set.unix_sockets = false;
         } else if (arg == "-y" || arg == "--no-sandbox") {
             option.flag();
             options.sandbox = false;
+            options.cli_set.no_sandbox = true;
+        } else if (arg == "--sandbox") {
+            option.flag();
+            options.sandbox = true;
+            options.cli_set.no_sandbox = false;
         } else if (arg == "-q" || arg == "--quiet") {
             option.flag();
             options.quiet = true;
+            options.cli_set.quiet = true;
+        } else if (arg == "--no-quiet") {
+            option.flag();
+            options.quiet = false;
+            options.cli_set.quiet = false;
         } else if (arg == "--no-input") {
             option.flag();
             options.no_input = true;
+            options.cli_set.no_input = true;
+        } else if (arg == "--input") {
+            option.flag();
+            options.no_input = false;
+            options.cli_set.no_input = false;
         } else if (arg == "-h" || arg == "--help") {
             options.mode = Mode::Help;
             return options;
@@ -463,6 +727,117 @@ Options parse_args(const std::vector<std::string_view>& argv) {
     options.args.assign(argv.begin() + static_cast<std::ptrdiff_t>(i), argv.end());
     check_combinations(options);
     return options;
+}
+
+void apply_config(Options& options, const ConfigStore& store, const fs::path& project) {
+    if (options.mode != Mode::Agent && options.mode != Mode::Script) {
+        return;
+    }
+
+    const auto pick_string = [&](const std::optional<std::string>& cli, const std::optional<std::string>& local,
+                                 const std::optional<std::string>& global) -> std::optional<std::string> {
+        if (cli) {
+            return cli;
+        }
+        if (local) {
+            return local;
+        }
+        return global;
+    };
+    const auto pick_bool = [&](const std::optional<bool>& cli, const std::optional<bool>& local,
+                               const std::optional<bool>& global, bool fallback) -> bool {
+        if (cli) {
+            return *cli;
+        }
+        if (local) {
+            return *local;
+        }
+        if (global) {
+            return *global;
+        }
+        return fallback;
+    };
+
+    const ConfigLayer empty_layer;
+    const ConfigLayer& local = store.local ? *store.local : empty_layer;
+    const ConfigLayer& global = store.global;
+
+    if (const std::optional<std::string> model = pick_string(options.cli_set.model, local.model, global.model)) {
+        options.model = *model;
+    }
+    if (const std::optional<std::string> effort = pick_string(options.cli_set.effort, local.effort, global.effort)) {
+        options.effort = *effort;
+    }
+    options.sandbox = !pick_bool(options.cli_set.no_sandbox, local.no_sandbox, global.no_sandbox, false);
+    options.quiet = pick_bool(options.cli_set.quiet, local.quiet, global.quiet, false);
+    options.no_input = pick_bool(options.cli_set.no_input, local.no_input, global.no_input, false);
+    options.unix_sockets = pick_bool(options.cli_set.unix_sockets, local.unix_sockets, global.unix_sockets, false);
+    if (options.mode == Mode::Agent) {
+        options.rpi = pick_bool(options.cli_set.rpi, local.rpi, global.rpi, false);
+        options.built_in_loop =
+            pick_bool(options.cli_set.built_in_loop, local.built_in_loop, global.built_in_loop, false);
+    }
+
+    const auto merge_list = [&](const std::optional<std::vector<std::string>>& global_list,
+                                const std::optional<std::vector<std::string>>& local_list,
+                                std::vector<std::string>& cli_list) {
+        std::vector<std::string> merged;
+        if (global_list) {
+            merge_unique(merged, *global_list);
+        }
+        if (local_list) {
+            merge_unique(merged, *local_list);
+        }
+        merge_unique(merged, cli_list);
+        cli_list = std::move(merged);
+    };
+
+    std::vector<fs::path> writable{project};
+    for (const std::string& path : options.write_paths) {
+        std::error_code ec;
+        if (fs::path whole = fs::canonical(path, ec); !ec) {
+            writable.push_back(std::move(whole));
+        }
+    }
+    std::optional<std::vector<std::string>> global_rw;
+    if (global.write_paths) {
+        global_rw = trusted_saved_grants("--rw", *global.write_paths, writable);
+        for (const std::string& path : *global_rw) {
+            writable.emplace_back(path);
+        }
+    }
+    std::optional<std::vector<std::string>> local_rw;
+    if (local.write_paths) {
+        local_rw = trusted_saved_grants("--rw", *local.write_paths, writable);
+        for (const std::string& path : *local_rw) {
+            writable.emplace_back(path);
+        }
+    }
+    merge_list(global_rw, local_rw, options.write_paths);
+
+    std::optional<std::vector<std::string>> global_ro;
+    if (global.read_paths) {
+        global_ro = trusted_saved_grants("--ro", *global.read_paths, writable);
+    }
+    std::optional<std::vector<std::string>> local_ro;
+    if (local.read_paths) {
+        local_ro = trusted_saved_grants("--ro", *local.read_paths, writable);
+    }
+    merge_list(global_ro, local_ro, options.read_paths);
+    merge_list(global.keep_env, local.keep_env, options.keep_env);
+
+    std::vector<Endpoint> merged_endpoints;
+    if (global.endpoints) {
+        merge_endpoint_pairs(merged_endpoints, *global.endpoints);
+    }
+    if (local.endpoints) {
+        merge_endpoint_pairs(merged_endpoints, *local.endpoints);
+    }
+    merge_endpoints(merged_endpoints, options.endpoints);
+    options.endpoints = std::move(merged_endpoints);
+
+    check_effort(options.effort);
+    check_combinations(options);
 }
 
 int init_project(bool full) {

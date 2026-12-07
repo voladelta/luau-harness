@@ -18,8 +18,8 @@ hx --resume last "now add the tests"        # go on from the last conversation s
 ## The idea
 
 - **The host is a kernel, not a framework.** It gives Luau a POST to the endpoints it holds the keys for, a
-  shell, file access and JSON. That is all. There is no plugin system, package format, permission prompt or
-  configuration file.
+  shell, file access and JSON. That is all. There is no plugin system or package format; `hx config` saves
+  only CLI defaults outside the wall.
 - **The loop belongs to the project.** `hx --init` writes `.hx/loop.luau`, a short file that loads the loop built
   into hx and changes what this project needs: the model, the prompt, the functions, the retry and compaction
   rules. What it leaves alone keeps up with hx. `hx --init --full` copies the whole built-in loop instead, and
@@ -62,6 +62,7 @@ hx [options] --run FILE [ARGS...]   run a Luau script with the host primitives (
 hx --init [--full]                  write .hx/loop.luau, which starts from the built-in loop (--full: a copy)
 hx --judge KIT [options] [TASK...]  run the agent with a judge: only what it submits and the kit confirms counts
 hx --rpi [options] [TASK...]        run the agent as a lead: it plans, its agents implement, it verifies
+hx config [-g|-l] [options]         view or save default options globally (-g/--global) or per project (-l/--local)
 hx --help | --version
 ```
 
