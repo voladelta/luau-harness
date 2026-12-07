@@ -342,43 +342,6 @@ bool within(const fs::path& path, const std::vector<fs::path>& roots) {
     return std::ranges::any_of(roots, [&](const fs::path& root) { return beneath(path, root); });
 }
 
-std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<fs::path>& writable) {
-    constexpr int kMaxLinks = 40;
-    std::deque<fs::path> pending(path.begin(), path.end());
-    fs::path resolved = "/";
-    int links = 0;
-    while (!pending.empty()) {
-        const fs::path part = std::move(pending.front());
-        pending.pop_front();
-        if (part.empty() || part == "/" || part == ".") {
-            continue;
-        }
-        if (part == "..") {
-            std::error_code ec;
-            if (within(resolved, writable) || !fs::is_directory(resolved, ec)) {
-                return std::nullopt;
-            }
-            resolved = resolved.parent_path();
-            continue;
-        }
-        fs::path next = resolved / part;
-        std::error_code ec;
-        if (!fs::is_symlink(next, ec)) {
-            resolved = std::move(next);
-            continue;
-        }
-        const fs::path target = fs::read_symlink(next, ec);
-        if (ec || within(resolved, writable) || ++links > kMaxLinks) {
-            return std::nullopt;
-        }
-        if (target.is_absolute()) {
-            resolved = "/";
-        }
-        pending.insert(pending.begin(), target.begin(), target.end());
-    }
-    return resolved;
-}
-
 void add_path_rules(std::vector<Rule>& rules, const std::vector<fs::path>& writable) {
     std::vector<fs::path> readable = writable;
     for (const Rule& rule : rules) {
@@ -461,6 +424,43 @@ void keep_off(std::vector<Rule>& rules, Rule rule, const fs::path& project) {
 }
 
 }  // namespace
+
+std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<fs::path>& writable) {
+    constexpr int kMaxLinks = 40;
+    std::deque<fs::path> pending(path.begin(), path.end());
+    fs::path resolved = "/";
+    int links = 0;
+    while (!pending.empty()) {
+        const fs::path part = std::move(pending.front());
+        pending.pop_front();
+        if (part.empty() || part == "/" || part == ".") {
+            continue;
+        }
+        if (part == "..") {
+            std::error_code ec;
+            if (within(resolved, writable) || !fs::is_directory(resolved, ec)) {
+                return std::nullopt;
+            }
+            resolved = resolved.parent_path();
+            continue;
+        }
+        fs::path next = resolved / part;
+        std::error_code ec;
+        if (!fs::is_symlink(next, ec)) {
+            resolved = std::move(next);
+            continue;
+        }
+        const fs::path target = fs::read_symlink(next, ec);
+        if (ec || within(resolved, writable) || ++links > kMaxLinks) {
+            return std::nullopt;
+        }
+        if (target.is_absolute()) {
+            resolved = "/";
+        }
+        pending.insert(pending.begin(), target.begin(), target.end());
+    }
+    return resolved;
+}
 
 WallPolicy::WallPolicy(fs::path project, std::vector<std::string> read_paths, std::vector<std::string> write_paths,
                        bool unix_sockets)

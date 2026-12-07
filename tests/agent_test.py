@@ -4269,6 +4269,22 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.tool_results()[0].strip(), "0:NESTED-OK")
 
+        in_project_cfg = os.path.join(self.project, ".config")
+        os.makedirs(os.path.join(in_project_cfg, "hx"), exist_ok=True)
+        with open(os.path.join(in_project_cfg, "hx", "config.json"), "w") as f:
+            json.dump({"no-sandbox": True, "effort": "low"}, f)
+        refused = self.run_hx("config", "-g", "--effort", "low", XDG_CONFIG_HOME=in_project_cfg)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("inside the project directory", refused.stderr)
+        self.model.requests.clear()
+        done = self.run_hx("stay walled", XDG_CONFIG_HOME=in_project_cfg, script=[
+            call("lua", {"code": "return tostring(host.sandboxed)"}),
+            say("done"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.tool_results()[0], "true")
+        self.assertEqual(self.model.requests[0]["generation_config"]["thinking_level"], "high")
+
 
 JOBS = int(os.environ.get("HX_TEST_JOBS") or 2 * (os.cpu_count() or 1))
 

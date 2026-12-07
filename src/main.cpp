@@ -739,13 +739,19 @@ int run(const std::vector<std::string_view>& argv) {
     hx::Options options = hx::parse_args(argv);
     if (options.mode == hx::Mode::Config) {
         std::optional<fs::path> project;
-        if (!options.config.help && options.config.scope != hx::ConfigScope::Global) {
-            project = project_path();
+        if (!options.config.help) {
+            std::error_code ec;
+            if (fs::path cwd = fs::canonical(fs::current_path(ec), ec); !ec) {
+                project = std::move(cwd);
+            } else if (options.config.scope != hx::ConfigScope::Global) {
+                throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
+            }
         }
         return hx::run_config(options.config, project);
     }
     if (options.mode == hx::Mode::Agent || options.mode == hx::Mode::Script) {
-        hx::apply_config(options, hx::load_config(project_path()));
+        const fs::path project = project_path();
+        hx::apply_config(options, hx::load_config(project, options.write_paths));
     }
     if (options.mode == hx::Mode::Agent && !options.no_input && !options.judge && options.sandbox &&
         isatty(STDIN_FILENO) != 0) {

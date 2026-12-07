@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <filesystem>
@@ -10,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -19,6 +21,7 @@
 #include <fmt/format.h>
 #include <yyjson.h>
 
+#include "sandbox.h"
 #include "sys.h"
 
 namespace hx {
@@ -442,13 +445,25 @@ std::optional<fs::path> config_file_path() {
     return fs::path(dir) / "hx" / "config.json";
 }
 
-ConfigStore load_config(const fs::path& project) {
+ConfigStore load_config(const fs::path& project, const std::vector<std::string>& cli_write_paths) {
     ConfigStore store;
     store.path = config_file_path();
     if (!store.path) {
         return store;
     }
-    ConfigFile file = read_config_file(*store.path, true);
+    std::vector<fs::path> writable{project};
+    for (const std::string& path : cli_write_paths) {
+        std::error_code ec;
+        if (fs::path whole = fs::canonical(path, ec); !ec) {
+            writable.push_back(std::move(whole));
+        }
+    }
+    const std::optional<fs::path> trusted = resolve_trusted(*store.path, writable);
+    if (!trusted || std::ranges::any_of(writable, [&](const fs::path& root) { return beneath(*trusted, root); })) {
+        store.path.reset();
+        return store;
+    }
+    ConfigFile file = read_config_file(*trusted, true);
     store.global = std::move(file.global);
     if (const auto found = file.projects.find(project.string()); found != file.projects.end()) {
         store.local = std::move(found->second);
@@ -506,6 +521,13 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
     const bool mutating = !is_empty(action.set) || !action.unset.empty() || action.reset;
     if (mutating && !path) {
         throw UsageError("cannot find config directory: set HOME or XDG_CONFIG_HOME");
+    }
+    if (mutating && project) {
+        const std::vector<fs::path> writable{*project};
+        const std::optional<fs::path> trusted = resolve_trusted(*path, writable);
+        if (!trusted || beneath(*trusted, *project)) {
+            throw UsageError("refusing to write config inside the project directory: the model could rewrite it");
+        }
     }
 
     ConfigFile file = path ? read_config_file(*path) : ConfigFile{};
