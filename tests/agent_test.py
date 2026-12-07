@@ -4257,6 +4257,18 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
         with open(cfg_path) as f:
             self.assertEqual(json.load(f), {"effort": "medium"})
 
+        nested = os.path.join(self.project, "nested.luau")
+        with open(nested, "w") as f:
+            f.write('print("NESTED-OK")\n')
+        self.model.requests.clear()
+        done = self.run_hx("--ro", os.path.dirname(HX), "run nested", script=[
+            call("lua", {"code": f'local r = host.sh({{ {json.dumps(HX)}, "-q", "--run", "nested.luau" }}); '
+                                 f'return tostring(r.code) .. ":" .. r.out'}),
+            say("done"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.tool_results()[0].strip(), "0:NESTED-OK")
+
 
 JOBS = int(os.environ.get("HX_TEST_JOBS") or 2 * (os.cpu_count() or 1))
 

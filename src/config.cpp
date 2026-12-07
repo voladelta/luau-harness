@@ -157,10 +157,10 @@ ConfigLayer parse_layer(const yyjson_val* object, const fs::path& path, std::str
     return layer;
 }
 
-ConfigFile read_config_file(const fs::path& path) {
+ConfigFile read_config_file(const fs::path& path, bool ignore_denied = false) {
     std::error_code ec;
     std::string text = read_file(path, ec);
-    if (ec == std::errc::no_such_file_or_directory) {
+    if (ec == std::errc::no_such_file_or_directory || (ignore_denied && ec == std::errc::permission_denied)) {
         return {};
     }
     if (ec) {
@@ -448,7 +448,7 @@ ConfigStore load_config(const fs::path& project) {
     if (!store.path) {
         return store;
     }
-    ConfigFile file = read_config_file(*store.path);
+    ConfigFile file = read_config_file(*store.path, true);
     store.global = std::move(file.global);
     if (const auto found = file.projects.find(project.string()); found != file.projects.end()) {
         store.local = std::move(found->second);
