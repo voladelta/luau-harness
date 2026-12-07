@@ -751,7 +751,7 @@ int run(const std::vector<std::string_view>& argv) {
     }
     if (options.mode == hx::Mode::Agent || options.mode == hx::Mode::Script) {
         const fs::path project = project_path();
-        hx::apply_config(options, hx::load_config(project, options.write_paths));
+        hx::apply_config(options, hx::load_config(project, options.write_paths), project);
     }
     if (options.mode == hx::Mode::Agent && !options.no_input && !options.judge && options.sandbox &&
         isatty(STDIN_FILENO) != 0) {

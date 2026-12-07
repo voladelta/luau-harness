@@ -24,6 +24,7 @@
 #include <fmt/format.h>
 
 #include "embedded.h"
+#include "sandbox.h"
 #include "sys.h"
 #include "vm.h"
 
@@ -445,6 +446,30 @@ std::string ca_bundle() {
     return {};
 }
 
+std::string canonical_grant(std::string_view flag, std::string_view path) {
+    std::error_code ec;
+    const fs::path resolved = fs::canonical(path, ec);
+    if (ec) {
+        throw UsageError(fmt::format("{} {}: {}", flag, path, ec.message()));
+    }
+    return resolved.string();
+}
+
+std::vector<std::string> trusted_saved_grants(std::string_view flag, const std::vector<std::string>& paths,
+                                              const std::vector<fs::path>& writable) {
+    std::vector<std::string> resolved;
+    resolved.reserve(paths.size());
+    for (const std::string& path : paths) {
+        const std::optional<fs::path> trusted = path.starts_with('/') ? resolve_trusted(path, writable) : std::nullopt;
+        if (!trusted) {
+            throw UsageError(fmt::format(
+                "saved {} {:?} must be an absolute path that does not traverse a writable directory", flag, path));
+        }
+        resolved.push_back(trusted->string());
+    }
+    return resolved;
+}
+
 Options parse_config_args(const std::vector<std::string_view>& argv) {
     Options options;
     options.mode = Mode::Config;
@@ -524,12 +549,12 @@ Options parse_config_args(const std::vector<std::string_view>& argv) {
             if (!action.set.read_paths) {
                 action.set.read_paths.emplace();
             }
-            action.set.read_paths->push_back(option.value("PATH"));
+            action.set.read_paths->push_back(canonical_grant("--ro", option.value("PATH")));
         } else if (arg == "--rw") {
             if (!action.set.write_paths) {
                 action.set.write_paths.emplace();
             }
-            action.set.write_paths->push_back(option.value("PATH"));
+            action.set.write_paths->push_back(canonical_grant("--rw", option.value("PATH")));
         } else if (arg == "--keep-env") {
             if (!action.set.keep_env) {
                 action.set.keep_env.emplace();
@@ -704,7 +729,7 @@ Options parse_args(const std::vector<std::string_view>& argv) {
     return options;
 }
 
-void apply_config(Options& options, const ConfigStore& store) {
+void apply_config(Options& options, const ConfigStore& store, const fs::path& project) {
     if (options.mode != Mode::Agent && options.mode != Mode::Script) {
         return;
     }
@@ -766,8 +791,39 @@ void apply_config(Options& options, const ConfigStore& store) {
         merge_unique(merged, cli_list);
         cli_list = std::move(merged);
     };
-    merge_list(global.read_paths, local.read_paths, options.read_paths);
-    merge_list(global.write_paths, local.write_paths, options.write_paths);
+
+    std::vector<fs::path> writable{project};
+    for (const std::string& path : options.write_paths) {
+        std::error_code ec;
+        if (fs::path whole = fs::canonical(path, ec); !ec) {
+            writable.push_back(std::move(whole));
+        }
+    }
+    std::optional<std::vector<std::string>> global_rw;
+    if (global.write_paths) {
+        global_rw = trusted_saved_grants("--rw", *global.write_paths, writable);
+        for (const std::string& path : *global_rw) {
+            writable.emplace_back(path);
+        }
+    }
+    std::optional<std::vector<std::string>> local_rw;
+    if (local.write_paths) {
+        local_rw = trusted_saved_grants("--rw", *local.write_paths, writable);
+        for (const std::string& path : *local_rw) {
+            writable.emplace_back(path);
+        }
+    }
+    merge_list(global_rw, local_rw, options.write_paths);
+
+    std::optional<std::vector<std::string>> global_ro;
+    if (global.read_paths) {
+        global_ro = trusted_saved_grants("--ro", *global.read_paths, writable);
+    }
+    std::optional<std::vector<std::string>> local_ro;
+    if (local.read_paths) {
+        local_ro = trusted_saved_grants("--ro", *local.read_paths, writable);
+    }
+    merge_list(global_ro, local_ro, options.read_paths);
     merge_list(global.keep_env, local.keep_env, options.keep_env);
 
     std::vector<Endpoint> merged_endpoints;

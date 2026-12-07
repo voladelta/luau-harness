@@ -4285,6 +4285,33 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
         self.assertEqual(self.tool_results()[0], "true")
         self.assertEqual(self.model.requests[0]["generation_config"]["thinking_level"], "high")
 
+        allowed_dir = os.path.join(self.root, "allowed")
+        secret_dir = os.path.join(self.root, "secret")
+        os.makedirs(allowed_dir)
+        os.makedirs(secret_dir)
+        with open(os.path.join(secret_dir, "s.txt"), "w") as f:
+            f.write("TOP-SECRET")
+        link = os.path.join(self.project, "link")
+        os.symlink(allowed_dir, link)
+        self.assertEqual(self.run_hx("config", "-l", "--ro", "link").returncode, 0)
+        os.unlink(link)
+        os.symlink(secret_dir, link)
+        self.model.requests.clear()
+        done = self.run_hx("check redirect", script=[
+            call("lua", {"code": f'local t, e = host.read({json.dumps(os.path.join(secret_dir, "s.txt"))}); '
+                                 f'return tostring(t or e)'}),
+            say("done"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Permission denied", self.tool_results()[0])
+        self.assertNotIn("TOP-SECRET", self.tool_results()[0])
+
+        with open(cfg_path, "w") as f:
+            json.dump({"ro": [link]}, f)
+        rejected = self.run_hx("should reject mutable grant")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("must be an absolute path that does not traverse a writable directory", rejected.stderr)
+
 
 JOBS = int(os.environ.get("HX_TEST_JOBS") or 2 * (os.cpu_count() or 1))
 

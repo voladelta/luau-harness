@@ -39,7 +39,7 @@ struct Options {
 
 [[nodiscard]] std::string_view usage() noexcept;
 [[nodiscard]] Options parse_args(const std::vector<std::string_view>& argv);
-void apply_config(Options& options, const ConfigStore& store);
+void apply_config(Options& options, const ConfigStore& store, const std::filesystem::path& project);
 int init_project(bool full);
 [[nodiscard]] HostConfig build_host_config(const Options& options);
 [[nodiscard]] std::optional<std::string> read_script(const Options& options);
