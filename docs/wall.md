@@ -15,9 +15,10 @@ directory. A `PATH` entry that is `/`, the home directory or a directory that ho
 relative entries. To run with a narrower wall, narrow `PATH`: `PATH=/usr/bin:/bin hx "..."`.
 
 What a toolchain needs beyond its programs takes a flag, for example
-`hx --ro ~/.rustup --rw ~/.cargo/registry "..."` for rustup's toolchains and cargo's downloads. The flags and
-`PATH` come from your command line and environment on purpose: nothing inside the project, which the model can
-write, can widen the wall. That holds for links too. A link the model could have made, one that lies in the
+`hx --ro ~/.rustup --rw ~/.cargo/registry "..."` for rustup's toolchains and cargo's downloads. The flags,
+saved `hx config` defaults (stored in `$XDG_CONFIG_HOME/hx/config.json` outside the wall, including `-l`/`--local`
+per-project entries) and `PATH` come from outside the project on purpose: nothing inside the project, which the
+model can write, can widen the wall. That holds for links too. A link the model could have made, one that lies in the
 project or under a `--rw` path, opens nothing, and neither does a `PATH` entry, a trust root or a git file that
 is reached through such a link: with `.venv/bin` on your `PATH`, a link planted there to `~/.ssh` leaves `~/.ssh`
 closed. A virtual environment in the project whose `python` is a link into your home directory therefore needs

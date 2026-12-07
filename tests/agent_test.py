@@ -251,7 +251,8 @@ class AgentTest(unittest.TestCase):
 
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
-               if not k.lower().endswith("_proxy") and not k.startswith("HX_") and k != "GEMINI_API_KEY"}
+               if not k.lower().endswith("_proxy") and not k.startswith("HX_") and
+               k not in ("GEMINI_API_KEY", "XDG_CONFIG_HOME")}
         env.update(HOME=self.home, HX_API_URL=self.model.url, GEMINI_API_KEY=KEY,
                    NO_PROXY="127.0.0.1", EXA_API_KEY="")
         env.update(extra)
@@ -4138,6 +4139,123 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
         self.assertIn("agents: the judge still owes a verdict", results[4])
         self.assertIn("host.spawn: cannot spawn while the judge owes a verdict", results[4])
         self.assertIn("Trial 1.", results[5])
+
+    def test_config_global_and_local_precedence(self):
+        outside = os.path.join(self.root, "outside.txt")
+        with open(outside, "w") as f:
+            f.write("OUTSIDE-SECRET")
+        other_project = os.path.join(self.root, "other-project")
+        os.makedirs(other_project)
+
+        saved = self.run_hx("config", "-g", "--effort", "medium", "-y")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertIn("effort = medium", saved.stdout)
+        self.assertIn("no-sandbox = true", saved.stdout)
+
+        cfg_path = os.path.join(self.home, ".config", "hx", "config.json")
+        self.assertTrue(os.path.exists(cfg_path))
+
+        probe = f'local text, err = host.read({json.dumps(outside)}); return tostring(host.sandboxed) .. ":" .. (text or err)'
+        done = self.run_hx("hi", script=[call("lua", {"code": probe}), say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.model.requests[0]["generation_config"]["thinking_level"], "medium")
+        self.assertEqual(self.tool_results()[0], "false:OUTSIDE-SECRET")
+
+        local_saved = self.run_hx("config", "--local", "--model", "carbon", "--effort", "low", "--sandbox")
+        self.assertEqual(local_saved.returncode, 0, local_saved.stderr)
+        self.assertIn("model = carbon", local_saved.stdout)
+        self.assertIn("effort = low", local_saved.stdout)
+        self.assertIn("no-sandbox = false", local_saved.stdout)
+
+        self.model.requests.clear()
+        done = self.run_hx("hi", script=[call("lua", {"code": probe}), say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.model.requests[0]["model"], "gemini-4-carbon")
+        self.assertEqual(self.model.requests[0]["generation_config"]["thinking_level"], "low")
+        self.assertTrue(self.tool_results()[0].startswith("true:"), self.tool_results()[0])
+        self.assertNotIn("OUTSIDE-SECRET", self.tool_results()[0])
+
+        self.model.requests.clear()
+        done = self.run_hx("--effort", "high", "-y", "hi", script=[call("lua", {"code": probe}), say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.model.requests[0]["model"], "gemini-4-carbon")
+        self.assertEqual(self.model.requests[0]["generation_config"]["thinking_level"], "high")
+        self.assertEqual(self.tool_results()[0], "false:OUTSIDE-SECRET")
+
+        self.model.requests.clear()
+        self.model.script = [call("lua", {"code": probe}), say("ok")]
+        other = subprocess.run([HX, "hi"], cwd=other_project, env=self.env(),
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertEqual(self.model.requests[0]["model"], "gemini-4-hydrogen")
+        self.assertEqual(self.model.requests[0]["generation_config"]["thinking_level"], "medium")
+        self.assertEqual(self.tool_results()[0], "false:OUTSIDE-SECRET")
+
+    def test_config_merge_unset_reset_and_script_mode(self):
+        d1 = os.path.join(self.root, "d1")
+        d2 = os.path.join(self.root, "d2")
+        d3 = os.path.join(self.root, "d3")
+        for d, text in ((d1, "ONE"), (d2, "TWO"), (d3, "THREE")):
+            os.makedirs(d)
+            with open(os.path.join(d, "f.txt"), "w") as f:
+                f.write(text)
+
+        self.assertEqual(self.run_hx("config", "--global", "--ro", d1, "--rpi").returncode, 0)
+        self.assertEqual(self.run_hx("config", "-l", "--ro", d2).returncode, 0)
+
+        shown = self.run_hx("config")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn(f"ro = {d1}", shown.stdout)
+        self.assertIn("rpi = true", shown.stdout)
+        self.assertIn(f"ro = {d2}", shown.stdout)
+
+        script_path = os.path.join(self.project, "check.luau")
+        with open(script_path, "w") as f:
+            f.write(f'print(assert(host.read({json.dumps(os.path.join(d1, "f.txt"))})) .. '
+                    f'assert(host.read({json.dumps(os.path.join(d2, "f.txt"))})) .. '
+                    f'assert(host.read({json.dumps(os.path.join(d3, "f.txt"))})))\n')
+        ran = self.run_hx("--ro", d3, "--run", script_path)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.strip(), "ONETWOTHREE")
+
+        unset = self.run_hx("config", "-g", "--unset", "rpi", "--unset", "ro")
+        self.assertEqual(unset.returncode, 0, unset.stderr)
+        self.assertIn("(none)", unset.stdout)
+
+        reset = self.run_hx("config", "-l", "--reset")
+        self.assertEqual(reset.returncode, 0, reset.stderr)
+        self.assertIn("(none)", reset.stdout)
+        with open(os.path.join(self.home, ".config", "hx", "config.json")) as f:
+            data = json.load(f)
+        self.assertEqual(data, {})
+
+    def test_config_validation_and_wall_isolation(self):
+        no_scope = self.run_hx("config", "--effort", "medium")
+        self.assertEqual(no_scope.returncode, 2)
+        self.assertIn("-g/--global or -l/--local", no_scope.stderr)
+
+        both = self.run_hx("config", "-g", "-l", "--effort", "medium")
+        self.assertEqual(both.returncode, 2)
+        self.assertIn("not both", both.stderr)
+
+        bad_effort = self.run_hx("config", "-g", "--effort", "turbo")
+        self.assertEqual(bad_effort.returncode, 2)
+        self.assertIn("low, medium, high and xhigh", bad_effort.stderr)
+
+        bad_opt = self.run_hx("config", "-g", "--resume", "last")
+        self.assertEqual(bad_opt.returncode, 2)
+        self.assertIn("cannot be saved in config", bad_opt.stderr)
+
+        self.assertEqual(self.run_hx("config", "-g", "--effort", "medium").returncode, 0)
+        cfg_path = os.path.join(self.home, ".config", "hx", "config.json")
+        probe = (f'local _, rerr = host.read({json.dumps(cfg_path)}); '
+                 f'local _, werr = host.write({json.dumps(cfg_path)}, "{{}}"); '
+                 f'return tostring(rerr) .. " | " .. tostring(werr)')
+        done = self.run_hx("--", "config", "check", script=[call("lua", {"code": probe}), say("blocked")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Permission denied", self.tool_results()[0])
+        with open(cfg_path) as f:
+            self.assertEqual(json.load(f), {"effort": "medium"})
 
 
 JOBS = int(os.environ.get("HX_TEST_JOBS") or 2 * (os.cpu_count() or 1))

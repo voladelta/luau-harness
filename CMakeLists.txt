@@ -100,7 +100,7 @@ foreach(path IN LISTS HX_SKILL_FILES)
 endforeach()
 configure_file(src/embedded.h.in embedded.h @ONLY)
 
-add_executable(hx src/main.cpp src/cli.cpp src/vm.cpp src/host.cpp src/host_files.cpp src/host_sh.cpp src/json.cpp src/sandbox.cpp)
+add_executable(hx src/main.cpp src/cli.cpp src/config.cpp src/vm.cpp src/host.cpp src/host_files.cpp src/host_sh.cpp src/json.cpp src/sandbox.cpp)
 target_include_directories(hx PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(hx PRIVATE Luau.Compiler Luau.VM yyjson fmt::fmt-header-only CURL::libcurl)
 target_compile_options(
@@ -135,6 +135,7 @@ if(BUILD_TESTING)
     file(MAKE_DIRECTORY ${test_dir})
     add_test(NAME ${test_name} COMMAND hx -q --ro ${CMAKE_CURRENT_SOURCE_DIR}/tests --run ${test_file}
              WORKING_DIRECTORY ${test_dir})
+    set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "XDG_CONFIG_HOME=${test_dir}/.no-config")
   endforeach()
   add_test(NAME agent COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_test.py $<TARGET_FILE:hx>)
 

@@ -6,6 +6,7 @@ hx [options] --run FILE [ARGS...]   run a Luau script with the host primitives (
 hx --init [--full]                  write .hx/loop.luau, which starts from the built-in loop (--full: a copy)
 hx --judge KIT [options] [TASK...]  run the agent with a judge: only what it submits and the kit confirms counts
 hx --rpi [options] [TASK...]        run the agent as a lead: it plans, its agents implement, it verifies
+hx config [-g|-l] [options]         view or save default options globally (-g/--global) or per project (-l/--local)
 hx --help | --version
 ```
 
@@ -30,7 +31,7 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | `--endpoint NAME=URL` | one more endpoint for `host.post(NAME, body)`, for an extension of your own. Its key is read from `NAME_API_KEY`, upper-cased with `-` as `_` (`my-api` has `MY_API_API_KEY`), taken out of the environment like the other keys and sent as a Bearer token to that URL only. May be given more than once |
 | `--keep-env NAME` | keep a secret-looking variable in the environment of commands |
 | `--unix-sockets` | before Landlock ABI 9, let commands create unix sockets (see [The wall](wall.md)) |
-| `-y`, `--no-sandbox` | run without Landlock; the model is told it is not confined |
+| `-y`, `--no-sandbox` | run without Landlock; the model is told it is not confined (`--sandbox` turns it back on to override saved config) |
 | `--built-in-loop` | run the loop built into hx and leave `.hx/loop.luau` unread. Without it, a `.hx/loop.luau` that does not load stops hx with exit status 2 |
 | `-q`, `--quiet` | leave out progress lines; the answer, warnings and errors still show |
 | `--no-input` | never prompt: with no task and stdin a terminal, fail instead of waiting |
@@ -48,3 +49,22 @@ terminated. A misspelt option is refused with the closest real one suggested; no
 
 At the prompt, each line is a message and a pasted message of many lines is one message (in a terminal that
 supports bracketed paste); Ctrl-C stops the current turn and Ctrl-D leaves.
+
+## Saved defaults (`hx config`)
+
+`hx config` saves default CLI options in `$XDG_CONFIG_HOME/hx/config.json` (`~/.config/hx/config.json` by
+default), outside the Landlock wall. Both global (`-g`/`--global`) and per-project (`-l`/`--local`, keyed by the
+current directory's canonical path) settings live there, so nothing inside the project can weaken or widen the wall.
+
+```
+hx config -g --effort medium -y        # set global defaults
+hx config -l --model carbon --sandbox  # override for this project
+hx config                              # show global and local config
+hx config -g --unset no-sandbox        # remove one key
+hx config -l --reset                   # clear local config for this project
+```
+
+Precedence is defaults < global < local < command line. List options (`--ro`, `--rw`, `--keep-env`, `--endpoint`)
+merge across scopes; scalar and boolean options override. Boolean flags saved in config can be turned off for a
+single run or in local config with `--sandbox`, `--no-quiet`, `--input`, `--no-rpi`, `--no-built-in-loop` and
+`--no-unix-sockets`. To pass a task whose first word is `config`, put `--` before it (`hx -- config ...`).
