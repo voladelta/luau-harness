@@ -22,6 +22,18 @@ local function script(...)
 	answers = { ... }
 end
 
+for _, name in { "_check", "_files", "_format", "_http" } do
+	assert(host.write(".hx/ext/" .. name .. ".luau", "return { project = true }"))
+	check("project helper wins for direct calls " .. name, loop.ext(name).project, true)
+end
+assert(host.write(".hx/ext/mine.luau", 'return ext("_check")'))
+check("project imports still use project helpers", loop.ext("mine"), loop.ext("_check"))
+assert(host.write(".hx/sample.csv", "n\n12\n"))
+check("tracked reads use bundled validation", loop.tools[1].run({ code = 'return host.read(".hx/sample.csv")' }), "n\n12\n")
+check("CSV uses its bundled loader", loop.ext("csv").load(".hx/sample.csv")[1].n, "12")
+check("data uses its bundled loader", loop.ext("data").load(".hx/sample.csv")[1].n, "12")
+check("loading built-ins leaves the project helper cached", loop.ext("mine"), loop.ext("_check"))
+
 host.endpoints = { exa = false, contents = false }
 raises("search without a key", "without EXA_API_KEY", loop.ext("web").search, "luau")
 raises("fetch without a key", "without EXA_API_KEY", loop.ext("web").fetch, "https://luau.org")
@@ -155,6 +167,7 @@ check("the project's own web takes the built-in one's place", select(2, pcall(fu
 end)), "own")
 host.sh("rm .hx/ext/web.luau")
 check("and the built-in one is back when the file is gone", type(loop.ext("web").fetch), "function")
+check("removing an override reloads the built-in", loop.ext("web") ~= web, true)
 
 host.write(".hx/ext/noisy.luau", "-- prints\nreturn { f = function() print('EXT-PRINT', 1) return 'value' end }\n")
 check("an extension's print reaches the tool result",

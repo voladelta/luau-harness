@@ -217,17 +217,21 @@ end
 local lookup: (any, string) -> any
 local builtin_lookup: (any, string) -> any
 
-function M.ext(name: string): any
+local function load_extension(name: string, private: boolean): any
 	if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
 		error("an extension name is letters, digits, _ and -", 0)
 	end
-	local own: string?, err: string? = host.read(ext_dir .. name .. ".luau")
+	local own: string?, err: string? = nil, nil
+	if not private then
+		own, err = host.read(ext_dir .. name .. ".luau")
+	end
 	local built_in: string? = if own then nil else host.extensions[name]
 	local source = own or built_in
 	if not source then
 		error("no extension " .. name .. ": " .. tostring(err), 0)
 	end
-	local cached = live.ext_cache[name]
+	local key = if private then "hx/" .. name else name
+	local cached = live.ext_cache[key]
 	local is_built_in = built_in ~= nil
 	if cached and cached.source == source and cached.built_in == is_built_in then
 		return cached.value
@@ -238,8 +242,19 @@ function M.ext(name: string): any
 		error(load_err, 0)
 	end
 	local value = chunk()
-	live.ext_cache[name] = { source = source, built_in = is_built_in, value = value }
+	live.ext_cache[key] = { source = source, built_in = is_built_in, value = value }
 	return value
+end
+
+function M.ext(name: string): any
+	return load_extension(name, false)
+end
+
+local function dependency(name: string): any
+	if type(name) == "string" and name:sub(1, 1) == "_" and host.extensions[name] then
+		return load_extension(name, true)
+	end
+	return M.ext(name)
 end
 
 local function tracked(path: string): (string, { type: string, mtime: number, revision: string }?)
@@ -333,6 +348,9 @@ end
 
 local function make_lookup(trace: boolean): (any, string) -> any
 	local function resolve(env: any, name: string): any
+		if not trace and name == "ext" then
+			return dependency
+		end
 		for _, fn in M.functions do
 			if fn.name == name and offered(fn) then
 				return fn.run
@@ -1635,10 +1653,11 @@ function M.system_prompt(): string
 			.. "\n- Use read(), not bash() with cat, sed, head or tail, to inspect source and prose files; its offset "
 			.. "and limit read a range of lines or go on through a large file. Read a file before you edit it, unless "
 			.. "you wrote or edited it yourself in this session."
-			.. "\n- For large data files, use ext(\"data\").load(path) or ext(\"csv\").load(path). Both cache by file "
-			.. "revision. Inspect with ext(\"data\").summary and print only the results you need."
-			.. "\n- Search with ext(\"search\").grep(pattern, opts) or list files with ext(\"search\").files(glob). "
-			.. "Patterns are regexes. Pass {fixed = true} for literal text."
+			.. "\n- For data files, avoid paging raw rows into context with read(). Load CSV, TSV, JSON or JSONL "
+			.. "with ext(\"data\").load(path) or CSV with ext(\"csv\").load(path). Both cache by file revision. "
+			.. "Inspect with ext(\"data\").summary and print only the results you need."
+			.. "\n- ext(\"search\").grep(pattern, opts) uses regexes. Pass {fixed = true} for literal text. "
+			.. "ext(\"search\").files(glob) lists files matching a glob."
 			.. (ripgrep and " For other searches, use rg through bash rather than plain grep." or "")
 			.. "\n- When a call fails, read the error and change the approach or the arguments. Repeat a call "
 			.. "unchanged only after a failure that passes by itself, such as a timeout or a busy service.",

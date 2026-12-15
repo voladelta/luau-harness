@@ -19,7 +19,8 @@ session starts with a list of the project's extensions in the system prompt. The
 prompt caching keeps working. Commit `.hx/ext/` and the harness grows with the project.
 
 An extension whose name starts with `_` is a helper for other extensions: `ext()` loads it like any other, and
-the system prompt does not list it.
+the system prompt does not list it. Built-in extensions use their bundled helpers even when a project defines
+a helper with the same name. Project code still gets its own helper through `ext()`.
 
 An extension that needs a service with a key gets it through an endpoint the user names at startup, so the key
 never reaches Luau: `hx --endpoint tickets=https://tickets.example/api/search` with `TICKETS_API_KEY` set lets
@@ -28,7 +29,8 @@ never reaches Luau: `hx --endpoint tickets=https://tickets.example/api/search` w
 
 ## Built in: bytes, text, path, csv, data, search, http, web and exa
 
-Ten extensions come with hx, in `lua/ext/`. `bytes`, `text`, `path`, `csv`, `data`, `search` and `http` need no key and are
+`lua/ext/` contains nine public extensions and four private helpers.
+`bytes`, `text`, `path`, `csv`, `data`, `search` and `http` need no key and are
 always listed. `bytes` does in Luau what a model would otherwise reach for Python's standard library to do with binary
 data:
 
