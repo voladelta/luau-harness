@@ -31,7 +31,9 @@ type Skill = { name: string, description: string, dir: string, path: string, hid
 
 local M = {}
 
-M.model = host.model
+M.model = host.model :: string
+M.workflow = host.workflow :: string?
+M.link_hops = 40
 M.max_replies = 200
 M.finish_retries = 2
 M.before_turn = nil :: ((string) -> string?)?
@@ -53,7 +55,7 @@ local live: {
 	spills: number,
 	subs: number,
 	turns: number,
-	ext_cache: { [string]: { source: string, value: any } },
+	ext_cache: { [string]: { source: string, built_in: boolean, value: any } },
 	printed: { string }?,
 	agent: { name: string, run: number, copy: boolean }?,
 	seen: { [string]: string },
@@ -151,56 +153,18 @@ end
 
 local ext_dir = ".hx/ext/"
 
-local function table_text(root: any): string
-	local active: { [any]: boolean } = {}
-	local remaining = 2000
-	local function render(value: any, depth: number): string
-		if type(value) == "string" then
-			return ("%q"):format(value)
-		elseif type(value) ~= "table" then
-			return tostring(value)
-		elseif active[value] then
-			return "<cycle>"
-		elseif depth >= 16 then
-			return "{...}"
-		end
-		active[value] = true
-		local fields = {}
-		for key, item in next, value do
-			if remaining == 0 then
-				table.insert(fields, "...")
-				break
-			end
-			remaining -= 1
-			table.insert(fields, "[" .. render(key, depth + 1) .. "] = " .. render(item, depth + 1))
-		end
-		active[value] = nil
-		table.sort(fields)
-		return "{" .. table.concat(fields, ", ") .. "}"
-	end
-	return render(root, 0)
+local function builtin(name: string): any
+	local chunk: (() -> any)?, err: string? = host.load(host.extensions[name], "=hx/ext/" .. name)
+	return assert(chunk, err)()
 end
 
-local function show(value: any): string
-	if type(value) ~= "table" then
-		return tostring(value)
-	end
-	local meta = getmetatable(value)
-	if type(meta) == "table" then
-		if meta.__tostring then
-			return tostring(value)
-		elseif meta.__map and type(next(value)) == "number" then
-			return table_text(value)
-		end
-	end
-	local ok, text = pcall(json.encode, value)
-	return if ok then text else table_text(value)
-end
+local display: { show: (any) -> string, clip: (string, number) -> string } = builtin("_format")
+local files = builtin("_files")
 
 local function capture_print(...: any)
 	local parts = table.pack(...)
 	for i = 1, parts.n do
-		parts[i] = show(parts[i])
+		parts[i] = display.show(parts[i])
 	end
 	local line = table.concat(parts, "\t")
 	if live.printed then
@@ -250,8 +214,44 @@ local function read_only(name: string, real: { [any]: any }, own: { [string]: an
 	return table.freeze(view)
 end
 
-local saw: (string) -> ()
-local stat_before_read: ((string) -> (string, { type: string, mtime: number, revision: string, target: string? }?))? = nil
+local lookup: (any, string) -> any
+local builtin_lookup: (any, string) -> any
+
+function M.ext(name: string): any
+	if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
+		error("an extension name is letters, digits, _ and -", 0)
+	end
+	local own: string?, err: string? = host.read(ext_dir .. name .. ".luau")
+	local built_in: string? = if own then nil else host.extensions[name]
+	local source = own or built_in
+	if not source then
+		error("no extension " .. name .. ": " .. tostring(err), 0)
+	end
+	local cached = live.ext_cache[name]
+	local is_built_in = built_in ~= nil
+	if cached and cached.source == source and cached.built_in == is_built_in then
+		return cached.value
+	end
+	local chunk: (() -> any)?, load_err: string? = host.load(source, (built_in and "=hx/ext/" or "=ext/") .. name,
+		setmetatable({}, { __index = if built_in then builtin_lookup else lookup }))
+	if not chunk then
+		error(load_err, 0)
+	end
+	local value = chunk()
+	live.ext_cache[name] = { source = source, built_in = is_built_in, value = value }
+	return value
+end
+
+local function tracked(path: string): (string, { type: string, mtime: number, revision: string }?)
+	return files.resolve(M.ext("path").join(host.cwd or "/", path), M.link_hops)
+end
+
+local function saw(path: string)
+	local key, stat = tracked(path)
+	if stat then
+		live.seen[key] = stat.revision
+	end
+end
 
 local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, trace: boolean): { [string]: any }
 	local parts: { [string]: any } = {
@@ -273,8 +273,8 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 				progress("  read " .. M.printable(path))
 			end
 			local key: string?, stat: { revision: string }? = nil, nil
-			if type(path) == "string" and stat_before_read then
-				key, stat = stat_before_read(path)
+			if type(path) == "string" then
+				key, stat = tracked(path)
 			end
 			local text, err = real.read(path, ...)
 			if text ~= nil then
@@ -376,33 +376,8 @@ local function make_lookup(trace: boolean): (any, string) -> any
 	return resolve
 end
 
-local lookup = make_lookup(true)
-local builtin_lookup = make_lookup(false)
-
-function M.ext(name: string): any
-	if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
-		error("an extension name is letters, digits, _ and -", 0)
-	end
-	local own: string?, err: string? = host.read(ext_dir .. name .. ".luau")
-	local built_in: string? = if own then nil else host.extensions[name]
-	local source = own or built_in
-	if not source then
-		error("no extension " .. name .. ": " .. tostring(err), 0)
-	end
-	local cached = live.ext_cache[name]
-	local is_built_in = built_in ~= nil
-	if cached and cached.source == source and cached.built_in == is_built_in then
-		return cached.value
-	end
-	local chunk: (() -> any)?, load_err: string? = host.load(source, (built_in and "=hx/ext/" or "=ext/") .. name,
-		setmetatable({}, { __index = if built_in then builtin_lookup else lookup }))
-	if not chunk then
-		error(load_err, 0)
-	end
-	local value = chunk()
-	live.ext_cache[name] = { source = source, built_in = is_built_in, value = value }
-	return value
-end
+lookup = make_lookup(true)
+builtin_lookup = make_lookup(false)
 
 local function extension_index(): { string }
 	local lines, own = {}, {}
@@ -538,19 +513,8 @@ function M.skills(): { Skill }
 	return skills
 end
 
-local function cut(text: string, limit: number): string
-	text = text:gsub("%s+", " ")
-	local length = utf8.len(text)
-	if length and length > limit then
-		text = text:sub(1, utf8.offset(text, limit + 1) - 1) .. " ..."
-	elseif not length and #text > limit then
-		text = text:sub(1, limit) .. " ..."
-	end
-	return text
-end
-
 local function skill_line(skill: Skill): string
-	local description = skill.description ~= "" and cut(skill.description, M.skill_description_limit)
+	local description = skill.description ~= "" and display.clip(skill.description, M.skill_description_limit)
 		or "(no description)"
 	return ("- %s%s: %s"):format(skill.name, skill.source and " (built in)" or "", description)
 end
@@ -796,43 +760,10 @@ local function or_raise<T>(value: T?, err: string?): T
 	return value
 end
 
-local function tracked(path: string): (string, { type: string, mtime: number, revision: string, target: string? }?)
-	local pending = M.ext("path").join(host.cwd or "/", path):split("/")
-	local resolved, hops = "", 0
-	while #pending > 0 do
-		local part = table.remove(pending, 1) :: string
-		if part == ".." then
-			resolved = resolved:match("^(.*)/[^/]*$") or ""
-		elseif part ~= "" and part ~= "." then
-			local stat = host.stat(resolved .. "/" .. part)
-			if stat and stat.type == "link" and stat.target and hops < M.link_hops then
-				hops += 1
-				local target = stat.target:split("/")
-				if stat.target:sub(1, 1) == "/" then
-					resolved = ""
-				end
-				pending = table.move(pending, 1, #pending, #target + 1, target)
-			else
-				resolved ..= "/" .. part
-			end
-		end
-	end
-	local whole = if resolved == "" then "/" else resolved
-	return whole, host.stat(whole)
-end
-stat_before_read = tracked
-
 local function file_clock(): number
 	local marker = ("%s/hx-clock%s"):format(host.env("TMPDIR") or "/tmp", if live.agent then "-" .. live.agent.name else "")
 	local stat = host.write(marker, "") and host.stat(marker)
 	return if stat then stat.mtime else os.time() + 1
-end
-
-saw = function(path: string)
-	local key, stat = tracked(path)
-	if stat then
-		live.seen[key] = stat.revision
-	end
 end
 
 local function wrote(path: string)
@@ -1291,8 +1222,8 @@ local scratch = setmetatable({}, { __index = lookup })
 local function lua_description(): string
 	local lines = {
 		"Run Luau in the project directory. Print or return values to see them. Tables display as JSON, "
-			.. "custom text or keyed Luau tables. Globals persist across calls. Keep parsed data and helpers in "
-			.. "globals (omit local). Calls stop after " .. M.call_seconds .. " seconds. Results over "
+			.. "custom text or keyed Luau tables. Globals persist across calls (omit local). "
+			.. "Calls stop after " .. M.call_seconds .. " seconds. Results over "
 			.. M.output_limit .. " bytes show both ends and a path to the full output.",
 		"",
 	}
@@ -1312,10 +1243,8 @@ local function lua_description(): string
 	table.insert(lines, "- host.read(path) -> text or nil,error. host.write(path, text) -> true or nil,error. "
 		.. "Use assert to retain errors: rows = json.decode(assert(host.read('rows.json'))). "
 		.. "Also host.list(dir), host.env(name), json.encode(value, {indent?}). List primitives with for name in host do.")
-	table.insert(lines, "Use Luau for logic, parsing and formatting. Use ext('bytes') for encodings and hashes, "
-		.. "ext('text') for literal replacements, ext('path'), ext('csv'), ext('data') and ext('http') for data. "
-		.. "Run programs for builds, tests, git and conversions. Use another language only for a library unavailable "
-		.. "in Luau or system tools. Pass data via stdin or a file.")
+	table.insert(lines, "Use Luau for logic, parsing and formatting. Run programs for builds, tests, git and "
+		.. "conversions. Use another language only for libraries unavailable in Luau or system tools. Pass data via stdin or a file.")
 	table.insert(lines, "Errors stop the call. Prior effects and printed output remain. Long brackets "
 		.. "[==[like this]==] need no escaping and drop an initial newline.")
 	return table.concat(lines, "\n")
@@ -1351,7 +1280,7 @@ local tools: { Tool } = {
 				table.insert(lines, "error: " .. tostring(results))
 			else
 				for i = 1, results.n do
-					table.insert(lines, show(results[i]))
+					table.insert(lines, display.show(results[i]))
 				end
 			end
 			local failed = not ok
@@ -1706,17 +1635,11 @@ function M.system_prompt(): string
 			.. "\n- Use read(), not bash() with cat, sed, head or tail, to inspect source and prose files; its offset "
 			.. "and limit read a range of lines or go on through a large file. Read a file before you edit it, unless "
 			.. "you wrote or edited it yourself in this session."
-			.. "\n- For data files (CSV, JSON, JSONL, logs, large tables), do not dump or page them into context with "
-			.. "read(). Load with ext(\"data\").load(path) or ext(\"csv\").load(path) (which cache by file revision "
-			.. "and reload automatically after any write), or host.read(path) into a global (without `local`, "
-			.. "reloading if the file is modified), inspect the shape with ext(\"data\").summary, and filter, "
-			.. "aggregate or transform in Luau — printing only the summary or computed result."
-			.. "\n- To search, call ext(\"search\"): grep(pattern, {dir?, glob?, fixed?, ignore_case?, limit?}) "
-			.. "returns the matches as data and shows them as path:line: text, and files(glob?) lists the files git "
-			.. "does not ignore. pattern is a regex, not a Luau pattern: a literal dot is \\., or pass fixed = true "
-			.. "to search for the text as it is."
-			.. (ripgrep and " For what they do not cover, ripgrep is installed: use rg through bash rather than plain "
-				.. "grep. It is faster, and it skips what .gitignore names." or "")
+			.. "\n- For large data files, use ext(\"data\").load(path) or ext(\"csv\").load(path). Both cache by file "
+			.. "revision. Inspect with ext(\"data\").summary and print only the results you need."
+			.. "\n- Search with ext(\"search\").grep(pattern, opts) or list files with ext(\"search\").files(glob). "
+			.. "Patterns are regexes. Pass {fixed = true} for literal text."
+			.. (ripgrep and " For other searches, use rg through bash rather than plain grep." or "")
 			.. "\n- When a call fails, read the error and change the approach or the arguments. Repeat a call "
 			.. "unchanged only after a failure that passes by itself, such as a timeout or a busy service.",
 		"# For the next reader\n\n"
@@ -2075,7 +1998,6 @@ M.resume_kept_prompt = "Earlier turns were replaced by the checkpoint above, wri
 	.. "restating or acknowledging it."
 M.compact_keep = 0.3
 M.globals_listed = 40
-M.link_hops = 40
 
 function M.resume_text(kept: boolean?): string
 	local prompt = if kept then M.resume_kept_prompt else M.resume_prompt
@@ -2870,8 +2792,6 @@ table.insert(M.functions, {
 		return table.concat(lines, "\n\n")
 	end,
 })
-
-M.workflow = host.workflow :: string?
 
 function M.lead_prompt(): string?
 	local raw = M.workflow

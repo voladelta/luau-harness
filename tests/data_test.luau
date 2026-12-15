@@ -166,6 +166,20 @@ check("load custom parser caches", data.load("custom.txt", custom_parser), c1)
 raises("load unknown extension without parser", "unknown extension", data.load, "custom.txt")
 raises("load missing file", "data.load:", data.load, "no_such_file.json")
 
+local function rewrite(text: string)
+	if text == "x=10" then
+		assert(host.write("custom.txt", "x=20"))
+	end
+	return { raw = text }, "ignored"
+end
+local first, extra = data.load("custom.txt", rewrite)
+check("changing parsers invalidates the cache", first ~= c1, true)
+check("custom parser returns one result", extra, nil)
+check("a result spanning two revisions stays uncached", table.isfrozen(first), false)
+local current = data.load("custom.txt", rewrite)
+check("reload after a mid-parse change", current.raw, "x=20")
+check("stable revisions are cached again", data.load("custom.txt", rewrite), current)
+
 local cyclic = data.load("custom.txt", function()
 	local t = { nested = { {} } }
 	t.self = t

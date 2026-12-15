@@ -22,10 +22,6 @@ type Research = {
 
 type DeepOptions = { queries: { string }?, schema: { [string]: any }?, count: number? }
 
-local function check(value: unknown, position: number, name: string, kind: string, optional: boolean?)
-	http.check("exa.deep", value, position, name, kind, optional)
-end
-
 local function research_text(r: Research): string
 	local parts: { string } = {}
 	if type(r.answer) == "string" then
@@ -48,9 +44,9 @@ end
 local ResearchText = { __tostring = research_text }
 
 function M.deep(query: string, objective: string, options: DeepOptions?)
-	check(query, 1, "query", "string")
-	check(objective, 2, "objective", "string")
-	check(options, 3, "options", "table", true)
+	http.check("exa.deep", query, 1, "query", "string")
+	http.check("exa.deep", objective, 2, "objective", "string")
+	http.check("exa.deep", options, 3, "options", "table", true)
 	local given: DeepOptions = options or {}
 	if query:match("^%s*$") then
 		error("exa.deep: the query is empty", 0)
@@ -64,7 +60,7 @@ function M.deep(query: string, objective: string, options: DeepOptions?)
 	end
 	local queries = given.queries
 	if queries ~= nil then
-		check(queries, 3, "options.queries", "table")
+		http.check("exa.deep", queries, 3, "options.queries", "table")
 		if #queries > 10 then
 			error("exa.deep: queries holds at most 10 searches", 0)
 		end
@@ -77,7 +73,7 @@ function M.deep(query: string, objective: string, options: DeepOptions?)
 	end
 	local schema = given.schema
 	if schema ~= nil then
-		check(schema, 3, "options.schema", "table")
+		http.check("exa.deep", schema, 3, "options.schema", "table")
 		if schema.type ~= "object" then
 			error('exa.deep: a schema is of type "object"; leave it out for a text answer', 0)
 		end

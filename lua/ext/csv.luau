@@ -3,12 +3,7 @@
 
 local M = {}
 
-local function check(fname: string, value: unknown, position: number, name: string, kind: string, optional: boolean?)
-	if type(value) == kind or value == nil and optional then
-		return
-	end
-	error(("csv.%s: argument %d (%s) must be a %s, not %s"):format(fname, position, name, kind, type(value)), 0)
-end
+local check = ext("_check")
 
 local function check_delimiter(fname: string, value: unknown): string
 	if value == nil then
@@ -112,20 +107,21 @@ local function parse_rows(text: string, delimiter: string): { { string } }
 	return rows
 end
 
-function M.parse(text: string, opts: { headers: boolean?, delimiter: string?, numbers: boolean? }?): ({ any }, { string }?)
-	check("parse", text, 1, "text", "string")
-	check("parse", opts, 2, "opts", "table", true)
-	local options = opts or {}
+type Options = { headers: boolean?, delimiter: string?, numbers: boolean? }
+
+local function parse_options(fn: string, opts: Options?): (string, boolean, boolean)
+	check("csv." .. fn, opts, 2, "opts", "table", true)
+	local options: Options = opts or {}
 	if options.headers ~= nil and type(options.headers) ~= "boolean" then
-		error(("csv.parse: headers must be a boolean, not %s"):format(type(options.headers)), 0)
+		error(("csv.%s: headers must be a boolean, not %s"):format(fn, type(options.headers)), 0)
 	end
 	if options.numbers ~= nil and type(options.numbers) ~= "boolean" then
-		error(("csv.parse: numbers must be a boolean, not %s"):format(type(options.numbers)), 0)
+		error(("csv.%s: numbers must be a boolean, not %s"):format(fn, type(options.numbers)), 0)
 	end
-	local delimiter = check_delimiter("parse", options.delimiter)
-	local use_headers = if options.headers == nil then true else options.headers
-	local use_numbers = options.numbers == true
+	return check_delimiter(fn, options.delimiter), options.headers ~= false, options.numbers == true
+end
 
+local function parse(text: string, delimiter: string, use_headers: boolean, use_numbers: boolean): ({ any }, { string }?)
 	local raw = parse_rows(text, delimiter)
 	if not use_headers then
 		if not use_numbers then
@@ -170,6 +166,11 @@ function M.parse(text: string, opts: { headers: boolean?, delimiter: string?, nu
 	return records, headers
 end
 
+function M.parse(text: string, opts: Options?): ({ any }, { string }?)
+	check("csv.parse", text, 1, "text", "string")
+	return parse(text, parse_options("parse", opts))
+end
+
 local function is_sequence(t: { [any]: any }): boolean
 	local count = 0
 	for k in t do
@@ -203,10 +204,12 @@ local function encode_row(cells: { any }, count: number, delimiter: string, quot
 	return table.concat(out, delimiter)
 end
 
-function M.encode(rows: { any }, opts: { headers: (boolean | { string })?, delimiter: string? }?): string
-	check("encode", rows, 1, "rows", "table")
-	check("encode", opts, 2, "opts", "table", true)
-	local options = opts or {}
+type EncodeOptions = { headers: (boolean | { string })?, delimiter: string? }
+
+function M.encode(rows: { any }, opts: EncodeOptions?): string
+	check("csv.encode", rows, 1, "rows", "table")
+	check("csv.encode", opts, 2, "opts", "table", true)
+	local options: EncodeOptions = opts or {}
 	local delimiter = check_delimiter("encode", options.delimiter)
 	local headers_opt = options.headers
 	if headers_opt ~= nil and type(headers_opt) ~= "boolean" and type(headers_opt) ~= "table" then
@@ -276,80 +279,15 @@ function M.encode(rows: { any }, opts: { headers: (boolean | { string })?, delim
 	return table.concat(lines, "\n") .. "\n"
 end
 
-local load_cache: { [string]: { revision: string, rows: { any }, headers: { string }? } } = {}
+local load_file = ext("_files").loader("csv")
 
-local function file_revision(path: string): string?
-	local pending = ext("path").join(host.cwd or "/", path):split("/")
-	local resolved, hops = "", 0
-	while #pending > 0 do
-		local part = table.remove(pending, 1) :: string
-		if part == ".." then
-			resolved = resolved:match("^(.*)/[^/]*$") or ""
-		elseif part ~= "" and part ~= "." then
-			local stat = host.stat(resolved .. "/" .. part)
-			if stat and stat.type == "link" and stat.target then
-				if hops >= 40 then
-					return nil
-				end
-				hops += 1
-				local target = stat.target:split("/")
-				if stat.target:sub(1, 1) == "/" then
-					resolved = ""
-				end
-				pending = table.move(pending, 1, #pending, #target + 1, target)
-			else
-				resolved ..= "/" .. part
-			end
-		end
-	end
-	local whole = if resolved == "" then "/" else resolved
-	local stat = host.stat(whole)
-	if stat and stat.type == "file" and stat.revision then
-		return whole .. "\0" .. stat.revision
-	end
-	return nil
-end
-
-function M.load(path: string, opts: { headers: boolean?, delimiter: string?, numbers: boolean? }?): ({ any }, { string }?)
-	check("load", path, 1, "path", "string")
-	check("load", opts, 2, "opts", "table", true)
-	local options = opts or {}
-	if options.headers ~= nil and type(options.headers) ~= "boolean" then
-		error(("csv.load: headers must be a boolean, not %s"):format(type(options.headers)), 0)
-	end
-	if options.numbers ~= nil and type(options.numbers) ~= "boolean" then
-		error(("csv.load: numbers must be a boolean, not %s"):format(type(options.numbers)), 0)
-	end
-	local delimiter = check_delimiter("load", options.delimiter)
-	local use_headers = if options.headers == nil then true else options.headers
-	local use_numbers = options.numbers == true
-	local key = ("%s\0%s\0%s\0%s"):format(path, tostring(use_headers), delimiter, tostring(use_numbers))
-	local before = file_revision(path)
-	if before then
-		local cached = load_cache[key]
-		if cached and cached.revision == before then
-			return cached.rows, cached.headers
-		end
-	end
-	local text, err = host.read(path)
-	if text == nil then
-		error("csv.load: " .. tostring(err), 0)
-	end
-	local rows, headers = M.parse(text, opts)
-	local after = file_revision(path)
-	if before and after and before == after then
-		for _, row in rows do
-			table.freeze(row)
-		end
-		table.freeze(rows)
-		if headers then
-			table.freeze(headers)
-		end
-		load_cache[key] = { revision = after, rows = rows, headers = headers }
-	else
-		load_cache[key] = nil
-	end
-	return rows, headers
+function M.load(path: string, opts: Options?): ({ any }, { string }?)
+	check("csv.load", path, 1, "path", "string")
+	local delimiter, headers, numbers = parse_options("load", opts)
+	local key = ("%s\0%s\0%s\0%s"):format(path, tostring(headers), delimiter, tostring(numbers))
+	return load_file(path, key, nil, function(text: string)
+		return parse(text, delimiter, headers, numbers)
+	end)
 end
 
 return M

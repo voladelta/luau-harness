@@ -4117,14 +4117,14 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
         os.makedirs(flags)
         hold = os.path.join(flags, "hold")
         kit = self.make_kit(config='{"runs": 1}', prog=f"while [ -e {hold} ]; do sleep 0.05; done\necho 42\n")
-        self.overlay("M.agent_wait = 0.2\nM.call_seconds = 4")
+        self.overlay("M.agent_wait = 0.2\nM.call_seconds = 30")
         self.model.answer = agent_answers({"sleep": [call("lua", {"code": 'return host.sh({ "sleep", "10" })'})]})
         refusals = 'local _, a = pcall({}); local _, b = pcall({}); return tostring(a) .. " | " .. tostring(b)'
         done = self.run_hx("--rw", flags, "--judge", kit, "test mutual exclusion", XDG_STATE_HOME="", script=[
             call("lua", {"code": 'return agents({ { name = "worker", task = "sleep" } })'}),
             call("lua", {"code": refusals.format('submit, "while busy"', 'host.judge, "{}"')}, call_id="call_2"),
             call("lua", {"code": 'return agents({ { name = "worker", stop = true } })'}, call_id="call_3"),
-            call("lua", {"code": f'host.write("{hold}", ""); return submit("held")'}, call_id="call_4"),
+            call("lua", {"code": f'host.write("{hold}", ""); return select(2, host.timed(4, submit, "held"))'}, call_id="call_4"),
             call("lua", {"code": refusals.format('agents, { { name = "w2", task = "hi" } }',
                                                  'host.spawn, function() return "x" end')}, call_id="call_5"),
             call("lua", {"code": f'host.sh({{ "rm", "{hold}" }}); return submit()'}, call_id="call_6"),

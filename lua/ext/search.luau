@@ -18,12 +18,7 @@ type Options = {
 	limit: number?,
 }
 
-local function check(fname: string, value: unknown, position: number, name: string, kind: string, optional: boolean?)
-	if type(value) == kind or value == nil and optional then
-		return
-	end
-	error(("search.%s: argument %d (%s) must be a %s, not %s"):format(fname, position, name, kind, type(value)), 0)
-end
+local check = ext("_check")
 
 local function prefix_of(dir: string?): string
 	if not dir or dir == "" then
@@ -117,8 +112,8 @@ local function find_files(glob: string?, dir: string?): { string }
 end
 
 function M.files(glob: string?, dir: string?): { string }
-	check("files", glob, 1, "glob", "string", true)
-	check("files", dir, 2, "dir", "string", true)
+	check("search.files", glob, 1, "glob", "string", true)
+	check("search.files", dir, 2, "dir", "string", true)
 	ensure_dir("files", dir)
 	local parts = { "  files" }
 	if glob and glob ~= "" then
@@ -319,14 +314,14 @@ local function with_grep(pattern: string, options: Options, limit: number): { Ma
 end
 
 function M.grep(pattern: string, options: Options?): { Match }
-	check("grep", pattern, 1, "pattern", "string")
-	check("grep", options, 2, "options", "table", true)
+	check("search.grep", pattern, 1, "pattern", "string")
+	check("search.grep", options, 2, "options", "table", true)
 	local chosen: Options = options or {}
-	check("grep", chosen.dir, 2, "options.dir", "string", true)
-	check("grep", chosen.glob, 2, "options.glob", "string", true)
-	check("grep", chosen.fixed, 2, "options.fixed", "boolean", true)
-	check("grep", chosen.ignore_case, 2, "options.ignore_case", "boolean", true)
-	check("grep", chosen.limit, 2, "options.limit", "number", true)
+	check("search.grep", chosen.dir, 2, "options.dir", "string", true)
+	check("search.grep", chosen.glob, 2, "options.glob", "string", true)
+	check("search.grep", chosen.fixed, 2, "options.fixed", "boolean", true)
+	check("search.grep", chosen.ignore_case, 2, "options.ignore_case", "boolean", true)
+	check("search.grep", chosen.limit, 2, "options.limit", "number", true)
 	ensure_dir("grep", chosen.dir)
 	if pattern == "" then
 		error("search.grep: argument 1 (pattern) is empty", 0)

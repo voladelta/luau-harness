@@ -13,7 +13,10 @@ Where each part of hx lives:
 | `src/host_files.cpp` | `host.read`, `host.write`, `host.list`, `host.walk` and `host.stat` |
 | `src/host_internal.h`, `src/sys.h` | what the `host*.cpp` files share, and the small system helpers every file uses |
 | `src/json.cpp` | JSON between Lua values and text, on yyjson's reader and writer |
-| `lua/loop.luau` | the agent |
+| `lua/loop.luau` | the agent loop, tool dispatch and session state |
+| `lua/ext/_files.luau` | symlink resolution for write tracking and revision-based caching for CSV and data loaders |
+| `lua/ext/_format.luau` | display of printed and returned values and clipping of single-line descriptions |
+| `lua/ext/_check.luau` | argument checks shared by built-in extensions |
 | `lua/judge.luau` | the judge, which `--judge` runs in a process of its own |
 | `lua/ext/*.luau` | the built-in extensions, one per file; each file in `lua/ext/` is built in under its name |
 | `.claude/skills/hx/SKILL.md` | the built-in skill `hx`, which is also this repository's own skill for hx and for Claude Code |

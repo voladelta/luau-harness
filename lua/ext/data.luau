@@ -3,12 +3,7 @@
 
 local M = {}
 
-local function check(fname: string, value: unknown, position: number, name: string, kind: string, optional: boolean?)
-	if type(value) == kind or value == nil and optional then
-		return
-	end
-	error(("data.%s: argument %d (%s) must be a %s, not %s"):format(fname, position, name, kind, type(value)), 0)
-end
+local check = ext("_check")
 
 local function make_extractor(fname: string, key: any, optional: boolean?): (any, number) -> any
 	if key == nil then
@@ -95,8 +90,8 @@ local summary_mt = {
 }
 
 function M.summary(rows: { any }, n: number?): any
-	check("summary", rows, 1, "rows", "table")
-	check("summary", n, 2, "n", "number", true)
+	check("data.summary", rows, 1, "rows", "table")
+	check("data.summary", n, 2, "n", "number", true)
 	if n ~= nil and (n < 0 or n % 1 ~= 0) then
 		error(("data.summary: argument 2 (n) must be a non-negative integer, not %s"):format(tostring(n)), 0)
 	end
@@ -176,7 +171,7 @@ function M.summary(rows: { any }, n: number?): any
 end
 
 function M.filter(rows: { any }, pred: any): { any }
-	check("filter", rows, 1, "rows", "table")
+	check("data.filter", rows, 1, "rows", "table")
 	local ptype = type(pred)
 	if ptype ~= "function" and ptype ~= "table" then
 		error(("data.filter: argument 2 (pred) must be a function or table, not %s"):format(ptype), 0)
@@ -210,7 +205,7 @@ function M.filter(rows: { any }, pred: any): { any }
 end
 
 function M.map(rows: { any }, fn: any): { any }
-	check("map", rows, 1, "rows", "table")
+	check("data.map", rows, 1, "rows", "table")
 	local ftype = type(fn)
 	if ftype ~= "function" and ftype ~= "string" and ftype ~= "number" and ftype ~= "table" then
 		error(("data.map: argument 2 (fn) must be a function, string, number or table, not %s"):format(ftype), 0)
@@ -243,8 +238,8 @@ function M.map(rows: { any }, fn: any): { any }
 end
 
 function M.reduce(rows: { any }, fn: (any, any, number) -> any, init: any): any
-	check("reduce", rows, 1, "rows", "table")
-	check("reduce", fn, 2, "fn", "function")
+	check("data.reduce", rows, 1, "rows", "table")
+	check("data.reduce", fn, 2, "fn", "function")
 	local acc = init
 	for i = 1, #rows do
 		acc = fn(acc, rows[i], i)
@@ -255,7 +250,7 @@ end
 local map_mt = table.freeze({ __map = true })
 
 function M.group_by(rows: { any }, key: any): { [any]: { any } }
-	check("group_by", rows, 1, "rows", "table")
+	check("data.group_by", rows, 1, "rows", "table")
 	local extract = make_extractor("group_by", key, false)
 	local groups: { [any]: { any } } = {}
 	for i = 1, #rows do
@@ -274,7 +269,7 @@ function M.group_by(rows: { any }, key: any): { [any]: { any } }
 end
 
 function M.count_by(rows: { any }, key: any?): { [any]: number }
-	check("count_by", rows, 1, "rows", "table")
+	check("data.count_by", rows, 1, "rows", "table")
 	local extract = make_extractor("count_by", key, true)
 	local counts: { [any]: number } = {}
 	for i = 1, #rows do
@@ -301,8 +296,8 @@ local function less_than(a: any, b: any): boolean
 end
 
 function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
-	check("sort_by", rows, 1, "rows", "table")
-	check("sort_by", desc, 3, "desc", "boolean", true)
+	check("data.sort_by", rows, 1, "rows", "table")
+	check("data.sort_by", desc, 3, "desc", "boolean", true)
 	local extract = make_extractor("sort_by", key, true)
 	local reverse = desc == true
 	local decorated: { { row: any, key: any, index: number } } = {}
@@ -334,7 +329,7 @@ function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
 end
 
 function M.unique(rows: { any }, key: any?): { any }
-	check("unique", rows, 1, "rows", "table")
+	check("data.unique", rows, 1, "rows", "table")
 	local extract = make_extractor("unique", key, true)
 	local seen: { [any]: boolean } = {}
 	local seen_nil = false
@@ -356,7 +351,7 @@ function M.unique(rows: { any }, key: any?): { any }
 end
 
 function M.stats(rows: { any }, key: any?): { count: number, sum: number, min: number?, max: number?, mean: number? }
-	check("stats", rows, 1, "rows", "table")
+	check("data.stats", rows, 1, "rows", "table")
 	local extract = make_extractor("stats", key, true)
 	local count, sum = 0, 0
 	local min_v: number?, max_v: number? = nil, nil
@@ -388,39 +383,7 @@ function M.stats(rows: { any }, key: any?): { count: number, sum: number, min: n
 	}
 end
 
-local load_cache: { [string]: { revision: string, parser: any, value: any } } = {}
-
-local function file_revision(path: string): string?
-	local pending = ext("path").join(host.cwd or "/", path):split("/")
-	local resolved, hops = "", 0
-	while #pending > 0 do
-		local part = table.remove(pending, 1) :: string
-		if part == ".." then
-			resolved = resolved:match("^(.*)/[^/]*$") or ""
-		elseif part ~= "" and part ~= "." then
-			local stat = host.stat(resolved .. "/" .. part)
-			if stat and stat.type == "link" and stat.target then
-				if hops >= 40 then
-					return nil
-				end
-				hops += 1
-				local target = stat.target:split("/")
-				if stat.target:sub(1, 1) == "/" then
-					resolved = ""
-				end
-				pending = table.move(pending, 1, #pending, #target + 1, target)
-			else
-				resolved ..= "/" .. part
-			end
-		end
-	end
-	local whole = if resolved == "" then "/" else resolved
-	local stat = host.stat(whole)
-	if stat and stat.type == "file" and stat.revision then
-		return whole .. "\0" .. stat.revision
-	end
-	return nil
-end
+local load_file = ext("_files").loader("data")
 
 local function parse_jsonl(text: string): { any }
 	local out: { any } = {}
@@ -439,63 +402,27 @@ local function parse_jsonl(text: string): { any }
 	return out
 end
 
-local function freeze_tree(value: any, seen: { [any]: boolean })
-	if type(value) ~= "table" or seen[value] then
-		return
-	end
-	seen[value] = true
-	if not table.isfrozen(value) then
-		table.freeze(value)
-	end
-	for k, v in next, value do
-		freeze_tree(k, seen)
-		freeze_tree(v, seen)
-	end
-end
-
 function M.load(path: string, parser: ((string) -> any)?): any
-	check("load", path, 1, "path", "string")
-	check("load", parser, 2, "parser", "function", true)
-	local before = file_revision(path)
-	if before then
-		local cached = load_cache[path]
-		if cached and cached.revision == before and cached.parser == parser then
-			return cached.value
+	check("data.load", path, 1, "path", "string")
+	check("data.load", parser, 2, "parser", "function", true)
+	return (load_file(path, path, parser, function(text: string)
+		if parser then
+			return (parser(text))
 		end
-	end
-	local text, err = host.read(path)
-	if text == nil then
-		error("data.load: " .. tostring(err), 0)
-	end
-	local value: any
-	if parser then
-		value = parser(text)
-	else
 		local ext_name = path:lower():match("%.([^./\\]+)$")
 		if ext_name == "json" then
-			local decoded, jerr = json.decode(text)
-			if decoded == nil and jerr then
-				error("data.load: " .. jerr, 0)
+			local value, err = json.decode(text)
+			if value == nil and err then
+				error("data.load: " .. err, 0)
 			end
-			value = decoded
+			return value
 		elseif ext_name == "jsonl" or ext_name == "ndjson" then
-			value = parse_jsonl(text)
-		elseif ext_name == "csv" then
-			value = ext("csv").parse(text)
-		elseif ext_name == "tsv" then
-			value = ext("csv").parse(text, { delimiter = "\t" })
-		else
-			error(("data.load: unknown extension for %q; pass a parser function"):format(path), 0)
+			return parse_jsonl(text)
+		elseif ext_name == "csv" or ext_name == "tsv" then
+			return (ext("csv").parse(text, if ext_name == "tsv" then { delimiter = "\t" } else nil))
 		end
-	end
-	local after = file_revision(path)
-	if before and after and before == after then
-		freeze_tree(value, {})
-		load_cache[path] = { revision = after, parser = parser, value = value }
-	else
-		load_cache[path] = nil
-	end
-	return value
+		error(("data.load: unknown extension for %q; pass a parser function"):format(path), 0)
+	end))
 end
 
 return M

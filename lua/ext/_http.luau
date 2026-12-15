@@ -24,23 +24,8 @@ function M.message(text: string?): string
 	return tostring(text):sub(1, 300)
 end
 
-function M.check(fname: string, value: unknown, position: number, name: string, kind: string, optional: boolean?)
-	if type(value) == kind or value == nil and optional then
-		return
-	end
-	error(("%s: argument %d (%s) must be a %s, not %s"):format(fname, position, name, kind, type(value)), 0)
-end
-
-function M.clip(text: string, limit: number): string
-	text = text:gsub("%s+", " ")
-	local length = utf8.len(text)
-	if length and length > limit then
-		text = text:sub(1, utf8.offset(text, limit + 1) - 1) .. " ..."
-	elseif not length and #text > limit then
-		text = text:sub(1, limit) .. " ..."
-	end
-	return text
-end
+M.check = ext("_check")
+M.clip = ext("_format").clip
 
 function M.text_of(value: unknown): string?
 	return if type(value) == "string" and value ~= "" then value else nil

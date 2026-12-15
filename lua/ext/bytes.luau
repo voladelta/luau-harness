@@ -6,21 +6,17 @@ local M = {}
 local band, bnot, bor, bxor = bit32.band, bit32.bnot, bit32.bor, bit32.bxor
 local lshift, rshift, lrotate, rrotate = bit32.lshift, bit32.rshift, bit32.lrotate, bit32.rrotate
 
-local function check(fname: string, value: unknown, position: number, name: string)
-	if type(value) ~= "string" then
-		error(("bytes.%s: argument %d (%s) must be a string, not %s"):format(fname, position, name, type(value)), 0)
-	end
-end
+local check = ext("_check")
 
 function M.hex(data: string): string
-	check("hex", data, 1, "data")
+	check("bytes.hex", data, 1, "data")
 	return (data:gsub(".", function(c: string): string
 		return ("%02x"):format(c:byte())
 	end))
 end
 
 function M.unhex(text: string): string
-	check("unhex", text, 1, "text")
+	check("bytes.unhex", text, 1, "text")
 	local digits = text:gsub("%s", ""):gsub("^0[xX]", "")
 	if #digits % 2 ~= 0 or digits:find("%X") then
 		error("bytes.unhex: the text is not an even number of hex digits", 0)
@@ -39,7 +35,7 @@ for i = 1, 64 do
 end
 
 function M.base64(data: string): string
-	check("base64", data, 1, "data")
+	check("bytes.base64", data, 1, "data")
 	local len = #data
 	if len == 0 then
 		return ""
@@ -61,7 +57,7 @@ function M.base64(data: string): string
 end
 
 function M.unbase64(text: string): string
-	check("unbase64", text, 1, "text")
+	check("bytes.unbase64", text, 1, "text")
 	local symbols = text:gsub("%s", ""):gsub("=+$", "")
 	if #symbols % 4 == 1 then
 		error("bytes.unbase64: the text is cut short", 0)
@@ -121,7 +117,7 @@ local function pack_words(words: { number }, fmt: string): string
 end
 
 function M.sha256(data: string): string
-	check("sha256", data, 1, "data")
+	check("bytes.sha256", data, 1, "data")
 	local padded = pad64(data, ">")
 	local h = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 }
 	local w = table.create(64, 0)
@@ -181,7 +177,7 @@ local function sigma64(hi: number, lo: number, r1: number, r2: number, r3: numbe
 end
 
 function M.sha512(data: string): string
-	check("sha512", data, 1, "data")
+	check("bytes.sha512", data, 1, "data")
 	local padded = data
 		.. "\128"
 		.. string.rep("\0", (111 - #data) % 128)
@@ -227,7 +223,7 @@ function M.sha512(data: string): string
 end
 
 function M.sha1(data: string): string
-	check("sha1", data, 1, "data")
+	check("bytes.sha1", data, 1, "data")
 	local padded = pad64(data, ">")
 	local h = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 }
 	local w = table.create(80, 0)
@@ -264,7 +260,7 @@ end
 local MD5_S = { { 7, 12, 17, 22 }, { 5, 9, 14, 20 }, { 4, 11, 16, 23 }, { 6, 10, 15, 21 } }
 
 function M.md5(data: string): string
-	check("md5", data, 1, "data")
+	check("bytes.md5", data, 1, "data")
 	local padded = pad64(data, "<")
 	local h = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 }
 	local m = table.create(16, 0)
@@ -300,9 +296,9 @@ local HASHES: { [string]: { hash: (string) -> string, block: number } } = {
 }
 
 function M.hmac(algo: string, key: string, data: string): string
-	check("hmac", algo, 1, "algo")
-	check("hmac", key, 2, "key")
-	check("hmac", data, 3, "data")
+	check("bytes.hmac", algo, 1, "algo")
+	check("bytes.hmac", key, 2, "key")
+	check("bytes.hmac", data, 3, "data")
 	local chosen = HASHES[algo]
 	if not chosen then
 		error(("bytes.hmac: %q is not sha256, sha512, sha1 or md5"):format(algo), 0)
