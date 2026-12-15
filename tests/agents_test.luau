@@ -127,10 +127,12 @@ host.write(dir .. "lead.txt", "the lead's")
 host.write(dir .. "kept.txt", "old")
 local wrote = agents({
 	{ name = "writer", task = ("lua: write(%q, 'a') edit(%q, 'a', 'b') write(%q, 'new') return 'ok'"):format(dir .. "w1.txt", dir .. "w1.txt", dir .. "kept.txt") },
-	{ name = "clasher", task = ("lua: host.sleep(0.05) host.write(%q, 'theirs') return write(%q, 'mine')"):format(dir .. "other.txt", dir .. "other.txt") },
-	{ name = "reader", task = ("lua: host.sleep(0.05) host.write(%q, 'theirs') read(%q) return write(%q, 'mine')"):format(dir .. "read.txt", dir .. "read.txt", dir .. "read.txt") },
+	{ name = "raw", task = ("lua: host.sleep(0.05) assert(host.write(%q, 'own')) return write(%q, 'next')"):format(dir .. "own.txt", dir .. "own.txt") },
+	{ name = "clasher", task = ("lua: host.sleep(0.05) run({'tee', %q}, {input='theirs'}) return write(%q, 'mine')"):format(dir .. "other.txt", dir .. "other.txt") },
+	{ name = "reader", task = ("lua: host.sleep(0.05) run({'tee', %q}, {input='theirs'}) read(%q) return write(%q, 'mine')"):format(dir .. "read.txt", dir .. "read.txt", dir .. "read.txt") },
 })
 has("a report names the files written, each once", wrote, ("[agent writer: done in 0 s]\n[wrote, with write and edit: %sw1.txt, %skept.txt]\nran: ok"):format(dir, dir))
+check("raw writes by the same agent refresh its revision", host.read(dir .. "own.txt"), "next")
 has("a file written since the task began, by another, is not overwritten", wrote, "other.txt was written while agents share this directory, and not by your write or edit")
 check("and stays as it was", host.read(dir .. "other.txt"), "theirs")
 has("once read, it can be", wrote, ("ran: wrote 4 bytes to %sread.txt"):format(dir))

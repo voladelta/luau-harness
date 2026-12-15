@@ -1,4 +1,4 @@
--- CSV/TSV as data: load(path, {headers?, delimiter?, numbers?}) -> {table}, headers (cached by file revision); parse(text, opts?) -> {table}, headers; encode(rows, {headers?, delimiter?}) -> text
+-- CSV/TSV as data: load(path, {headers?, delimiter?, numbers?}) -> {table}, headers (read-only, cached by file revision); parse(text, opts?) -> {table}, headers; encode(rows, {headers?, delimiter?}) -> text
 --!strict
 
 local M = {}
@@ -338,6 +338,13 @@ function M.load(path: string, opts: { headers: boolean?, delimiter: string?, num
 	local rows, headers = M.parse(text, opts)
 	local after = file_revision(path)
 	if before and after and before == after then
+		for _, row in rows do
+			table.freeze(row)
+		end
+		table.freeze(rows)
+		if headers then
+			table.freeze(headers)
+		end
 		load_cache[key] = { revision = after, rows = rows, headers = headers }
 	else
 		load_cache[key] = nil

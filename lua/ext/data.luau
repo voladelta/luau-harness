@@ -1,4 +1,4 @@
--- table/record ops without dumping raw data: load(path, parser?) (cached by file revision; auto-parses json/jsonl/csv/tsv), summary(rows, n?), filter(rows, fn_or_match), map(rows, fn_or_keys), reduce(rows, fn, init), group_by(rows, key), count_by(rows, key?), sort_by(rows, key?, desc?), unique(rows, key?), stats(rows, key?)
+-- table/record ops without dumping raw data: load(path, parser?) (read-only, cached by file revision; auto-parses json/jsonl/csv/tsv), summary(rows, n?), filter(rows, fn_or_match), map(rows, fn_or_keys), reduce(rows, fn, init), group_by(rows, key), count_by(rows, key?), sort_by(rows, key?, desc?), unique(rows, key?), stats(rows, key?)
 --!strict
 
 local M = {}
@@ -31,7 +31,7 @@ local function make_extractor(fname: string, key: any, optional: boolean?): (any
 end
 
 local function is_missing(value: any): boolean
-	return value == nil or value == json.null
+	return value == nil or value == json.null or value ~= value
 end
 
 local function is_record(value: any): boolean
@@ -252,6 +252,8 @@ function M.reduce(rows: { any }, fn: (any, any, number) -> any, init: any): any
 	return acc
 end
 
+local map_mt = table.freeze({ __map = true })
+
 function M.group_by(rows: { any }, key: any): { [any]: { any } }
 	check("group_by", rows, 1, "rows", "table")
 	local extract = make_extractor("group_by", key, false)
@@ -268,7 +270,7 @@ function M.group_by(rows: { any }, key: any): { [any]: { any } }
 			table.insert(bucket, row)
 		end
 	end
-	return groups
+	return setmetatable(groups, map_mt)
 end
 
 function M.count_by(rows: { any }, key: any?): { [any]: number }
@@ -281,7 +283,7 @@ function M.count_by(rows: { any }, key: any?): { [any]: number }
 			counts[k] = (counts[k] or 0) + 1
 		end
 	end
-	return counts
+	return setmetatable(counts, map_mt)
 end
 
 local function less_than(a: any, b: any): boolean
@@ -437,6 +439,20 @@ local function parse_jsonl(text: string): { any }
 	return out
 end
 
+local function freeze_tree(value: any, seen: { [any]: boolean })
+	if type(value) ~= "table" or seen[value] then
+		return
+	end
+	seen[value] = true
+	if not table.isfrozen(value) then
+		table.freeze(value)
+	end
+	for k, v in next, value do
+		freeze_tree(k, seen)
+		freeze_tree(v, seen)
+	end
+end
+
 function M.load(path: string, parser: ((string) -> any)?): any
 	check("load", path, 1, "path", "string")
 	check("load", parser, 2, "parser", "function", true)
@@ -474,6 +490,7 @@ function M.load(path: string, parser: ((string) -> any)?): any
 	end
 	local after = file_revision(path)
 	if before and after and before == after then
+		freeze_tree(value, {})
 		load_cache[path] = { revision = after, parser = parser, value = value }
 	else
 		load_cache[path] = nil

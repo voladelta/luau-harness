@@ -8,7 +8,8 @@ call to the next. The code acts through these functions:
 
 | Function | Does |
 |---|---|
-| `bash(command, timeout?)` | runs a command and returns its output, then `[exit N]`; kills it after a timeout. The status line is for reading: output used as data comes from `host.sh`, whose line in the tool's description offers `split = true` to keep stderr out of it and asks for it to be parsed in Luau rather than in a python or jq pipeline |
+| `run(command, opts?)` | returns stdout unchanged. Accepts a shell string or argument list and the options of `host.sh`, always separating stderr. Raises on failure with status and stderr (or stdout if stderr is empty), and on stdout over 16 MiB. |
+| `bash(command, timeout?)` | returns combined output and a status line even on failure. Use `host.sh` to inspect the status programmatically. |
 | `read(path, offset?, limit?)` | returns a range of lines of a file, numbered, and where to go on; `\r\n` line ends are shown as plain ones |
 | `write(path, content)` | creates or overwrites a file. It refuses one that changed since the conversation last read or wrote it, and says to read it again (see [Agents](agents.md)) |
 | `edit(path, old, new, all?)` | replaces an exact piece of text that occurs once; in a file with `\r\n` line ends, text written with `\n` ends is found too, and what goes in gets `\r\n` ends. A list `{{old = ..., new = ..., all = true?}, ...}` in place of `old` makes several changes in order and writes the file only when every one applies |
@@ -25,7 +26,13 @@ have. The system prompt asks the model, when the wall denies a program the task 
 it did not ask for, to stop and end its reply with a question; never to sleep or poll for something outside its
 control, such as a market or a deploy, but to report and ask whether to wait.
 
-A function that fails raises, and the error goes back to the model with what the code printed before it. Only
+Use `assert(host.read(path))` and `assert(host.write(path, text))` to turn a raw `nil, error` into an
+exception. A successful raw write updates the revision remembered by `write`. An exception stops the call
+and preserves earlier printed output.
+
+Printed and returned tables share the same display. Custom `__tostring` takes precedence, followed by JSON.
+Numeric count and group maps and tables that JSON cannot encode display explicit keys. This fallback shows
+up to 2,000 entries and 16 levels, marks omissions with `...` and cycles with `<cycle>`. Only
 the result is clipped, once: past `M.output_limit` it keeps the start and the end, and the whole of it goes to a
 file in `$TMPDIR` whose path it names. A function returns everything, so code can work on an output of any size.
 

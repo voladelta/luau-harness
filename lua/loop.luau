@@ -151,15 +151,56 @@ end
 
 local ext_dir = ".hx/ext/"
 
-local function as_json(value: any): string?
-	local ok, text = pcall(json.encode, value == nil and json.null or value)
-	return ok and text or nil
+local function table_text(root: any): string
+	local active: { [any]: boolean } = {}
+	local remaining = 2000
+	local function render(value: any, depth: number): string
+		if type(value) == "string" then
+			return ("%q"):format(value)
+		elseif type(value) ~= "table" then
+			return tostring(value)
+		elseif active[value] then
+			return "<cycle>"
+		elseif depth >= 16 then
+			return "{...}"
+		end
+		active[value] = true
+		local fields = {}
+		for key, item in next, value do
+			if remaining == 0 then
+				table.insert(fields, "...")
+				break
+			end
+			remaining -= 1
+			table.insert(fields, "[" .. render(key, depth + 1) .. "] = " .. render(item, depth + 1))
+		end
+		active[value] = nil
+		table.sort(fields)
+		return "{" .. table.concat(fields, ", ") .. "}"
+	end
+	return render(root, 0)
+end
+
+local function show(value: any): string
+	if type(value) ~= "table" then
+		return tostring(value)
+	end
+	local meta = getmetatable(value)
+	if type(meta) == "table" then
+		if meta.__tostring then
+			return tostring(value)
+		elseif meta.__map and type(next(value)) == "number" then
+			return table_text(value)
+		end
+	end
+	local ok, text = pcall(json.encode, value)
+	return if ok then text else table_text(value)
 end
 
 local function capture_print(...: any)
 	local parts = table.pack(...)
 	for i = 1, parts.n do
-		parts[i] = tostring(parts[i])
+		parts[i] = show(parts[i])
 	end
 	local line = table.concat(parts, "\t")
 	if live.printed then
@@ -209,6 +250,7 @@ local function read_only(name: string, real: { [any]: any }, own: { [string]: an
 	return table.freeze(view)
 end
 
+local saw: (string) -> ()
 local stat_before_read: ((string) -> (string, { type: string, mtime: number, revision: string, target: string? }?))? = nil
 
 local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, trace: boolean): { [string]: any }
@@ -258,7 +300,12 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 			if type(path) == "string" then
 				progress("  write " .. M.printable(path))
 			end
-			return real.write(path, ...)
+			local ok, err = real.write(path, ...)
+			if not ok then
+				return nil, err
+			end
+			saw(path)
+			return ok
 		end
 		parts.walk = function(dir: any, opts: any, ...: any)
 			if type(dir) == "string" then
@@ -781,7 +828,7 @@ local function file_clock(): number
 	return if stat then stat.mtime else os.time() + 1
 end
 
-local function saw(path: string)
+saw = function(path: string)
 	local key, stat = tracked(path)
 	if stat then
 		live.seen[key] = stat.revision
@@ -882,12 +929,44 @@ function M.document(path: string, data: string): Part?
 	return nil
 end
 
+local function command_status(result: any): string
+	if result.timed_out then
+		return "timed out and was killed"
+	elseif result.signal then
+		return "killed by signal " .. result.signal
+	end
+	return "exit " .. result.code
+end
+
 M.functions = {
+	{
+		name = "run",
+		usage = "run(command, opts?) -> stdout: like host.sh with split=true. Raises on nonzero exit, signal, "
+			.. "timeout or truncated stdout. Example: run({'git', 'status', '--short'}).",
+		run = function(command: any, opts: any): string
+			check("run", opts, 2, "opts", "table", true)
+			local options = if opts then table.clone(opts) else {}
+			options.split = true
+			local shown = sh_headline(command)
+			if shown then
+				progress("  run " .. shown)
+			end
+			local result = host.sh(command, options)
+			if result.timed_out or result.signal or result.code ~= 0 then
+				local detail = if result.err ~= "" then result.err else result.out
+				error("run: " .. command_status(result) .. (if detail == "" then "" else "\n" .. detail), 0)
+			end
+			if result.omitted then
+				error("run: stdout exceeded 16 MiB. Redirect it to a file and use host.read.", 0)
+			end
+			return result.out
+		end,
+	},
 	{
 		name = "bash",
 		usage = "bash(command, timeout?) -> text: runs a bash command in the project directory, a new shell each "
 			.. "time, and returns stdout and stderr together, then [exit N], for you to read. Output you will use "
-			.. "as data comes from host.sh, below. The command is killed after timeout "
+			.. "as data comes from run or host.sh. The command is killed after timeout "
 			.. "seconds (default 120). A process left in the background must send its output to a file, and is "
 			.. "killed when this session ends, daemons included: nothing you start outlives it.",
 		run = function(command: any, timeout: any): string
@@ -895,14 +974,7 @@ M.functions = {
 			check("bash", timeout, 2, "timeout", "number", true)
 			progress("  bash " .. headline(command))
 			local result = host.sh(command, { timeout = timeout })
-			local status
-			if result.timed_out then
-				status = "timed out and was killed"
-			elseif result.signal then
-				status = "killed by signal " .. result.signal
-			else
-				status = "exit " .. result.code
-			end
+			local status = command_status(result)
 			local out = result.out
 			if out ~= "" and out:sub(-1) ~= "\n" then
 				out ..= "\n"
@@ -1216,24 +1288,12 @@ end
 
 local scratch = setmetatable({}, { __index = lookup })
 
-local function show(value: any): string
-	local meta = getmetatable(value)
-	if type(meta) == "table" and meta.__tostring then
-		return tostring(value)
-	end
-	local text = if type(value) == "table" then as_json(value) else nil
-	return text or tostring(value)
-end
-
 local function lua_description(): string
 	local lines = {
-		"Run Luau code in the project directory. This is how you act: the code calls the functions below. The "
-			.. "result is what the code prints and then what it returns; a function's value shows only when you "
-			.. "print or return it, and a returned table shows as JSON unless it has a text form of its own, as "
-			.. "search results do. Globals (assigned without local) persist between calls: keep loaded files, parsed "
-			.. "tables and helpers in globals instead of re-reading or re-parsing them. A result "
-			.. "longer than " .. M.output_limit .. " bytes keeps its start and end, and the whole of it goes to a "
-			.. "file the result names. A call is stopped after " .. M.call_seconds .. " seconds.",
+		"Run Luau in the project directory. Print or return values to see them. Tables display as JSON, "
+			.. "custom text or keyed Luau tables. Globals persist across calls. Keep parsed data and helpers in "
+			.. "globals (omit local). Calls stop after " .. M.call_seconds .. " seconds. Results over "
+			.. M.output_limit .. " bytes show both ends and a path to the full output.",
 		"",
 	}
 	for _, fn in M.functions do
@@ -1241,36 +1301,23 @@ local function lua_description(): string
 			table.insert(lines, "- " .. fn.usage)
 		end
 	end
-	table.insert(lines, "- host.sh(command, {split?, input?, timeout?, cwd?, env?}) -> {out, err, code}: runs a "
-		.. "command for its output as data, with nothing of hx's added, whole up to 16 MiB; send more to a file and "
-		.. "host.read it. With split = true, out is stdout alone and err is stderr, so a warning cannot spoil what "
-		.. "you parse; otherwise out is both together and there is no err. Parse out in your code, with "
-		.. "json.decode or string patterns, not in a python or jq pipeline. "
-		.. "command is a bash string, or a list {program, arg, ...} whose words reach the program as they are, with "
-		.. "no quoting; input is text for its stdin; cwd is the directory it runs in; env is {NAME = value} to set, "
-		.. "false to take one away.")
-	table.insert(lines, "- host.walk(dir, {glob?, depth?}) -> {path}: every path under dir, sorted, .git left out, "
-		.. "directories ending in /; glob as \"**/*.luau\". host.stat(path) -> {type, size, mtime, mode, revision}, or nil.")
-	table.insert(lines, "- host.read(path) -> text, host.write(path, text), host.list(dir), host.env(name) -> text "
-		.. "or nil, json.encode(value, {indent?}), json.decode(text): the other plain primitives, for working on "
-		.. "data. `for name in host do` lists every primitive.")
-	table.insert(lines, "")
-	table.insert(lines, "Do the work in Luau: parsing, counting, deciding and building text and files belong in "
-		.. "your code, with string patterns, string.pack and string.unpack for binary data, ext(\"bytes\") for hex, "
-		.. "base64, sha256 and hmac, ext(\"text\") to replace literal "
-		.. "text without pattern traps, ext(\"path\") for paths, ext(\"csv\") for CSV/TSV, ext(\"data\") for "
-		.. "inspecting and transforming tables, ext(\"http\") for HTTP as data, and os.date. "
-		.. "Commands run programs: the build, tests, git, rg, curl, and tools that turn data into data, such as bc "
-		.. "for exact arithmetic on "
-		.. "large integers. Join them in Luau: json.decode(host.sh({\"curl\", \"-sfL\", url}, {split = true}).out), or "
-		.. "host.sh({\"bc\"}, {input = expression}).out. "
-		.. "Write a script in another language only for a library the job needs that neither Luau nor the "
-		.. "system's tools have, and pass it its data through input or a file.")
-	table.insert(lines, "")
-	table.insert(lines, "A function that fails raises an error, which stops the code there: what ran before it "
-		.. "has happened, and what it printed is shown with the error. Put text with quotes, backslashes or "
-		.. "several lines in long brackets, [==[like this]==], which need no escaping; a newline right after the "
-		.. "opening bracket is dropped.")
+	table.insert(lines, "- host.sh(command, {split?, input?, timeout?, cwd?, env?}) -> {out, err?, code, "
+		.. "signal?, timed_out?, omitted?}. Use for manual status checks. split=true separates stderr into err, "
+		.. "otherwise out combines both. Each stream is capped at 16 MiB. For larger data redirect to a file.")
+	table.insert(lines, "run and host.sh accept bash strings or {program, arg, ...} without shell quoting. "
+		.. "input feeds stdin, timeout is seconds, cwd sets the directory, env={NAME=value} sets variables "
+		.. "(false unsets). Example: run({'bc'}, {input=expression}).")
+	table.insert(lines, "- host.walk(dir, {glob?, depth?}) -> sorted paths, .git excluded, directories end in /. "
+		.. "Example glob: '**/*.luau'. host.stat(path) -> {type, size, mtime, mode, revision} or nil.")
+	table.insert(lines, "- host.read(path) -> text or nil,error. host.write(path, text) -> true or nil,error. "
+		.. "Use assert to retain errors: rows = json.decode(assert(host.read('rows.json'))). "
+		.. "Also host.list(dir), host.env(name), json.encode(value, {indent?}). List primitives with for name in host do.")
+	table.insert(lines, "Use Luau for logic, parsing and formatting. Use ext('bytes') for encodings and hashes, "
+		.. "ext('text') for literal replacements, ext('path'), ext('csv'), ext('data') and ext('http') for data. "
+		.. "Run programs for builds, tests, git and conversions. Use another language only for a library unavailable "
+		.. "in Luau or system tools. Pass data via stdin or a file.")
+	table.insert(lines, "Errors stop the call. Prior effects and printed output remain. Long brackets "
+		.. "[==[like this]==] need no escaping and drop an initial newline.")
 	return table.concat(lines, "\n")
 end
 

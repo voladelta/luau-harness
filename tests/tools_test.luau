@@ -222,6 +222,15 @@ check("editing the \\n tail of a mixed file keeps \\n ends", host.read(dir .. "m
 tools.edit(dir .. "mixed.txt", "one\r\ntwo", "1\n2")
 check("editing a \\r\\n slice keeps \\r\\n ends", host.read(dir .. "mixed.txt"), "1\r\n2\n3\n3b\n")
 
+check("run preserves stdout", tools.run("printf ok; echo warning >&2"), "ok")
+check("run passes argv literally", tools.run({"printf", "%s", "$HOME"}), "$HOME")
+local opts = {input = "hello", split = false}
+check("run passes stdin", tools.run({"cat"}, opts), "hello")
+check("run leaves options alone", opts.split, false)
+raises("run reports exit and stderr", "exit 7\nbad", tools.run, "echo bad >&2; exit 7")
+raises("run reports timeout", "timed out", tools.run, "sleep 30", {timeout = 0.1})
+raises("run reports signal", "signal 9", tools.run, "kill -9 $$")
+raises("run rejects clipped stdout", "16 MiB", tools.run, "head -c 16777217 /dev/zero")
 check("bash", tools.bash("echo out; echo err >&2; exit 3"), "out\nerr\n[exit 3]")
 check("bash adds a newline before the status", tools.bash("printf x"), "x\n[exit 0]")
 check("bash with no output", tools.bash("true"), "[exit 0]")
@@ -263,6 +272,40 @@ local function failed(code)
 end
 check("lua returns", lua("return 1 + 1, 'x', {a = 1}"), '2\nx\n{"a":1}')
 check("lua prints", lua("print('a', 1) print('b')"), "a\t1\nb")
+check("print renders tables and preserves tabs", lua("print({a=1}, nil, {2})"), '{"a":1}\tnil\t[2]')
+check("custom display survives print", lua("print(ext('data').summary({}))"), "0 rows")
+check("dense counts are keyed", lua("return ext('data').count_by({1,2,1,3})"), "{[1] = 2, [2] = 1, [3] = 1}")
+check("dense groups are keyed", lua("return ext('data').group_by({{k=1}}, 'k')"), '{[1] = {[1] = {["k"] = 1}}}')
+check("sparse counts are keyed", lua("print(ext('data').count_by({200,404,500}))"), "{[200] = 1, [404] = 1, [500] = 1}")
+check("boolean keys are readable", lua("return {[true]=1,[false]=2}"), "{[false] = 2, [true] = 1}")
+check("cycles are bounded", lua("local t={} t.self=t return t"), '{["self"] = <cycle>}')
+has("NaN renders in a table", lua("return {n=0/0}"), "nan")
+check("run available to model", lua("return run({'printf','ok'})"), "ok")
+has("assert retains file error", lua("return json.decode(assert(host.read('missing-file.json')))"), "missing-file.json")
+check("raw writes refresh the seen revision", lua(([[
+	local p = %q
+	write(p, 'v1')
+	read(p)
+	assert(host.write(p, 'v2'))
+	write(p, 'v3')
+	return host.read(p)
+]]):format(dir .. "raw.txt")), "v3")
+has("external changes after raw writes still conflict", lua(([[
+	local p = %q
+	assert(host.write(p, 'mine'))
+	run({'tee', p}, {input='theirs'})
+	write(p, 'overwrite')
+]]):format(dir .. "raw.txt")), "has changed")
+check("external contents preserved", host.read(dir .. "raw.txt"), "theirs")
+do
+	local real_write = host.write
+	host.write = function() return nil, "write failed" end
+	local result = lua(("return host.write(%q, 'ignored')"):format(dir .. "raw.txt"))
+	host.write = real_write
+	check("raw write failure preserves both results", result, "nil\nwrite failed")
+	has("failed raw write does not acknowledge an external change",
+		lua(("write(%q, 'overwrite')"):format(dir .. "raw.txt")), "has changed")
+end
 check("lua with nothing to show", lua("local x = 1"), "[no output]")
 host.write(dir .. "walked/a/b.luau", "x")
 check("the lua tool has host.walk", lua(("return table.concat(host.walk(%q), ' ')"):format(dir .. "walked")), "a/ a/b.luau")
@@ -341,6 +384,8 @@ has("and says how many it left out", loop.resume_text(), " more. The checkpoint"
 loop.globals_listed = 40
 lua("survivor_a, survivor_b = nil, nil")
 
+has("tool teaches checked commands", description, "run(command, opts?)")
+has("tool teaches checked reads", description, "assert(host.read(")
 for _, name in { "bash(command, timeout?)", "read(path, offset?, limit?)", "write(path, content)", "edit(path, old, new, all?)", "see(path)", "ext(name)", "[==[" } do
 	check("the tool describes " .. name, description:find(name, 1, true) ~= nil, true)
 end

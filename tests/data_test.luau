@@ -65,6 +65,22 @@ local total = data.reduce(rows, function(acc, r)
 end, 0)
 check("reduce sum", total, 250)
 
+local nan = 0 / 0
+local with_nan = { {k = 3}, {k = nan}, {k = 1}, {k = json.null}, {k = 2}, {} }
+for _, desc in { false, true } do
+	local sorted = data.sort_by(with_nan, "k", desc)
+	check("NaN does not disrupt sort", sorted[1].k, if desc then 3 else 1)
+	check("middle key", sorted[2].k, 2)
+	check("last numeric key", sorted[3].k, if desc then 1 else 3)
+	check("NaN sorts with missing keys in input order", sorted[4], with_nan[2])
+	check("null stays after NaN", sorted[5], with_nan[4])
+	check("nil stays last", sorted[6], with_nan[6])
+end
+check("unique combines NaN, null and nil", #data.unique(with_nan, "k"), 4)
+check("unique retains first missing row", data.unique(with_nan, "k")[2], with_nan[2])
+check("NaN counts skipped", data.count_by(with_nan, "k")[1], 1)
+check("NaN groups skipped", data.group_by(with_nan, "k")[2][1], with_nan[5])
+
 local by_region = data.group_by(rows, "region")
 check("group_by US count", #by_region.US, 3)
 check("group_by EU count", #by_region.EU, 1)
@@ -112,6 +128,9 @@ host.write("items.json", '[{"id":1,"v":"a"}]')
 local j1 = data.load("items.json")
 check("load json", j1[1].v, "a")
 check("load json caches by revision", data.load("items.json"), j1)
+raises("loaded array is read-only", "readonly", table.insert, j1, {})
+raises("loaded records are read-only", "readonly", function() j1[1].v = "oops" end)
+check("later load keeps original value", data.load("items.json")[1].v, "a")
 host.sleep(0.01)
 host.write("items.json", '[{"id":1,"v":"b"}]')
 local j2 = data.load("items.json")
@@ -146,5 +165,13 @@ check("load custom parser", c1.raw, "x=10")
 check("load custom parser caches", data.load("custom.txt", custom_parser), c1)
 raises("load unknown extension without parser", "unknown extension", data.load, "custom.txt")
 raises("load missing file", "data.load:", data.load, "no_such_file.json")
+
+local cyclic = data.load("custom.txt", function()
+	local t = { nested = { {} } }
+	t.self = t
+	return t
+end)
+check("cyclic parser output stays connected", cyclic.self, cyclic)
+check("deeply nested parser output is frozen", table.isfrozen(cyclic.nested[1]), true)
 
 checks.done("data")

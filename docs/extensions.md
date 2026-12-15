@@ -55,10 +55,10 @@ data:
 
 | Call | Returns |
 |---|---|
-| `ext("csv").load(path, {headers?, delimiter?, numbers?})` | reads and parses a CSV/TSV file, cached by `host.stat(path).revision` so repeated calls are O(1) and any write to the file automatically reloads |
+| `ext("csv").load(path, {headers?, delimiter?, numbers?})` | returns read-only rows and headers from a CSV/TSV file, cached by `host.stat(path).revision` so repeated calls are O(1) and any write to the file automatically reloads |
 | `ext("csv").parse(text, {headers?, delimiter?, numbers?})` | RFC 4180 CSV/TSV parser (strips UTF-8 BOM, handles quotes, escaped `""`, embedded newlines, CRLF). With `headers = true` (default), returns `{records}, header_names` and rejects duplicate headers or wider rows; with `headers = false`, returns an array of arrays. `numbers = true` coerces finite decimal strings to numbers |
 | `ext("csv").encode(rows, {headers?, delimiter?})` | formats an array of records or arrays as CSV/TSV, quoting fields as needed; when `headers` is omitted for records, uses the sorted union of keys |
-| `ext("data").load(path, parser?)` | loads and parses `.json`, `.jsonl`/`.ndjson`, `.csv`, `.tsv`, or any file with a custom `parser(text)` function, cached by `host.stat(path).revision` so writes invalidate the cache automatically |
+| `ext("data").load(path, parser?)` | returns read-only data from `.json`, `.jsonl`/`.ndjson`, `.csv`, `.tsv`, or any file with a custom `parser(text)` function, cached by `host.stat(path).revision` so writes invalidate the cache automatically |
 | `ext("data").summary(rows, n?)` | `{count, columns, sample}` with a compact text form showing row count, per-column types and non-empty counts, and the first `n` (default 3) sample rows |
 | `ext("data").filter(rows, fn_or_match)` | elements matching predicate `fn(row, i)` or exact key-value table `{col = val}` |
 | `ext("data").map(rows, fn_or_keys)` | maps with `fn(row, i)`, plucks a single key string, or projects a list of keys |
@@ -68,6 +68,13 @@ data:
 | `ext("data").sort_by(rows, key?, desc?)` | new array sorted stably by value, field name, or `key(row, i)` (`nil` sorts last) |
 | `ext("data").unique(rows, key?)` | first-seen deduplicated array by value, field name, or `key(row, i)` |
 | `ext("data").stats(rows, key?)` | `{count, sum, min, max, mean}` over finite numbers or numeric strings |
+
+Both loaders freeze cached tables recursively, including tables returned by a custom parser. Return fresh
+tables from a parser. To sort in place, clone the outer array with `table.clone(rows)`. To edit a record,
+clone that record too. For mutable CSV rows and headers use `csv.parse(assert(host.read(path)))`.
+
+`data` treats NaN, `nil` and `json.null` as missing keys. Counts and groups skip them, `unique` keeps
+the first missing row, and both sort directions put them last in their original order.
 
 `search` finds files and text in the project and returns them as data, so that a search needs no shell quoting and
 no parsing of a command's output. Text search needs an `awk` that supports NUL record separators and ignores
