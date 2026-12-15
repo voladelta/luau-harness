@@ -1,9 +1,9 @@
 # The loop
 
 `lua/loop.luau` is the whole agent, in one file. It is written for Gemini: it speaks the Interactions API, keeps
-the conversation as that API's steps, and sends thought steps back exactly as they came. Thinking is not a setting
-of hx's: `--effort` is the one control (default `high`). It gives the model one tool, `lua`, which runs the
-code it is sent in the project directory and returns what the code prints and returns. Globals persist from one
+the conversation as that API's steps, and sends thought steps back exactly as they came. Regular turns use `--effort`
+(default `high`). Checkpoints use `M.compact_effort` (default `low`). hx gives the model one tool, `lua`, which
+runs the code it is sent in the project directory and returns what the code prints and returns. Globals persist from one
 call to the next. The code acts through these functions:
 
 | Function | Does |
@@ -55,8 +55,9 @@ the model, segments and all), `M.turn` (replies and tool calls until the model i
 `M.compact_prompt`, `M.resume_prompt` and `M.resume_kept_prompt`.
 The loop always calls them through `M`, so a replacement takes effect everywhere. `M.model`
 starts as `host.model`, the model `--model` chose with its alias resolved. A conversation made with
-`M.Conversation.new(model)` is asked on that model instead, through the same endpoint;
-`M.request(system, steps, model)` takes the model as its last argument, and a replacement has to pass it on.
+`M.Conversation.new(model)` is asked on that model instead, through the same endpoint.
+`M.request(system, steps, model, effort)` accepts an optional effort override. A replacement should forward
+both the model and the override.
 
 The built-in loop offers two optional hooks for the lead, not subagents:
 
@@ -168,10 +169,11 @@ When a reply's prompt passes `M.compact_at` tokens (150,000; for a reply in segm
 since each later one counts the earlier output again), the loop compacts once that reply's tool calls are
 answered. It keeps the newest turns as they were, as many whole replies with their results as fit in
 `M.compact_keep` (0.3) of the conversation, counted in bytes of JSON, and asks the model, on a fork that holds
-only the older part, for a checkpoint (`M.compact_prompt`). The conversation starts again from that text followed
-by `M.resume_kept_prompt`, or `M.resume_prompt` when nothing was kept, and, when the model's code has set
-globals, their names (`M.resume_text`): they outlast the compaction, and the checkpoint may not say so. Then
-come the kept turns. If no summary comes back, or it is no shorter than what it would replace, the conversation is
+only the older part, for a checkpoint (`M.compact_prompt`) at `M.compact_effort` (default `low`).
+The conversation restarts with that checkpoint followed by `M.resume_kept_prompt`, or `M.resume_prompt` when
+nothing was kept. `M.resume_text` also lists globals set by the model's code. Those globals survive compaction
+even when the checkpoint omits them. The kept turns follow.
+If no summary comes back, or it is no shorter than what it would replace, the conversation is
 kept and compacted after a later reply.
 
 Caching is Gemini's own implicit kind, and the loop keeps a prefix that only grows: the system prompt is built

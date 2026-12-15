@@ -40,6 +40,7 @@ M.finish_feedback = "Your last reply was not shown to the user: a check this pro
 	.. "sent it back, saying:\n\n%s\n\nDeal with that, then write your final reply again in full, since the user "
 	.. "has seen none of the last one."
 M.compact_at = 150000
+M.compact_effort = "low"
 M.output_limit = 30000
 M.call_seconds = 600
 M.request_seconds = 900
@@ -1556,9 +1557,10 @@ local function continued(reply: Reply, segment: Reply)
 	reply.status, reply.continuation = segment.status, segment.continuation
 end
 
-function M.request(system: string, steps: { Step }, model: string?): Reply
+function M.request(system: string, steps: { Step }, model: string?, effort: string?): Reply
 	local name = model or M.model
-	local level = if M.effort == "xhigh" and not M.xhigh[name] then "high" else M.effort
+	local requested = effort or M.effort
+	local level = if requested == "xhigh" and not M.xhigh[name] then "high" else requested
 	local config = if level or M.max_output_tokens
 		then { thinking_level = level, max_output_tokens = M.max_output_tokens }
 		else nil
@@ -1986,12 +1988,12 @@ function Conversation.problem(self: Conversation): string?
 	return nil
 end
 
-local function ask(system: string, talk: Conversation): Reply
+local function ask(system: string, talk: Conversation, effort: string?): Reply
 	local problem = talk:state() ~= "ready" and "it is " .. talk:state() .. ", not ready" or talk:problem()
 	if problem then
 		error("this conversation cannot be sent: " .. problem, 0)
 	end
-	return M.request(system, talk.steps, talk.model)
+	return M.request(system, talk.steps, talk.model, effort)
 end
 
 M.compact_prompt = table.concat({
@@ -2074,7 +2076,7 @@ function M.compact(system: string, talk: Conversation)
 	local start, replaced = kept_from(talk.steps)
 	local asking = talk:fork(if start then start - 1 else nil)
 	asking:say(M.compact_prompt)
-	local ok, reply = pcall(ask, system, asking)
+	local ok, reply = pcall(ask, system, asking, M.compact_effort)
 	if not ok then
 		progress("  compaction failed, the conversation stays as it is: " .. tostring(reply))
 		return

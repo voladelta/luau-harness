@@ -81,7 +81,8 @@ check("one request each", #calls, 9)
 answers = { { 503, "busy" }, interaction("completed", { output }) }
 check("a busy endpoint is asked again", #loop.request("s", hi()).steps, 1)
 
-local compact_talk = loop.Conversation.new()
+loop.effort = "high"
+local compact_talk = loop.Conversation.new("gemini-4-neon")
 compact_talk:say(string.rep("an early turn ", 100))
 answers = {
 	interaction("completed", {
@@ -91,8 +92,15 @@ answers = {
 	}),
 }
 loop.compact("s", compact_talk)
+check("the checkpoint keeps the conversation model", calls[#calls].request.model, "gemini-4-neon")
+check("the checkpoint uses low effort", calls[#calls].request.generation_config.thinking_level, "low")
 check("multi-part model_output joins chunks within a step and steps with a newline",
 	compact_talk.steps[1].content[1].text, "part one\npart two\n\n" .. loop.resume_text())
+
+answers = { interaction("completed", { output }) }
+loop.request("s", compact_talk.steps, compact_talk.model)
+check("the next request keeps the session effort", calls[#calls].request.generation_config.thinking_level, "high")
+loop.effort = nil
 
 answers = { interaction("requires_continuation", { thought }) }
 check("requires_continuation without a token normalizes to incomplete", loop.request("s", hi()).status, "incomplete")
