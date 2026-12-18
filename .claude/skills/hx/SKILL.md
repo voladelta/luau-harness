@@ -45,8 +45,8 @@ hx --rpi [options] TASK...            the agent as the lead of agents (see "Agen
 ```
 
 - Start it in the project directory. It refuses `/`, the home directory and any directory that holds it.
-- It needs `GEMINI_API_KEY` in the environment. `--model carbon|argon|neon|hydrogen|NAME` picks the model,
-  `gemini-4-hydrogen` by default, and `--effort low|medium|high|xhigh` sets the thinking level (`high` by default;
+- It needs `GEMINI_API_KEY` in the environment. `--model carbon|argon|neon|helium|NAME` picks the model,
+  `gemini-4-helium` by default, and `--effort low|medium|high|xhigh` sets the thinking level (`high` by default;
   `xhigh` falls back to `high` on models without it). `--run` needs no key.
 - The answer goes to stdout, progress and errors to stderr: `hx -q "..." > answer.txt`. Exit status: 0 done, 1 the
   run failed, 2 bad usage or hx cannot start here, 130 interrupted, 143 terminated.
@@ -114,7 +114,7 @@ return agents({
   under the name that did it. A new name starts a new agent.
 - The call returns after `M.agent_wait` seconds at most (270), with the reports so far and a line for each
   agent still at work; `agents()` with no tasks waits again. A report is given once.
-- Agents run on the session's model, and on Hydrogen under `--rpi`. They have no `agents` of their own, and their words go to stderr, not into the answer.
+- Agents run on the session's model, and on Helium under `--rpi`. They have no `agents` of their own, and their words go to stderr, not into the answer.
 - `hx --rpi TASK`, from outside, leads the whole task that way by the built-in skill `rpi` (research, plan,
   implement): the lead, Carbon unless `--model` names another, researches and plans, agents implement, and it
   verifies and sends back what fails. Inside any session, `skill("rpi")` is the same procedure.
@@ -231,7 +231,7 @@ return M
   each in a process of its own, `agents` is already there (see "Agents").
 - A sub-agent shares the model's globals and the wall. Its words also go to stdout, its replies are counted in
   the line at the end of the run, and its conversation has a log of its own (see "Running hx").
-- A sub-agent runs on another model when its conversation names one: `M.Conversation.new("gemini-4-hydrogen")`.
+- A sub-agent runs on another model when its conversation names one: `M.Conversation.new("gemini-4-helium")`.
   Every model is asked through the one endpoint with the one key.
 - Keep what goes to the model the same from request to request, or the prompt cache is lost: build prompt text
   once, and put nothing that changes (a clock, a counter) into the system prompt or a `usage` line.

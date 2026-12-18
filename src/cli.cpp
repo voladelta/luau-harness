@@ -46,7 +46,7 @@ usage:
   hx --judge KIT [options] [TASK...]  run the agent with a judge: only changes it submits and the kit's
                                       measurements confirm count; KIT must lie outside the wall
   hx --rpi [options] [TASK...]        run the agent as a lead, on Carbon: it researches and plans, agents
-                                      on Hydrogen implement side by side, and it verifies their work
+                                      on Helium implement side by side, and it verifies their work
   hx config [-g|-l] [options]         view or save default options globally (-g/--global) or for this
                                       project (-l/--local); run 'hx config --help' for details
 
@@ -59,15 +59,15 @@ examples:
   hx -q "summarise the README" > summary.txt
 
 options:
-  --model NAME      model to ask: carbon, argon, neon, hydrogen or a full name (default
-                    gemini-4-hydrogen)
+  --model NAME      model to ask: carbon, argon, neon, helium or a full name (default
+                    gemini-4-helium)
   --effort LEVEL    the model's thinking level: low, medium, high or xhigh, where xhigh is high on a
                     model without it (default high)
   --judge KIT       judge the agent's changes with the kit in directory KIT (run, and optionally build
                     and check); the agent cannot read the kit, and the champion, its patch and the
                     ledger go to a directory outside the wall
   --rpi             lead the task by the rpi workflow (research, plan, implement): the model is carbon
-                    unless --model names another, and its agents run on gemini-4-hydrogen
+                    unless --model names another, and its agents run on gemini-4-helium
   --endpoint NAME=URL
                     one more endpoint for host.post(NAME, body), for an extension of yours: its key is
                     read from NAME_API_KEY (my-api has MY_API_API_KEY) and sent as a Bearer token, to
@@ -114,7 +114,7 @@ docs: https://github.com/voladelta/luau-harness
 
 constexpr const char* kModelUrl = "https://generativelanguage.googleapis.com/v1/interactions";
 constexpr const char* kModelKeyEnv = "GEMINI_API_KEY";
-constexpr const char* kModel = "gemini-4-hydrogen";
+constexpr const char* kModel = "gemini-4-helium";
 
 struct Service {
     const char* name;
@@ -145,7 +145,7 @@ constexpr std::pair<std::string_view, std::string_view> kModelAliases[] = {
     {"carbon", "gemini-4-carbon"},
     {"argon", "gemini-4-argon"},
     {"neon", "gemini-4-neon"},
-    {"hydrogen", "gemini-4-hydrogen"},
+    {"helium", "gemini-4-helium"},
 };
 constexpr std::string_view kRpiLead = "carbon";
 constexpr const char* kRpiWorkflow = "rpi";

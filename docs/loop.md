@@ -154,7 +154,7 @@ way. For notes to the model that need no code, write `.hx/prompt.md`.
 as `system_instruction`, the tools as `function` tools, and `M.effort` (`host.effort`, default `high`), when set, as
 `generation_config.thinking_level`. The settings follow Google's guidance for the Gemini 4 models:
 
-- **Thinking level.** Defaults to `high` via `--effort`. `M.xhigh` lists the models that have `xhigh`, Neon and Hydrogen; any other gets `high` for it.
+- **Thinking level.** Defaults to `high` via `--effort`. `M.xhigh` lists the models that have `xhigh`, Neon and Helium; any other gets `high` for it.
 - **No output cap.** `max_output_tokens` caps thinking and answer together and a low cap cuts answers short, so
   none is sent and the API's own budget holds, 65,536 tokens a reply; `M.max_output_tokens` sets another. Carbon
   and Argon send a reply in segments of at most 32,768 tokens, and the loop asks for the rest, as below.

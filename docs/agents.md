@@ -25,7 +25,7 @@ conversation, which the lead's process keeps. The lead's own conversation holds 
 the agents' steps, which is what keeps a long job inside its context.
 
 - **The model.** Agents run on `M.agent_model`, which is the lead's own model unless a project names another, or
-  a workflow does: under `--rpi` they run on `gemini-4-hydrogen`. Every model is asked through the session's
+  a workflow does: under `--rpi` they run on `gemini-4-helium`. Every model is asked through the session's
   endpoint with its key. Their tokens are counted with the session's, on the line of their model.
 - **The prompt.** An agent gets the session's system prompt and `M.agent_prompt` after it: that it is one of
   several, to change only what its task gives it, to leave git's index and branches alone, to check its own work
@@ -87,7 +87,7 @@ the agents' steps, which is what keeps a long job inside its context.
 ## The rpi workflow
 
 `hx --rpi TASK` runs the task by **rpi**: research, plan, implement. The lead is Gemini 4 Carbon, unless `--model`
-names another, and its agents are Hydrogen's (`M.workflow_agents.rpi`), as Google's guidance for Carbon has it: the
+names another, and its agents are Helium's (`M.workflow_agents.rpi`), as Google's guidance for Carbon has it: the
 expensive model reads, decides and judges, and the cheap ones type.
 
 1. **Research.** The lead reads the code the task touches, and runs the project's build and tests once to know

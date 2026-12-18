@@ -1374,7 +1374,7 @@ local function run_tool(call: Step): (string, boolean, { Part }?)
 	return "error: " .. tostring(result), true
 end
 
-M.xhigh = { ["gemini-4-neon"] = true, ["gemini-4-hydrogen"] = true }
+M.xhigh = { ["gemini-4-neon"] = true, ["gemini-4-helium"] = true }
 
 local function count_of(model: string): Count
 	for _, count in live.usage do
@@ -2217,7 +2217,7 @@ function M.turn(system: string, talk: Conversation)
 end
 
 M.agent_model = nil :: string?
-M.workflow_agents = { rpi = "gemini-4-hydrogen" }
+M.workflow_agents = { rpi = "gemini-4-helium" }
 M.agent_limit = 8
 M.agent_wait = 270
 M.agent_seconds = 1800

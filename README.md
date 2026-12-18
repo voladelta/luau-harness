@@ -11,7 +11,7 @@ cd my-project
 export GEMINI_API_KEY=...
 hx "add a --json flag to the export command and test it"
 hx --model carbon "same, on Gemini 4 Carbon"
-hx --rpi "move the config loader to TOML"   # Carbon researches and plans, Hydrogen agents implement
+hx --rpi "move the config loader to TOML"   # Carbon researches and plans, Helium agents implement
 hx --resume last "now add the tests"        # go on from the last conversation saved in .hx/log
 ```
 
@@ -34,7 +34,7 @@ hx --resume last "now add the tests"        # go on from the last conversation s
   measures what the model submits with a kit the model cannot read, and keeps only gains that hold up twice.
 - **A lead and its agents.** The model can give tasks to agents, each a model with a conversation of its own in a
   fork of hx behind the same wall, and they work at the same time. With `--rpi`, Carbon leads by the rpi workflow:
-  it researches and plans, agents on Hydrogen implement, and it verifies their work and sends back what
+  it researches and plans, agents on Helium implement, and it verifies their work and sends back what
   fails.
 - **Extensions have no more power than the model.** An extension is Luau running in the same confined process.
   It can do nothing the model's own shell could not, so nothing needs to be approved, staged or trusted.
@@ -89,7 +89,7 @@ stderr, so `hx "..." > answer.txt` captures the answer. Every option, variable a
 - hx is written for Gemini. The model endpoint is fixed at start and must speak Gemini's Interactions API, with
   the key in an `x-goog-api-key` header; `tests/request_test.luau` checks the requests. The model can change for
   a turn, a sub-agent's say, when its conversation names another: every model is asked through the one endpoint
-  with the one key. `gemini-4-hydrogen` is the default; `tests/live_test.py` runs against the live API.
+  with the one key. `gemini-4-helium` is the default; `tests/live_test.py` runs against the live API.
 - Agents share one project directory unless a task asks for a copy. Nothing keeps two agents in the project from
   writing the same file or from building in the same directory at once but the lead's plan; one given
   `copy = true` works alone and hands back a patch.

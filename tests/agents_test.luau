@@ -100,7 +100,7 @@ check("and its functions", loop.functions[#loop.functions].name, "agents")
 loop.agent_model = nil
 loop.workflow = "RPI"
 has("normalized workflow resolves workflow_agents model",
-	agents({ { name = "first", task = "functions" } }), "on gemini-4-hydrogen")
+	agents({ { name = "first", task = "functions" } }), "on gemini-4-helium")
 loop.workflow = nil
 loop.agent_model = "some-model"
 

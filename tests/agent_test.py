@@ -608,23 +608,23 @@ end
                     '\tM.turn("the sub-agent\'s system prompt", talk)\n'
                     '\treturn talk.steps[#talk.steps].content[1].text\nend })\nreturn M\n')
         self.model.answer = agent_answers({
-            "a sub-task": [call("bash", {"command": "echo from hydrogen"}, "s1"), say("hydrogen is done")]})
+            "a sub-task": [call("bash", {"command": "echo from helium"}, "s1"), say("helium is done")]})
         done = self.run_hx("--model", "carbon", "go", script=[
-            call("lua", {"code": "return delegate('gemini-4-hydrogen', 'a sub-task')"}, "c1"),
+            call("lua", {"code": "return delegate('gemini-4-helium', 'a sub-task')"}, "c1"),
             call("bash", {"command": "env"}, "c2"),
             say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         sub = [r for r in self.model.requests if task_of(r) == "a sub-task"]
         results = self.tool_results([r for r in self.model.requests if task_of(r) == "go"])
-        self.assertEqual(results[0], "hydrogen is done")
-        self.assertEqual([r["model"] for r in sub], ["gemini-4-hydrogen"] * 2)
+        self.assertEqual(results[0], "helium is done")
+        self.assertEqual([r["model"] for r in sub], ["gemini-4-helium"] * 2)
         self.assertEqual([r["system_instruction"] for r in sub], ["the sub-agent's system prompt"] * 2)
         self.assertEqual(sub[0]["input"], [said("a sub-task")])
         self.assertEqual([r["model"] for r in self.model.requests if task_of(r) == "go"], ["gemini-4-carbon"] * 3)
         for headers in self.model.headers:
             self.assertEqual(headers["x-goog-api-key"], KEY)
         self.assertIn("[gemini-4-carbon: 3 replies, 30 tokens in (0 read from cache), 15 out]\n"
-                      "[gemini-4-hydrogen: 2 replies, 20 tokens in (0 read from cache), 10 out]", done.stderr)
+                      "[gemini-4-helium: 2 replies, 20 tokens in (0 read from cache), 10 out]", done.stderr)
         self.assertNotIn(KEY, results[1])
         script = ("print(pcall(host.post, 'chat', '{}'))\n"
                   "print(pcall(host.post, 'https://example.com', '{}'))\n"
@@ -653,7 +653,7 @@ end
             self.assertEqual(headers["x-goog-api-key"], KEY)
             self.assertNotIn("x-api-key", headers)
             self.assertNotIn("authorization", headers)
-            self.assertEqual(sent["model"], "gemini-4-hydrogen")
+            self.assertEqual(sent["model"], "gemini-4-helium")
             self.assertIs(sent["store"], False)
             self.assertEqual(set(sent), {"model", "store", "system_instruction", "generation_config", "input", "tools"})
         self.assertEqual(self.model.requests[1]["input"], [
@@ -950,7 +950,7 @@ print(select(3, host.wait(10)))
         self.assertRegex(first, r"^\[agent a: done in \d+ s\]\nmade it$")
         self.assertRegex(second, r"^\[agent a: done in \d+ s\]\nnow it is right$")
         asked = [r for r in self.model.requests if "one of several agents" in r["system_instruction"]]
-        self.assertEqual([r["model"] for r in asked], ["gemini-4-hydrogen"] * 2)
+        self.assertEqual([r["model"] for r in asked], ["gemini-4-helium"] * 2)
         self.assertEqual(asked[1]["input"], [said("make a.txt"), text("made it"), said("it is empty: fill it")])
         self.assertIn("[5 replies, 50 tokens in", done.stderr)
 
@@ -1075,7 +1075,7 @@ end
         self.assertNotIn("# rpi: research, plan, implement", system)
         self.assertEqual(lead[1]["system_instruction"], system)
         sent = next(r for r in self.model.requests if task_of(r) == "do it")
-        self.assertEqual(sent["model"], "gemini-4-hydrogen")
+        self.assertEqual(sent["model"], "gemini-4-helium")
         agent = sent["system_instruction"]
         self.assertNotIn("follows the rpi workflow", agent)
         self.assertNotIn("Plan twice.", agent)
@@ -1088,19 +1088,19 @@ end
             call("lua", {"code": 'return agents({ { name = "a", task = "do it" } })'}, "c1"), say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual({(task_of(r), r["model"]) for r in self.model.requests},
-                         {("go", "gemini-4-hydrogen"), ("do it", "gemini-4-hydrogen")})
+                         {("go", "gemini-4-helium"), ("do it", "gemini-4-helium")})
         with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
             f.write('local M = host.load(host.default_loop, "=loop")()\nM.workflow = "review"\nreturn M\n')
         done = self.run_hx("go")
         self.assertEqual(done.returncode, 1)
         self.assertIn("hx: the workflow review needs a skill of that name, and there is none", done.stderr)
 
-    def test_the_model_is_hydrogen_unless_another_is_named(self):
+    def test_the_model_is_helium_unless_another_is_named(self):
         show = ["--run", "-"]
         script = "print(host.model)"
         done = self.run_hx(*show, stdin=script)
-        self.assertEqual(done.stdout, "gemini-4-hydrogen\n", done.stderr)
-        for alias in ("carbon", "argon", "neon", "hydrogen"):
+        self.assertEqual(done.stdout, "gemini-4-helium\n", done.stderr)
+        for alias in ("carbon", "argon", "neon", "helium"):
             done = self.run_hx("--model", alias, *show, stdin=script)
             self.assertEqual(done.stdout, f"gemini-4-{alias}\n", done.stderr)
         done = self.run_hx("--model", "gemini-3.6-flash", *show, stdin=script)
@@ -4187,7 +4187,7 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
         other = subprocess.run([HX, "hi"], cwd=other_project, env=self.env(),
                                capture_output=True, text=True, timeout=60)
         self.assertEqual(other.returncode, 0, other.stderr)
-        self.assertEqual(self.model.requests[0]["model"], "gemini-4-hydrogen")
+        self.assertEqual(self.model.requests[0]["model"], "gemini-4-helium")
         self.assertEqual(self.model.requests[0]["generation_config"]["thinking_level"], "medium")
         self.assertEqual(self.tool_results()[0], "false:OUTSIDE-SECRET")
 

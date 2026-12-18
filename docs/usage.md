@@ -22,8 +22,8 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | Option | Meaning |
 |---|---|
 | `--judge KIT` | judge the model's work with the kit in directory `KIT`, which must lie outside the wall (see [The judge](judge.md)) |
-| `--model NAME` | the model to ask (default `gemini-4-hydrogen`); `carbon`, `argon`, `neon` and `hydrogen` are the Gemini 4 models |
-| `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), sent as `generation_config.thinking_level`. Only Neon and Hydrogen have `xhigh`; another model gets `high` for it |
+| `--model NAME` | the model to ask (default `gemini-4-helium`); `carbon`, `argon`, `neon` and `helium` are the Gemini 4 models |
+| `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), sent as `generation_config.thinking_level`. Only Neon and Helium have `xhigh`; another model gets `high` for it |
 | `--rpi` | lead the task by the rpi workflow (see [Agents](agents.md)): the model is `carbon` unless `--model` names another |
 | `--ro PATH` | also allow reading `PATH` |
 | `--rw PATH` | also allow writing `PATH` |
