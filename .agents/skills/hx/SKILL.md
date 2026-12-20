@@ -118,7 +118,7 @@ return agents({
   verifies and sends back what fails. Inside any session, `skill("rpi")` is the same procedure.
 - For independent waits, `a = agent("parser", {copy=true}):send(task)` returns a request. Keep it in
   a global. `a:wait()`, `wait.any({a,b})` and `wait.all({a,b})` return a result or an ordered list. A timeout
-  returns nil. Pass seconds last, zero to poll. Results have `id`, `name`, `kind`, `report`, and optional
+  returns nil. Pass seconds last. Zero polls without starting queued work. Results have `id`, `name`, `kind`, `report`, and optional
   `text`, `error`, `patch`. Waits are repeatable. `a:cancel()` requests cancellation. Wait before reusing the
   worker. Set `model` (full name) and `effort` on first use. In an overlay use `M.agent` and `M.wait`.
 - In `.hx/loop.luau` set `M.agent_model`, `M.agent_limit` (8), `M.agent_wait`, `M.agent_seconds` (1800),

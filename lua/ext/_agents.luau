@@ -1,37 +1,49 @@
 -- FIFO scheduling and reusable request handles
 --!strict
 
-type Handle = { read id: number, read name: string, read wait: (Handle, number?) -> any, read cancel: (Handle) -> boolean }
-type Job = { handle: Handle, agent: any, task: string, child: number?, started: number?, stopping: boolean }
+type Outcome =
+	{ read kind: "completed", read report: string, read text: string, read patch: string? }
+	| { read kind: "failed", read report: string, read error: string, read text: string?, read patch: string? }
+	| { read kind: "cancelled", read report: string, read patch: string? }
+type Result = Outcome & { read id: number, read name: string }
+type Handle = {
+	read id: number,
+	read name: string,
+	read wait: (Handle, number?) -> Result?,
+	read cancel: (Handle) -> boolean,
+}
+type Job = { handle: Handle, task: string, child: number?, started: number?, stopping: boolean }
+type Settings = { read agent_limit: number, read agent_wait: number }
+type Finish = (string, boolean, string, number, boolean) -> Outcome
 
-return function(M: any, start: (any, string) -> number, finish: (any, boolean, string, number, boolean) -> any,
-	lead: () -> ())
+return function(M: Settings, start: (string, string) -> number, finish: Finish, lead: () -> ())
 	local queue: { [number]: Job } = {}
 	local head, tail = 1, 0
 	local running: { [number]: Job } = {}
 	local active: { [string]: Job } = {}
-	local results: { [Handle]: any } = setmetatable({}, { __mode = "k" }) :: any
+	local results: { [Handle]: Result } = {}
+	setmetatable(results, { __mode = "k" })
 	local count = 0
 
-	local function settle(job: Job, result: any)
+	local function settle(job: Job, outcome: Outcome)
 		local handle = job.handle
 		active[handle.name] = nil
+		local result = outcome :: Outcome & { id: number, name: string }
 		result.id, result.name = handle.id, handle.name
 		results[handle] = table.freeze(result)
 	end
 
-	local function failed(job: Job, reason: any)
-		local text = tostring(reason)
-		settle(job, { kind = "failed", error = text, report = ("[agent %s: %s]"):format(job.handle.name, text) })
+	local function failed(job: Job, reason: string)
+		settle(job, { kind = "failed", error = reason, report = ("[agent %s: %s]"):format(job.handle.name, reason) })
 	end
 
-	local function fill()
+	local function dispatch(): boolean
 		while head <= tail and count < math.max(1, M.agent_limit) do
 			local job = queue[head]
 			queue[head] = nil
 			head += 1
 			if job then
-				local ok, id = pcall(start, job.agent, job.task)
+				local ok, id = pcall(start, job.handle.name, job.task)
 				if ok then
 					job.child, job.started = id, os.clock()
 					running[id] = job
@@ -39,76 +51,86 @@ return function(M: any, start: (any, string) -> number, finish: (any, boolean, s
 				else
 					failed(job, "not started: " .. tostring(id))
 				end
+				return true
 			end
 		end
+		return false
 	end
 
-	local function collect(seconds: number): boolean
-		local id, ok, text = host.wait(seconds, running)
+	local function collect(seconds: number, children: { [number]: Job }): boolean
+		local id, ok, text = host.wait(seconds, children)
 		if not id then
 			if ok ~= 0 then
 				return false
 			end
-			id, ok, text = next(running), false, "another host.wait collected the child result"
+			id, ok, text = next(children), false, "another host.wait collected the child result"
 		end
 		local job = running[id]
 		running[id] = nil
 		count -= 1
-		local read, result = pcall(finish, job.agent, ok, text, job.started :: number, job.stopping)
+		local read, result = pcall(finish, job.handle.name, ok, text, job.started :: number, job.stopping)
 		if read then
 			settle(job, result)
 		else
-			failed(job, result)
+			failed(job, tostring(result))
 		end
 		return true
 	end
 
-	local function wait(handles: { Handle }, seconds: number?, any_one: boolean): any
+	local function wait(handles: { Handle }, seconds: number?, any_one: boolean): Result?
 		lead()
+		local delay = if seconds == nil then M.agent_wait else seconds
+		assert(type(delay) == "number" and delay >= 0 and delay < math.huge, "invalid wait timeout")
 		assert(type(handles) == "table" and (not any_one or #handles > 0), "expected a list of requests")
-		local size = 0
-		local n = #handles
+		local n, size = #handles, 0
 		for i, handle in handles do
 			size += 1
 			assert(type(i) == "number" and i % 1 == 0 and i >= 1 and i <= n, "expected a list of requests")
-			if not results[handle] then
-				local job = active[handle.name]
-				assert(job and job.handle == handle, "unknown request")
-			end
+			local job = active[handle.name]
+			assert(results[handle] or job and job.handle == handle, "unknown request")
 		end
 		assert(size == n, "expected a dense list of requests")
-		local delay = if seconds == nil then M.agent_wait else seconds
-		assert(type(delay) == "number" and delay >= 0 and delay < math.huge, "invalid wait timeout")
 		local deadline = os.clock() + delay
 		local first = 1
 		while true do
-			fill()
-			if any_one then
-				for _, handle in handles do
-					if results[handle] then
+			for i = first, n do
+				local handle = handles[i]
+				if not results[handle] and delay == 0 then
+					local job = active[handle.name]
+					if job.child then
+						collect(0, { [job.child] = job })
+					end
+				end
+				if results[handle] then
+					if any_one then
 						return results[handle]
 					end
-				end
-			else
-				while first <= n and results[handles[first]] do
-					first += 1
-				end
-				if first > n then
-					local all = table.create(n)
-					for i, handle in handles do
-						all[i] = results[handle]
-					end
-					return all
+					first = i + 1
+				elseif not any_one and delay > 0 then
+					break
 				end
 			end
-			if count == 0 or not collect(math.max(0, deadline - os.clock())) then
+			local left = deadline - os.clock()
+			if left <= 0 or first > n or not (dispatch() or count > 0 and collect(left, running)) then
 				return nil
 			end
 		end
 	end
 
-	local function one(handle: Handle, seconds: number?): any
+	local function one(handle: Handle, seconds: number?): Result?
 		return wait({ handle }, seconds, true)
+	end
+
+	local function all(handles: { Handle }, seconds: number?): { Result }?
+		wait(handles, seconds, false)
+		local out: { Result } = {}
+		for i, handle in handles do
+			if not results[handle] then
+				return nil
+			end
+			out[i] = results[handle]
+		end
+		return out
 	end
 
 	local function cancel(handle: Handle): boolean
@@ -126,26 +148,38 @@ return function(M: any, start: (any, string) -> number, finish: (any, boolean, s
 		return true
 	end
 
-	local function send(agent: any, task: string): Handle
+	local function send(name: string, task: string): Handle
 		lead()
-		assert(not active[agent.name], agent.name .. " is still at work on its last task")
+		assert(not active[name], name .. " is still at work on its last task")
 		assert(type(task) == "string" and task:find("%S"), "expected a nonempty task")
 		tail += 1
-		local handle: Handle = { id = tail, name = agent.name, wait = one, cancel = cancel }
-		table.freeze(handle)
-		local job: Job = { handle = handle, agent = agent, task = task, stopping = false }
-		active[agent.name], queue[tail] = job, job
-		fill()
+		local handle = table.freeze({ id = tail, name = name, wait = one, cancel = cancel })
+		local job: Job = { handle = handle, task = task, stopping = false }
+		active[name], queue[tail] = job, job
+		while dispatch() do end
 		return handle
 	end
 
 	return {
 		send = send,
-		active = active,
-		results = results,
+		pending = function(): { Handle }
+			local handles = {}
+			for _, job in active do
+				table.insert(handles, job.handle)
+			end
+			return handles
+		end,
+		current = function(name: string): Handle?
+			local job = active[name]
+			return if job then job.handle else nil
+		end,
+		status = function(handle: Handle): (Result?, number?)
+			local job = active[handle.name]
+			return results[handle], if job and job.handle == handle then job.started else nil
+		end,
 		wait = table.freeze({
 			any = function(handles: { Handle }, seconds: number?) return wait(handles, seconds, true) end,
-			all = function(handles: { Handle }, seconds: number?) return wait(handles, seconds, false) end,
+			all = all,
 		}),
 	}
 end

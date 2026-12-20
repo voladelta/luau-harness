@@ -101,19 +101,27 @@ return wait.all({ a, b })
   first use. The same options work in a task passed to `agents`. Reusing a name with conflicting
   options fails. A worker takes one request at a time.
 - `worker:send(task)` starts work or queues it in order of submission. Its handle has `name` and a
-  session-local `id`. The scheduler services the queue when sending or waiting. While the lead is
-  asking the model, running workers continue and queued workers wait for the next scheduling call.
+  session-local `id`. Sending fills available slots in FIFO order, up to `M.agent_limit`. Running children
+  continue while the lead asks the model. Queued work starts on a send or a positive wait that still
+  needs a result. A ready result can return immediately even when a slot is free.
 - `r:wait(seconds?)` waits for one result. `wait.any(requests, seconds?)` returns a ready result,
-  preferring input order if several are ready. `wait.all(requests, seconds?)` returns a list in input
-  order. Waits default to `M.agent_wait`, return `nil` on timeout and accept zero to poll. They leave
-  results available through the same handles, even after further work on the same conversation.
+  preferring input order among results already collected. `wait.all(requests, seconds?)` returns a list
+  in input order, including repeated handles. A timeout returns `nil` and leaves work intact.
+- Zero polls only the requested children. Polling alone never starts queued work. A positive timeout
+  (default `M.agent_wait`) covers the whole wait. The scheduler checks the deadline between operations.
+  Preparing a copy or finishing a report, including collecting a patch during a poll, can take longer.
 - A result has `id`, `name`, `kind` (`completed`, `failed` or `cancelled`) and a printable `report`.
   `text` holds the worker's answer, `error` a failure reason and `patch` a patch path when available.
   A completed turn still needs verification by the lead.
 - `r:cancel()` returns true if it removed a queued request or signalled a running child. Wait for the
   result before reusing the worker. A child that finished before the signal took effect keeps its result.
-- `agents()` collects outstanding work as text. For repeatable results, keep the handles. When using
-  raw `host.spawn` alongside agents, pass a set of your own child IDs to `host.wait`.
+- `agents(tasks)` validates the whole list before sending. It reports each submitted request and any
+  other outstanding work once, in submission order. After a timeout, `agents()` delivers owed reports
+  even if another wait collected them and the worker has since taken a new task.
+- Handles keep results available for repeated waits. After delivery, dropping the handle lets the
+  result be garbage collected. Named conversations live for the session.
+- When using raw `host.spawn` alongside agents, pass your own child IDs to `host.wait`. Taking an
+  agent's child result there leaves the scheduler unable to read it and the request fails.
 - Handles survive conversation compaction in the same process. A new session, including `--resume`,
   starts with no workers. A permission restart names interrupted requests in the conversation.
   Inspect partial writes before resending work.

@@ -66,6 +66,8 @@ raises("a task without a name", 'task 2 must be a table { name = "...", task = "
 raises("a name that is no name", "a name is up to 40 letters, digits, _ and -", agents, { { name = "a b", task = "say: a" } })
 raises("an empty task", "the task for a is empty", agents, { { name = "a", task = " \n" } })
 raises("one name twice", "a is given two tasks in one call", agents, { { name = "a", task = "say: 1" }, { name = "a", task = "say: 2" } })
+raises("a gap cannot launch a partial batch", "tasks is a list", agents,
+	{ [1] = { name = "first", task = "count" }, [3] = { name = "last", task = "count" } })
 check("a call that fails sends nothing", agents(), "You have no agents yet: give agents a list of tasks.")
 
 host.sh({ "mkfifo", dir .. "meet" })
@@ -275,9 +277,54 @@ local function broken_start()
 	error("cannot fork", 0)
 end
 local schedule = assert(host.load(host.extensions._agents, "=scheduler"))()(loop, broken_start, error, function() end)
-local request = schedule.send({name = "failed"}, "count")
+local request = schedule.send("failed", "count")
 check("a startup failure settles the request", request:wait(0).kind, "failed")
 has("startup error is visible", request:wait().error, "cannot fork")
-check("a startup failure frees its slot", next(schedule.active), nil)
+check("a startup failure frees its slot", schedule.current("failed"), nil)
+
+local gate = dir .. "release"
+host.sh({ "mkfifo", gate })
+loop.agent_wait = 0
+has("the text call returns before its worker", agents({ name = "reuse", task = "run: cat " .. gate }), "still at work")
+loop.agent_wait = patience
+local next_job = loop.agent("next"):send("say: next")
+host.sh("echo original > " .. gate, { timeout = 5 })
+check("another wait collects the original worker", next_job:wait().text, "next")
+local reused = agents({ name = "reuse", task = "say: replacement" })
+has("the older report survives reuse of the worker", reused, "ran: original")
+has("the same call delivers the newer report", reused, "replacement")
+lacks("the old report is delivered once", agents(), "original")
+
+local starts = {}
+local function start(name)
+	table.insert(starts, name)
+	return #starts
+end
+local function finish(name)
+	return { kind = "completed", text = name, report = name }
+end
+local function ready_child(seconds, children)
+	for id in children do
+		return id, true, "done"
+	end
+	error("waited with no children")
+end
+local env = setmetatable({ host = { wait = ready_child } }, { __index = getfenv() })
+local factory = assert(host.load(host.extensions._agents, "=scheduler", env))()
+local fifo = factory({agent_limit = 1, agent_wait = 5}, start, finish, function() end)
+local x = fifo.send("x", "task")
+local y = fifo.send("y", "task")
+local z = fifo.send("z", "task")
+check("poll collects the ready request", x:wait(0).name, "x")
+check("poll never starts a queued job", #starts, 1)
+check("polling the queue returns nil", y:wait(0), nil)
+check("poll all leaves queued work alone", fifo.wait.all({x, y, z}, 0), nil)
+check("wait.any prefers a stored result", fifo.wait.any({y, x}).name, "x")
+check("a ready result avoids unrelated startup", #starts, 1)
+check("a positive wait advances the queue", y:wait().name, "y")
+check("collection checks its result before dispatching again", #starts, 2)
+check("the whole batch can still be joined", #fifo.wait.all({z, y, x}), 3)
+check("dispatch order follows submission order", table.concat(starts), "xyz")
+check("duplicate handles keep both positions", #fifo.wait.all({z, z}, 0), 2)
 
 checks.done("agents")

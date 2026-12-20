@@ -2186,8 +2186,8 @@ M.agent_copy_prompt = "# Working in a copy\n\nYou are one of several agents, eac
 	.. "what is left."
 
 type Agent = {
+	worker: Worker,
 	name: string,
-	worker: any,
 	talk: Conversation,
 	model: string?,
 	effort: string?,
@@ -2420,7 +2420,8 @@ local function work(agent: Agent, system: string, task: string): string
 	})
 end
 
-local function start(agent: Agent, task: string): number
+local function start(name: string, task: string): number
+	local agent = fleet.agents[name]
 	live.shared_since = live.shared_since or file_clock()
 	agent.runs += 1
 	progress(("  agent %s: %s"):format(agent.name, headline(task)))
@@ -2451,7 +2452,13 @@ local function trail(agent: Agent, files: { string }, change: string?): string
 	return if #lines > 0 then table.concat(lines, "\n") .. "\n" else ""
 end
 
-local function finish(agent: Agent, returned: boolean, text: string, started: number, stopping: boolean): any
+type Report =
+	{ kind: "completed", report: string, text: string, patch: string? }
+	| { kind: "failed", report: string, error: string, text: string?, patch: string? }
+	| { kind: "cancelled", report: string, patch: string? }
+
+local function finish(name: string, returned: boolean, text: string, started: number, stopping: boolean): Report
+	local agent = fleet.agents[name]
 	local copied = agent.dir
 	local change, patch, patch_error = nil :: string?, nil :: string?, nil :: string?
 	if agent.copy then
@@ -2468,7 +2475,7 @@ local function finish(agent: Agent, returned: boolean, text: string, started: nu
 		steps: { Step },
 		usage: { Count },
 		wrote: { string }?,
-		seen: any,
+		seen: { [string]: string }?,
 		seconds: number,
 		error: string?,
 	}? = nil
@@ -2478,16 +2485,15 @@ local function finish(agent: Agent, returned: boolean, text: string, started: nu
 			done = decoded
 		end
 	end
-	if not done and stopping and text == "terminated" then
-		local report = ("[agent %s: stopped as you asked, after %.0f s. It has the conversation it had before this "
-			.. "task%s.]\n%s"):format(agent.name, os.clock() - started, touched, trail(agent, {}, change))
-			:gsub("\n$", "")
-		return { kind = "cancelled", report = report, patch = patch }
-	end
 	if not done then
-		local report = ("[agent %s: stopped after %.0f s (%s). It has the conversation it had before this task%s.]\n%s")
-			:format(agent.name, os.clock() - started, if returned then "its result could not be read" else text,
-				touched, trail(agent, {}, change)):gsub("\n$", "")
+		local cancelled = stopping and text == "terminated"
+		local reason = if cancelled then "as you asked, " else ""
+		local detail = if cancelled then "" else " (" .. (if returned then "its result could not be read" else text) .. ")"
+		local report = ("[agent %s: stopped %safter %.0f s%s. It has the conversation it had before this task%s.]\n%s")
+			:format(name, reason, os.clock() - started, detail, touched, trail(agent, {}, change)):gsub("\n$", "")
+		if cancelled then
+			return { kind = "cancelled", report = report, patch = patch }
+		end
 		return { kind = "failed", error = report, report = report, patch = patch }
 	end
 	if agent.copy and fleet.copy_system then
@@ -2516,7 +2522,10 @@ local function finish(agent: Agent, returned: boolean, text: string, started: nu
 	end
 	local report = ("[agent %s: %s]\n%s%s"):format(agent.name, how, trail(agent, done.wrote or {}, change),
 		if words ~= "" then words else "(it said nothing)")
-	return { kind = if failure then "failed" else "completed", text = words, error = failure, report = report, patch = patch }
+	if failure then
+		return { kind = "failed", text = words, error = failure, report = report, patch = patch }
+	end
+	return { kind = "completed", text = words, report = report, patch = patch }
 end
 
 local function lead_only()
@@ -2525,13 +2534,16 @@ local function lead_only()
 	end
 end
 
-local scheduler = builtin("_agents")(M, start, finish, lead_only)
+local create_scheduler: typeof(require("./ext/_agents")) = builtin("_agents")
+local scheduler = create_scheduler(M, start, finish, lead_only)
+type Handle = typeof(scheduler.send("", ""))
+type Worker = { read name: string, read send: (Worker, string) -> Handle }
 M.wait = scheduler.wait
 
 function at_work(): { string }
 	local names = {}
-	for name in scheduler.active do
-		table.insert(names, name)
+	for _, handle in scheduler.pending() do
+		table.insert(names, handle.name)
 	end
 	table.sort(names)
 	return names
@@ -2555,34 +2567,26 @@ local function validate_agent(name: string, options: AgentOptions)
 	end
 end
 
-local function named_agent(name: string, config: AgentOptions): any
-	local existing = fleet.agents[name]
-	if existing then
-		return existing.worker
+local function named_agent(name: string, config: AgentOptions): Worker
+	local agent = fleet.agents[name]
+	if agent then
+		return agent.worker
 	end
-	local agent: Agent = {
+	local talk = Conversation.new()
+	sub_log(talk)
+	local worker = table.freeze({
 		name = name,
-		talk = Conversation.new(),
-		model = config.model,
-		effort = config.effort,
-		copy = config.copy == true,
-		runs = 0,
-		seen = {},
-		worker = nil,
-	}
-	agent.worker = table.freeze({
-		name = name,
-		send = function(_, task: string)
-			return scheduler.send(agent, task)
-		end,
+		send = function(_: Worker, task: string) return scheduler.send(name, task) end,
 	})
-	sub_log(agent.talk)
-	fleet.agents[name] = agent
+	fleet.agents[name] = {
+		name = name, worker = worker, talk = talk, model = config.model, effort = config.effort,
+		copy = config.copy == true, runs = 0, seen = {},
+	}
 	table.insert(fleet.names, name)
-	return agent.worker
+	return worker
 end
 
-function M.agent(name: string, options: AgentOptions?): any
+function M.agent(name: string, options: AgentOptions?): Worker
 	lead_only()
 	assert(type(name) == "string" and name:match("^[%w_%-]+$") and #name <= 40, "invalid agent name")
 	assert(options == nil or type(options) == "table", "expected agent options")
@@ -2597,25 +2601,28 @@ table.insert(M.functions, {
 	usage = 'agent(name, {copy=true, model="full-name", effort="high"}?) -> named worker. For separate waits use '
 		.. 'r = agent("parser"):send(task), then r:wait(seconds?), wait.any({r, s}, seconds?) or wait.all({r, s}, seconds?). '
 		.. 'Keep handles in globals across calls. Results have id, name, kind (completed, failed, cancelled), report, '
-		.. 'and optional text, error, patch. all returns results in input order. Timeout returns nil. Waits are repeatable. '
+		.. 'and optional text, error, patch. all returns results in input order. Timeout returns nil. Zero polls without starting queued work. Waits are repeatable. '
 		.. 'r:cancel() asks to stop. Wait before reusing a worker.',
 	run = M.agent,
 })
 
-local reports: { [string]: any } = {}
+local reports: { [Handle]: boolean } = {}
 
-local function checked_tasks(tasks: any): { { name: string, task: string?, stop: boolean?, copy: boolean?, model: string?, effort: string? } }
+type Task = AgentOptions & { name: string, task: string?, stop: boolean? }
+local function checked_tasks(tasks: any): { Task }
 	check("agents", tasks, 1, "tasks", "table", true)
 	if not tasks then
 		return {}
 	end
 	if type(tasks.name) == "string" and (type(tasks.task) == "string" or tasks.stop == true) then
 		tasks = { tasks }
-	elseif #tasks == 0 and next(tasks) ~= nil then
-		error('agents: tasks is a list, as in agents({ { name = "parser", task = "..." } })', 0)
 	end
-	local sends, seen = {}, {}
-	for i, item in ipairs(tasks) do
+	local seen, count = {}, 0
+	for i, item in pairs(tasks) do
+		if type(i) ~= "number" or i % 1 ~= 0 or i < 1 or i > #tasks then
+			error('agents: tasks is a list, as in agents({ { name = "parser", task = "..." } })', 0)
+		end
+		count += 1
 		local stop = type(item) == "table" and item.stop == true
 		if stop and item.task ~= nil then
 			error(("agents: task %d has a task and stop = true; send one or the other"):format(i), 0)
@@ -2639,16 +2646,16 @@ local function checked_tasks(tasks: any): { { name: string, task: string?, stop:
 		end
 		seen[name] = true
 		validate_agent(name, item)
-		local busy = scheduler.active[name]
+		local busy = scheduler.current(name)
 		if busy and not stop then
 			error(("agents: %s is still at work on its last task. Wait for its report, with agents() and no "
 				.. "tasks, before you send it more, or stop it with { name = %q, stop = true }."):format(name, name), 0)
 		elseif stop and not busy then
 			error(("agents: %s is not at work, so there is nothing to stop"):format(name), 0)
 		end
-		table.insert(sends, { name = name, task = task, stop = stop, copy = item.copy, model = item.model, effort = item.effort })
 	end
-	return sends
+	assert(count == #tasks, "agents: tasks is a list without gaps")
+	return tasks
 end
 
 table.insert(M.functions, {
@@ -2671,40 +2678,36 @@ table.insert(M.functions, {
 		.. "is in, to read when the report leaves something out.",
 	run = function(tasks: any): string
 		lead_only()
-		local sends = checked_tasks(tasks)
-		for _, send in sends do
+		for _, send in ipairs(checked_tasks(tasks)) do
 			if send.task then
-				reports[send.name] = named_agent(send.name, send):send(send.task)
+				reports[named_agent(send.name, send):send(send.task)] = true
 			else
-				local handle = scheduler.active[send.name].handle
-				reports[send.name] = handle
+				local handle = assert(scheduler.current(send.name))
+				reports[handle] = true
 				handle:cancel()
 			end
 		end
-
-		local handles = {}
-		for name, job in scheduler.active do
-			reports[name] = job.handle
-			table.insert(handles, job.handle)
+		local pending = scheduler.pending()
+		for _, handle in pending do
+			reports[handle] = true
 		end
-		M.wait.all(handles)
+		M.wait.all(pending)
+		local handles: { Handle } = {}
+		for handle in reports do
+			table.insert(handles, handle)
+		end
+		table.sort(handles, function(a: Handle, b: Handle) return a.id < b.id end)
 		local lines: { string } = {}
 		local busy = 0
-		for _, name in fleet.names do
-			local handle = reports[name]
-			local result = handle and scheduler.results[handle]
+		for _, handle in handles do
+			local result, started = scheduler.status(handle)
 			if result then
 				table.insert(lines, result.report)
-				reports[name] = nil
-			elseif handle then
+				reports[handle] = nil
+			else
 				busy += 1
-				local started = scheduler.active[name].started
-				if started then
-					table.insert(lines, ("[agent %s: still at work, %.0f s so far]"):format(name, os.clock() - started))
-				else
-					table.insert(lines, ("[agent %s: waiting for one of the %d places at work]"):format(name,
-						math.max(M.agent_limit, 1)))
-				end
+				table.insert(lines, if started then ("[agent %s: still at work, %.0f s so far]"):format(handle.name, os.clock() - started)
+					else ("[agent %s: waiting for one of the %d places at work]"):format(handle.name, math.max(M.agent_limit, 1)))
 			end
 		end
 		if busy > 0 then
