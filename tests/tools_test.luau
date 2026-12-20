@@ -132,9 +132,9 @@ raises("write catches external change after host.read", "has changed since you l
 local png = "\137PNG\r\n\26\n" .. string.rep("\0", 20)
 host.write(dir .. "shot.png", png)
 host.write(dir .. "anim.webp", "RIFF\4\0\0\0WEBPVP8 ")
-local shown, failed, images = loop.tools[1].run({ code = ("print(see(%q)) return see(%q)"):format(dir .. "shot.png", dir .. "anim.webp") })
+local shown, image_failed, images = loop.tools[1].run({ code = ("print(see(%q)) return see(%q)"):format(dir .. "shot.png", dir .. "anim.webp") })
 check("see says what it shows", shown, ("[image 1 of this result: %sshot.png, image/png, 28 bytes]\n[image 2 of this result: %sanim.webp, image/webp, 16 bytes]"):format(dir, dir))
-check("which is no failure", failed, false)
+check("which is no failure", image_failed, false)
 check("the images come with the result", #images, 2)
 check("as blocks the model can look at", json.encode(images[1]),
 	json.encode({ type = "image", data = loop.ext("bytes").base64(png), mime_type = "image/png" }))
@@ -142,7 +142,7 @@ check("each of its kind", images[2].mime_type, "image/webp")
 host.write(dir .. "paper.PDF", "%PDF-1.7\n")
 host.write(dir .. "deck.pptx", "PK\3\4rest")
 host.write(dir .. "notes.docx", "plain words")
-shown, failed, images = loop.tools[1].run({ code = ("see(%q) return see(%q)"):format(dir .. "paper.PDF", dir .. "deck.pptx") })
+shown, image_failed, images = loop.tools[1].run({ code = ("see(%q) return see(%q)"):format(dir .. "paper.PDF", dir .. "deck.pptx") })
 check("see says which documents it shows", shown, ("[document 2 of this result: %sdeck.pptx, "
 	.. "application/vnd.openxmlformats-officedocument.presentationml.presentation, 8 bytes]"):format(dir))
 check("a document goes whole, for the model to read", json.encode(images[1]),
@@ -569,7 +569,7 @@ host.quiet = false
 host.log = function(line)
 	table.insert(traced, line)
 end
-local trace_out, trace_failed = loop.tools[1].run({
+local _, trace_failed = loop.tools[1].run({
 	code = [[
 		host.sh("echo hi")
 		host.sh({ "echo", "arr" })

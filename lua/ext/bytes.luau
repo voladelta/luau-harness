@@ -173,7 +173,7 @@ local function sigma64(hi: number, lo: number, r1: number, r2: number, r3: numbe
 	else
 		a3h, a3l = rotr64(hi, lo, r3)
 	end
-	return bxor(a1h, a2h, a3h), bxor(a1l, a2l, a3l)
+	return bxor(a1h, a2h, a3h), bxor(a1l, a2l, a3l :: number)
 end
 
 function M.sha512(data: string): string

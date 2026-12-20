@@ -282,12 +282,12 @@ local function with_ripgrep(pattern: string, options: Options, limit: number): {
 		local path = if candidate then rg_os_error_path(candidate) else nil
 		in_os_error = path ~= nil
 		if not path then
-			return nil
+			return nil, nil
 		end
 		if not within_target(path, target) then
 			return nil, true
 		end
-		return path
+		return path, nil
 	end)
 end
 
@@ -309,7 +309,7 @@ local function with_grep(pattern: string, options: Options, limit: number): { Ma
 	table.insert(args, "--")
 	return collect(args, limit, function(line: string): (string?, boolean?)
 		local path = line:match("^grep: (.+): [^:]+$")
-		return if path and listed_paths[path] then path else nil
+		return if path and listed_paths[path] then path else nil, nil
 	end, table.concat(paths, "\0"))
 end
 

@@ -1,7 +1,7 @@
 -- searches the web and reads pages, through Exa: search(query, {count?, content?}) -> results, fetch(url) -> markdown
 --!strict
 
-local http = ext("_http")
+local http: typeof(require("./_http")) = ext("_http")
 local note, check, text_of = http.note, http.check, http.text_of
 
 local M = {}
@@ -29,7 +29,7 @@ local function call(name: string, what: string, request: { [string]: unknown }):
 end
 
 local Results = {
-	__tostring = function(results: { http.Source }): string
+	__tostring = function(results: typeof(http.sources(nil, false))): string
 		return if #results == 0 then "[no results]" else http.format_sources(results, M.highlight_limit)
 	end,
 }
@@ -55,18 +55,7 @@ function M.search(query: string, options: SearchOptions?)
 			text = if given.content then { maxCharacters = M.content_limit } else nil,
 		},
 	})
-	local results: { http.Source } = {}
-	for _, r in type(answer.results) == "table" and answer.results or {} do
-		table.insert(results, {
-			title = text_of(r.title) or "",
-			url = text_of(r.url) or "",
-			highlights = http.highlights(r.highlights, true),
-			content = text_of(r.text),
-			date = text_of(r.publishedDate),
-			author = text_of(r.author),
-		})
-	end
-	return setmetatable(results, Results)
+	return setmetatable(http.sources(answer.results, true), Results)
 end
 
 function M.fetch(url: string): string

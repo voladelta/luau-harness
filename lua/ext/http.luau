@@ -112,7 +112,7 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	local head_file, body_file = prefix .. ".head", prefix .. ".body"
 	table.insert(stale, head_file)
 	table.insert(stale, body_file)
-	local command: { string | number } = {
+	local command: { string } = {
 		"curl",
 		"-sS",
 		"-g",
@@ -122,9 +122,9 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 		"--proto-redir",
 		"=http,https",
 		"--max-time",
-		timeout,
+		tostring(timeout),
 		"--max-filesize",
-		largest_body,
+		tostring(largest_body),
 		"-D",
 		head_file,
 		"-o",

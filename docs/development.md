@@ -28,7 +28,6 @@ Development build, with AddressSanitizer, UBSan and warnings as errors:
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 clang-format --dry-run --Werror src/*.cpp src/*.h
 clang-tidy -p build-dev --quiet src/*.cpp
-luau-analyze lua/*.luau lua/ext/*.luau tests/*.luau     # prints nothing when all is well; nor with --solver=old
 ```
 
 The Luau tests are `tests/*_test.luau`, and share their checks in `tests/check.luau`. One runs by hand from a
@@ -44,7 +43,14 @@ model to type fails a test.
 
 The Luau files in `lua/` are `--!strict`; an extension carries that on its second line, because its first is the
 description the system prompt shows. `.luaurc` names the globals the host provides. When `luau-analyze` is
-installed, `ctest` runs it over every Luau file as the test `analyze`, and anything it prints fails the test.
+on PATH at configure time, CTest checks the loop, extensions, skill initializers and Luau tests.
+Any diagnostic fails the test. Use the default solver from Luau 0.747, matching this build.
+To require the check explicitly, run
+
+```
+cmake --preset release -DLUAU_ANALYZE="$(command -v luau-analyze)"
+ctest --preset release -R '^analyze$' --no-tests=error
+```
 
 `tests/live_test.py` runs the agent against the real endpoint: making and editing files, reading a line range,
 noticing a failed command, following a long output to its file, compacting a Vietnamese conversation into English

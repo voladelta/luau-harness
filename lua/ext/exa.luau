@@ -1,7 +1,7 @@
 -- researches a question on the web with Exa's Deep Search: deep(query, objective, {queries?, schema?, count?}) -> answer and sources
 --!strict
 
-local http = ext("_http")
+local http: typeof(require("./_http")) = ext("_http")
 local note = http.note
 
 local M = {}
@@ -15,7 +15,7 @@ M.answer = "A grounded answer to the query that serves the objective: the specif
 type Research = {
 	answer: unknown,
 	grounding: { any },
-	results: { http.Source },
+	results: typeof(http.sources(nil, false)),
 	notices: { string },
 	cost: number?,
 }
@@ -29,7 +29,7 @@ local function research_text(r: Research): string
 			table.insert(parts, r.answer)
 		end
 	elseif r.answer ~= nil then
-		table.insert(parts, json.encode(r.answer))
+		table.insert(parts, (json.encode(r.answer)))
 	end
 	for _, n in r.notices do
 		table.insert(parts, "notice: " .. n)
@@ -101,16 +101,6 @@ function M.deep(query: string, objective: string, options: DeepOptions?)
 		sender = "Exa",
 	})
 
-	local results: { http.Source } = {}
-	for _, r in type(answer.results) == "table" and answer.results or {} do
-		table.insert(results, {
-			title = type(r.title) == "string" and r.title or "",
-			url = type(r.url) == "string" and r.url or "",
-			date = type(r.publishedDate) == "string" and r.publishedDate or nil,
-			author = type(r.author) == "string" and r.author or nil,
-			highlights = http.highlights(r.highlights),
-		})
-	end
 	local notices: { string } = {}
 	for _, n in type(answer.notices) == "table" and answer.notices or {} do
 		if type(n) == "table" and type(n.message) == "string" then
@@ -127,7 +117,7 @@ function M.deep(query: string, objective: string, options: DeepOptions?)
 	local research: Research = {
 		answer = output.content ~= json.null and output.content or nil,
 		grounding = type(output.grounding) == "table" and output.grounding or {},
-		results = results,
+		results = http.sources(answer.results, false),
 		notices = notices,
 		cost = type(cost) == "number" and cost or nil,
 	}

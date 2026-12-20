@@ -27,11 +27,11 @@ end
 M.check = ext("_check")
 M.clip = ext("_format").clip
 
-function M.text_of(value: unknown): string?
-	return if type(value) == "string" and value ~= "" then value else nil
+function M.text_of(value: unknown, keep_empty: boolean?): string?
+	return if type(value) == "string" and (keep_empty or value ~= "") then value else nil
 end
 
-function M.highlights(raw: unknown, collapse: boolean?): { string }
+local function highlights(raw: unknown, collapse: boolean?): { string }
 	local out = {}
 	for _, h in type(raw) == "table" and raw :: { unknown } or {} do
 		if type(h) == "string" then
@@ -41,7 +41,7 @@ function M.highlights(raw: unknown, collapse: boolean?): { string }
 	return out
 end
 
-export type Source = {
+type Source = {
 	title: string,
 	url: string,
 	highlights: { string },
@@ -49,6 +49,23 @@ export type Source = {
 	date: string?,
 	author: string?,
 }
+
+function M.sources(rows: unknown, web: boolean): { Source }
+	local sources: { Source } = {}
+	if type(rows) == "table" then
+		for _, row in rows :: { { [string]: unknown } } do
+			table.insert(sources, {
+				title = M.text_of(row.title) or "",
+				url = M.text_of(row.url) or "",
+				highlights = highlights(row.highlights, web),
+				content = if web then M.text_of(row.text) else nil,
+				date = M.text_of(row.publishedDate, not web),
+				author = M.text_of(row.author, not web),
+			})
+		end
+	end
+	return sources
+end
 
 function M.format_sources(results: { Source }, highlight_limit: number): string
 	local blocks = {}

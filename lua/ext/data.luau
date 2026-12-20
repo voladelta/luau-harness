@@ -300,13 +300,14 @@ function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
 	check("data.sort_by", desc, 3, "desc", "boolean", true)
 	local extract = make_extractor("sort_by", key, true)
 	local reverse = desc == true
-	local decorated: { { row: any, key: any, index: number } } = {}
+	type Entry = { row: any, key: any, index: number }
+	local decorated: { Entry } = {}
 	for i = 1, #rows do
 		local row = rows[i]
 		local k = extract(row, i)
 		decorated[i] = { row = row, key = if is_missing(k) then nil else k, index = i }
 	end
-	table.sort(decorated, function(a, b)
+	table.sort(decorated, function(a: Entry, b: Entry)
 		if a.key == b.key then
 			return a.index < b.index
 		end
@@ -360,7 +361,7 @@ function M.stats(rows: { any }, key: any?): { count: number, sum: number, min: n
 		local n: number? = nil
 		if type(v) == "number" then
 			n = v
-		elseif type(v) == "string" and v ~= "" and not v:find("[xX]") then
+		elseif type(v) == "string" and v ~= "" and not string.find(v, "[xX]") then
 			n = tonumber(v)
 		end
 		if n ~= nil and n == n and n ~= math.huge and n ~= -math.huge then
@@ -392,7 +393,7 @@ local function parse_jsonl(text: string): { any }
 		line_no += 1
 		local trimmed = line:gsub("\r$", ""):match("^%s*(.-)%s*$") :: string
 		if trimmed ~= "" then
-			local value, err = json.decode(trimmed)
+			local value, err: string? = json.decode(trimmed)
 			if value == nil and err then
 				error(("data.load: invalid JSON on line %d: %s"):format(line_no, err), 0)
 			end
