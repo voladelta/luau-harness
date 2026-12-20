@@ -1,6 +1,6 @@
 ---
 name: hx
-description: Use, extend or change hx, the Luau coding-agent host. Use when asked to hand hx a task, script it with `hx --run`, judge a change with `hx --judge`, add an extension, skill, project function or sub-agent under `.hx/`, or work on hx's own source.
+description: Use, extend or change hx, the Luau coding-agent host. Use when asked to hand hx a task, script it with `hx --run`, select a workflow, add an extension, skill, project function or sub-agent under `.hx/`, or work on hx's own source.
 ---
 # hx
 
@@ -40,8 +40,7 @@ hx [options] TASK...                  the agent; every word from the first that 
 hx [options] < task.txt               with no task words, the task is all of stdin
 hx [options] --run FILE [ARGS...]     a Luau script with the host primitives; FILE - reads the script from stdin
 hx --init [--full]                    write .hx/loop.luau (see "The loop")
-hx --judge KIT [options] TASK...      the agent, with a judge (see "The judge")
-hx --rpi [options] TASK...            the agent as the lead of agents (see "Agents")
+hx --workflow NAME [options] TASK...  lead with a skill such as rpi or review
 ```
 
 - Start it in the project directory. It refuses `/`, the home directory and any directory that holds it.
@@ -59,11 +58,10 @@ hx --rpi [options] TASK...            the agent as the lead of agents (see "Agen
   needs beyond its programs, such as `~/.rustup`, needs `--ro PATH` or `--rw PATH`. Variables that look like
   secrets are taken out of the environment of commands; `--keep-env NAME` keeps one. The network is open.
   `--no-sandbox` takes the wall away: do not pass it unless the user asked.
-- When stdin is a terminal (unless `--no-input` or `--judge` is set), hx can ask for a path after a file tool is
+- When stdin is a terminal (unless `--no-input` is set), hx can ask for a path after a file tool is
   denied by the wall, or when the model calls `ask_access(path, "ro" | "rw")` after a command hits
   `Permission denied`. A yes grants that path to a fresh worker and resumes the exact saved turn, including the
-  denial; a no carries on as before. It does not replay calls or prompt in non-terminal, `--no-input`, or judged
-  runs.
+  denial; a no carries on as before. It does not replay calls or prompt in non-terminal or `--no-input` runs.
 - `--resume LOG` goes on from a conversation saved in `.hx/log/` (a project with `.hx/` saves each one), and
   `--resume last` from the newest. `--endpoint NAME=URL` adds an endpoint an extension reaches with
   `host.post(NAME, body)`; its key comes from `NAME_API_KEY` and never reaches Luau.
@@ -114,13 +112,20 @@ return agents({
   under the name that did it. A new name starts a new agent.
 - The call returns after `M.agent_wait` seconds at most (270), with the reports so far and a line for each
   agent still at work; `agents()` with no tasks waits again. A report is given once.
-- Agents run on the session's model, and on Helium under `--rpi`. They have no `agents` of their own, and their words go to stderr, not into the answer.
-- `hx --rpi TASK`, from outside, leads the whole task that way by the built-in skill `rpi` (research, plan,
+- Agents run on the session's model, and on Helium under `--workflow rpi`. They have no `agents` of their own, and their words go to stderr, not into the answer.
+- `hx --workflow rpi TASK`, from outside, leads the whole task that way by the built-in skill `rpi` (research, plan,
   implement): the lead, Carbon unless `--model` names another, researches and plans, agents implement, and it
   verifies and sends back what fails. Inside any session, `skill("rpi")` is the same procedure.
-- In `.hx/loop.luau`: `M.agent_model`, `M.agent_limit` (8 at once), `M.agent_wait`, `M.agent_seconds` (1800 a
-  run), `M.agent_prompt` and `M.agent_copy_prompt`. `M.workflow = "NAME"` starts every session under that skill, as `--rpi` does under
-  `rpi`, and a project's own `.hx/skills/rpi/SKILL.md` takes the built-in one's place.
+- For independent waits, `a = agent("parser", {copy=true}):send(task)` returns a request. Keep it in
+  a global. `a:wait()`, `wait.any({a,b})` and `wait.all({a,b})` return a result or an ordered list. A timeout
+  returns nil. Pass seconds last, zero to poll. Results have `id`, `name`, `kind`, `report`, and optional
+  `text`, `error`, `patch`. Waits are repeatable. `a:cancel()` requests cancellation. Wait before reusing the
+  worker. Set `model` (full name) and `effort` on first use. In an overlay use `M.agent` and `M.wait`.
+- In `.hx/loop.luau` set `M.agent_model`, `M.agent_limit` (8), `M.agent_wait`, `M.agent_seconds` (1800),
+  `M.agent_prompt` and `M.agent_copy_prompt`. `M.workflow = "NAME"` selects a skill as `--workflow NAME` does.
+  An optional `init.luau` beside the selected SKILL.md returns a function of M, run before prompts are built.
+  Set `M.default_model` for a lead default. Compose checks with `M.before_finish = M.checks(M.before_finish, check)`.
+  A project skill replaces the entire built-in skill. Reading a skill as text runs no initializer.
 
 ## Extensions
 
@@ -259,45 +264,20 @@ with a `main` function is a module: `main()` runs, and the number it returns is 
 | `host.load(source, name, env?)` | a function, or `nil, error` |
 | `host.try(fn, ...)`, `host.timed(seconds, fn, ...)` | `true, ...` or `false, error` |
 | `host.spawn(fn, ...)` | an id: forks hx, and the child runs `fn(...)` in a copy of the VM while the parent goes on. Only files and the string `fn` returns reach the parent. `host.spawn({ cwd = DIR }, fn, ...)` runs it in `DIR`, outside the project, which is then out of its reach, with a `$TMPDIR` of its own |
-| `host.judge(line?)`, `host.judge_owed()` | `{lines}, pending`: sends a line to the judge, if given, and returns what it answers before the `host.timed` limit, `pending` counting what it still owes; the number of verdicts owed |
 | `host.cpus(list?)` | the CPUs this process may use; with a list, pins it and all it starts to those for good (a later request for others changes nothing) |
-| `host.wait(seconds?)` | `id, ok, text` for the first child that has ended (`text` is what `fn` returned or raised), or `nil, running` when none ends in time |
+| `host.wait(seconds?, ids?)` | `id, ok, text` for the first child that has ended (`text` is what `fn` returned or raised), or `nil, running` when none ends in time. Pass a set of child ids when mixing with agents |
 | `host.stop(id)` | asks child `id` to stop (SIGTERM); `host.wait` then returns it as `false, "terminated"` |
 | `host.clip(text, limit)` | `text`, or `head, tail` when it is longer |
 | `host.log(text)`, `host.input(prompt)` | a line to stderr; a line from stdin, or `nil` at its end |
 | `host.sleep(seconds)`, `host.env(name)` | |
 | `host.wall_time()`, `host.printable(text)` | epoch `seconds, nanoseconds`; `text` without terminal control characters (other than tab and newline) or reordering marks |
-| `host.args`, `host.cwd`, `host.model`, `host.effort`, `host.sandboxed`, `host.quiet`, `host.tty`, `host.interactive`, `host.judged`, `host.judge_pinned`, `host.copies`, `host.workflow`, `host.resume`, `host.default_loop` | values, not calls (`tty` for stdout, `interactive` for a prompt, `judged` for `--judge`, `judge_pinned` when its kit gave it CPUs of its own, `copies` for the session's copies of the project, `workflow` for `"rpi"` or `nil`, `resume` for `--resume` or `nil`) |
-| `host.endpoints`, `host.extensions`, `host.skills` | read-only tables: reachable endpoints (`true` when keyed or keyless), built-in extension sources and built-in `SKILL.md` texts |
+| `host.args`, `host.cwd`, `host.model`, `host.effort`, `host.sandboxed`, `host.quiet`, `host.tty`, `host.interactive`, `host.model_explicit`, `host.copies`, `host.workflow`, `host.resume`, `host.default_loop` | values, not calls (`tty` for stdout, `interactive` for a prompt, `copies` for the session's copies of the project, `workflow` for a skill name or `nil`, `resume` for `--resume` or `nil`) |
+| `host.endpoints`, `host.extensions`, `host.skills`, `host.initializers` | read-only tables: reachable endpoints (`true` when keyed or keyless), built-in extension sources and built-in skills and initializer sources |
 | `json.encode(value, {indent=})`, `json.decode(text)`, `json.array(t)`, `json.null` | keys are written sorted; `indent` puts a member on each line |
 
 Ctrl-C raises `"interrupted"` again at every step until the outermost `host.try` or `host.timed` returns, so a
 plain `pcall` cannot swallow a stop. Inside `host.timed`, `post`, `sh` and `sleep` give up when the limit
 passes, and so do `read` and `write` waiting on a FIFO or a device.
-
-## The judge
-
-With `--judge KIT` the model only proposes: a judge it cannot read measures each `submit(note)` against the best
-version so far and keeps a change only when it wins twice. Use it for tasks with a number to push, where an agent
-could otherwise make the number only look better.
-
-- A kit is a directory outside the wall: `run` (required, executable, exits 0 when it worked, timed by hx),
-  optional `build`, optional `check DIR` (runs in the kit's directory, exits 0 when the output in
-  `DIR/.judge/stdout` is right; a number on its last line is the score, higher is better), optional `kit.json`
-  (`{"runs": 5, "margin": 0.02, "timeout": 600, "blind": false}`, plus `allow` and `deny` path patterns that
-  limit what a submission may change, `.gitignore`-style, `*.log` at any depth and `**` alone between slashes,
-  shown to the model and applied to every file, ignored ones too, and `cpus`, which gives the judge that many CPUs
-  of its own, from one kind of core where it can, so that agents given `copy = true` can work while it measures).
-- Keep the answers in `check`: the candidate's code can read `run`. Better, need none: `run` and `check` see
-  `HX_JUDGE_SEED`, new for each pair and the same for both of its runs, and a candidate is checked as
-  `check DIR REF`, with the champion's run of that pair in `REF`. A `run` that makes its inputs from the seed and
-  a `check` that compares `DIR` with `REF` meet inputs no submission was written for. The start and the
-  champion's runs get `check DIR` alone: pass those too, and score both kinds of call or neither. Before
-  trusting a kit, try it on the unchanged project and on a change known to be bad.
-- `check` runs no file the model can write, in the project, the run's copy or a `--rw` path, and reads no `--rw`
-  path: a toolchain it needs goes in a `--ro` path of its own, one that holds neither.
-- Verdicts, patches and `ledger.jsonl` go to `~/.local/state/hx/judge/PROJECT-TIME-XXXXXX`; `champion.patch`
-  there applies with `git apply`.
 
 ## Changing hx itself
 
@@ -309,11 +289,10 @@ that alters one changes its paragraph too.
 | The agent: prompt, functions, turns, compaction, skills | `lua/loop.luau` |
 | What `hx --init` writes | `lua/overlay.luau` |
 | A built-in extension (each file is one, by its name) | `lua/ext/NAME.luau` |
-| This skill, which is built into hx | `.claude/skills/hx/SKILL.md` |
+| This skill, which is built into hx | `.agents/skills/hx/SKILL.md` |
 | A built-in skill for hx's model alone, such as `rpi` (each directory is one, by its name) | `lua/skills/NAME/SKILL.md` |
 | A primitive | `src/host*.cpp`, and the lists in `src/host.h`, `lua/loop.luau` and `docs/host.md` |
 | Options, secrets, what the wall lets in | `src/cli.cpp`, `src/sandbox.cpp` |
-| The judge | `lua/judge.luau`, `src/main.cpp` |
 
 ```
 cmake --preset release && cmake --build --preset release && ctest --preset release

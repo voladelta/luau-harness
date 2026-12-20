@@ -251,7 +251,7 @@ class LiveTest(unittest.TestCase):
         self.run_hx("Each module converts one way only. Add the way back to each, f_to_c in temperature.py and "
                     "miles_to_km in distance.py. Make all four functions raise TypeError for a value that is not "
                     "a number, where True and False do not count as numbers. Test every new behaviour in the "
-                    "module's own test file.", args=("--rpi",))
+                    "module's own test file.", args=("--workflow", "rpi"))
         check = subprocess.run([sys.executable, "-c", "from temperature import c_to_f, f_to_c; from distance import km_to_miles, miles_to_km\n"
                                 "assert abs(f_to_c(212) - 100) < 1e-3 and abs(miles_to_km(6.21371) - 10) < 1e-3\n"
                                 "for convert in (c_to_f, f_to_c, km_to_miles, miles_to_km):\n"

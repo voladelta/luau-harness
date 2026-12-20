@@ -218,7 +218,7 @@ void freeze_libraries(lua_State* L) {
 }
 
 template <typename Body>
-int run_vm(HostConfig config, const Sandbox& sandbox, const Body& body, const std::function<void()>& on_done) {
+int run_vm(HostConfig config, const Sandbox& sandbox, const Body& body) {
     install_signal_handlers();
     VmMemory vm_memory;
     Host host(std::move(config), sandbox, &vm_memory.refused);
@@ -231,22 +231,17 @@ int run_vm(HostConfig config, const Sandbox& sandbox, const Body& body, const st
     open_json(L);
     freeze_libraries(L);
     host.open(L);
-    const int status = body(L);
-    if (on_done) {
-        on_done();
-    }
-    return status;
+    return body(L);
 }
 
 }  // namespace
 
-int run_module(HostConfig config, const Sandbox& sandbox, std::string_view source, const std::string& name,
-               const std::function<void()>& on_done) {
-    return run_vm(std::move(config), sandbox, [&](lua_State* L) { return execute_module(L, source, name); }, on_done);
+int run_module(HostConfig config, const Sandbox& sandbox, std::string_view source, const std::string& name) {
+    return run_vm(std::move(config), sandbox, [&](lua_State* L) { return execute_module(L, source, name); });
 }
 
-int run_loop(HostConfig config, const Sandbox& sandbox, bool built_in, const std::function<void()>& on_done) {
-    return run_vm(std::move(config), sandbox, [&](lua_State* L) { return execute_loop(L, built_in); }, on_done);
+int run_loop(HostConfig config, const Sandbox& sandbox, bool built_in) {
+    return run_vm(std::move(config), sandbox, [&](lua_State* L) { return execute_loop(L, built_in); });
 }
 
 }  // namespace hx

@@ -40,12 +40,12 @@ struct HostConfig {
     std::string default_loop;
     std::vector<std::pair<std::string, std::string>> extensions;
     std::vector<std::pair<std::string, std::string>> skills;
+    std::vector<std::pair<std::string, std::string>> initializers;
     std::vector<Rule> system_rules;
     std::vector<Rule> confined_rules;
     std::filesystem::path project;
     std::filesystem::path copies;
-    UniqueFd judge;
-    bool judge_pinned = false;
+    bool model_explicit = false;
     std::string workflow;
     std::string resume;
     UniqueFd permission_channel;
@@ -74,7 +74,6 @@ class Host {
         UniqueFd result;
         std::string data;
         bool ended = false;
-        bool confined = false;
     };
 
     static Host& of(lua_State* L);
@@ -85,8 +84,6 @@ class Host {
     static int l_read(lua_State* L);
     static int l_write(lua_State* L);
     static int l_file_permission(lua_State* L);
-    static int l_judge(lua_State* L);
-    static int l_judge_owed(lua_State* L);
     static int l_spawn(lua_State* L);
     static int l_wait(lua_State* L);
     static int l_stop(lua_State* L);
@@ -100,8 +97,6 @@ class Host {
     double deadline_ = 0;
     int tries_ = 0;
     std::unique_ptr<CURL, CurlDeleter> curl_;
-    std::string judge_in_;
-    int judge_owed_ = 0;
     std::vector<Spawned> spawned_;
     int spawn_count_ = 0;
     bool is_child_ = false;

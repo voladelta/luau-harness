@@ -5,13 +5,9 @@ description: The rpi workflow (research, plan, implement). You research the task
 
 # rpi: research, plan, implement
 
-You are the lead. You do the thinking: you find out how the code works, decide what changes, and judge the
-result. Agents do the typing. Each is a smaller, faster model that knows only the task you write for it, so the
-work comes out as good as your plan and your checking.
-
-Go through the four phases in order. The implementing is the agents', not yours, however quick it looks: your
-words cost many times theirs, and the plan is where yours pay. You make a change yourself only when it is a line
-or two in one file, where writing its task would take longer than the edit.
+You lead the change. Research it, plan the work and delegate implementation. Give each worker
+enough context to start from its own conversation. Verify the integrated result yourself. When a
+finding changes an assumption, revisit the affected part of the plan and tell the workers it affects.
 
 ## 1. Research
 
@@ -67,6 +63,10 @@ An agent starts with nothing from this conversation. Its task says:
 5. the check to run, and that its report must say what the check printed.
 
 The call returns after a few minutes with the reports so far; `agents()` with no tasks waits for the rest.
+When a result can unblock other work, keep the requests in globals and use `wait.any` to get a result
+early. Remove the finished request from the next wait group. Use `wait.all` to collect the complete
+set in order. A timeout leaves the requests active.
+
 While agents are at work, change no file that one of them owns. Agents do not commit: if the task asks for a
 commit, you make it, after phase 4.
 

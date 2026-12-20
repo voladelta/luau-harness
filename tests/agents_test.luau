@@ -29,7 +29,7 @@ loop.request = function(system, steps, model)
 	if last.type == "function_result" then
 		return says("ran: " .. last.result[1].text)
 	end
-	local told = last.content[#last.content].text
+	local told: string = last.content[#last.content].text
 	local command = told:match("^run: (.*)$")
 	if command then
 		local code = ("return bash(%q)"):format(command)
@@ -99,7 +99,8 @@ check("the lead keeps its model", loop.model, host.model)
 check("and its functions", loop.functions[#loop.functions].name, "agents")
 loop.agent_model = nil
 loop.workflow = "RPI"
-has("normalized workflow resolves workflow_agents model",
+assert(host.load(host.initializers.rpi, "=rpi"))()(loop)
+has("the rpi initializer selects the worker model",
 	agents({ { name = "first", task = "functions" } }), "on gemini-4-helium")
 loop.workflow = nil
 loop.agent_model = "some-model"
@@ -200,5 +201,83 @@ check("a timed-out agent inside a turn names its conversation file", saved_log ~
 local saved = saved_log and json.decode(host.read(saved_log) or "{}")
 check("and its log holds the message it timed out on", saved and saved.steps and saved.steps[1] and saved.steps[1].content[1].text, "sleepy-task")
 host.sh({ "rm", "-rf", ".hx" })
+
+local raw = host.spawn(function() return "raw" end)
+loop.agent_limit = 2
+local worker = loop.agent("block")
+local blocked = worker:send("run: sleep 30")
+local ready = loop.agent("ready"):send("say: first")
+check("a zero wait polls", blocked:wait(0), nil)
+raises("a busy agent refuses a concurrent request", "still at work", worker.send, worker, "count")
+local first = loop.wait.any({ blocked, ready }, 5)
+check("wait.any returns before the blocked job", first.name, "ready")
+check("the result names its request", first.id, ready.id)
+check("a completed request is reusable", ready:wait(0), first)
+check("a finished request cannot be cancelled", ready:cancel(), false)
+check("a wait.all deadline leaves completed results available", loop.wait.all({ ready, blocked }, 0), nil)
+check("request cancellation is accepted", blocked:cancel(), true)
+check("request cancellation is idempotent", blocked:cancel(), false)
+local both = loop.wait.all({ blocked, ready }, 5)
+check("wait.all preserves the input order", both[1].kind, "cancelled")
+check("wait.any leaves the result in wait.all", both[2], first)
+check("no other child was consumed", host.wait(2), raw)
+local again = worker:send("count")
+check("an old handle cannot stop a new run", blocked:cancel(), false)
+check("follow-up after cancellation", again:wait().text, "1 steps")
+check("a new request does not invalidate the old one", blocked:wait(0), both[1])
+check("an empty group is complete", #loop.wait.all({}), 0)
+raises("any needs a request", "list of requests", loop.wait.any, {})
+raises("a fake handle never waits", "unknown request", loop.wait.any, { { name = "ready" } })
+raises("a result is immutable", "readonly", function() first.kind = "failed" end)
+raises("invalid model", "invalid agent model", loop.agent, "bad", { model = "" })
+raises("invalid effort", "invalid agent effort", loop.agent, "bad", { effort = "max" })
+loop.agent_limit = 1
+local hold = worker:send("run: sleep 30")
+local queued = loop.agent("queued"):send("count")
+local after = loop.agent("after"):send("say: after")
+check("queued cancellation", queued:cancel(), true)
+check("queued requests cancel immediately", queued:wait(0).kind, "cancelled")
+hold:cancel()
+check("collection fills a slot past a cancelled entry", after:wait(5).text, "after")
+check("a queued cancellation never reached the conversation", loop.agent("queued"):send("count"):wait().text, "1 steps")
+local broken = loop.agent("broken"):send("fail"):wait()
+check("a failure is terminal", broken.kind, "failed")
+has("a failure carries the reason", broken.error, "model request failed")
+local previous = loop.before_finish
+local calls = 0
+local function reject()
+	calls += 1
+	return "retry"
+end
+local check_finish = loop.checks(previous, function() return nil end, reject, reject)
+check("composition returns the first rejection", check_finish({}, ""), "retry")
+check("no later check runs", calls, 1)
+
+local holding = worker:send("run: sleep 30")
+local waiting = loop.agent("mixed"):send("count")
+loop.agent_wait = 0
+local mixed = agents({ name = "mixed", stop = true })
+has("agents can cancel queued handles", mixed, "stopped as you asked, before it began")
+check("collecting the text leaves the handle intact", waiting:wait().kind, "cancelled")
+lacks("the queued cancellation is reported once", agents(), "before it began")
+holding:cancel()
+loop.agent_wait = patience
+has("the text interface still collects the active handle", agents(), "stopped as you asked")
+check("the handle retains its cancellation result", holding:wait().kind, "cancelled")
+check("lookup preserves worker identity", loop.agent("block"), worker)
+
+local stolen = worker:send("say: lost")
+check("raw wait can collect any child", host.wait(5) ~= nil, true)
+check("a missing child fails instead of leaving its worker busy", stolen:wait(0).kind, "failed")
+check("the worker can run again", worker:send("say: back"):wait().text, "back")
+
+local function broken_start()
+	error("cannot fork", 0)
+end
+local schedule = assert(host.load(host.extensions._agents, "=scheduler"))()(loop, broken_start, error, function() end)
+local request = schedule.send({name = "failed"}, "count")
+check("a startup failure settles the request", request:wait(0).kind, "failed")
+has("startup error is visible", request:wait().error, "cannot fork")
+check("a startup failure frees its slot", next(schedule.active), nil)
 
 checks.done("agents")

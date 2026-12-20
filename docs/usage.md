@@ -4,8 +4,7 @@
 hx [options] [TASK...]              run the agent; without a task, read it from stdin or start a prompt
 hx [options] --run FILE [ARGS...]   run a Luau script with the host primitives (FILE - reads stdin)
 hx --init [--full]                  write .hx/loop.luau, which starts from the built-in loop (--full: a copy)
-hx --judge KIT [options] [TASK...]  run the agent with a judge: only what it submits and the kit confirms counts
-hx --rpi [options] [TASK...]        run the agent as a lead: it plans, its agents implement, it verifies
+hx --workflow NAME [options] [TASK...]  select a skill to lead the session
 hx config [-g|-l] [options]         view or save default options globally (-g/--global) or per project (-l/--local)
 hx --help | --version
 ```
@@ -21,10 +20,9 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 
 | Option | Meaning |
 |---|---|
-| `--judge KIT` | judge the model's work with the kit in directory `KIT`, which must lie outside the wall (see [The judge](judge.md)) |
 | `--model NAME` | the model to ask (default `gemini-4-helium`); `carbon`, `argon`, `neon` and `helium` are the Gemini 4 models |
 | `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), sent as `generation_config.thinking_level`. Only Neon and Helium have `xhigh`; another model gets `high` for it |
-| `--rpi` | lead the task by the rpi workflow (see [Agents](agents.md)): the model is `carbon` unless `--model` names another |
+| `--workflow NAME` | activate a [skill](skills.md) for the lead. `rpi` plans and delegates implementation. `review` looks for regressions. `--no-workflow` clears a saved selection |
 | `--ro PATH` | also allow reading `PATH` |
 | `--rw PATH` | also allow writing `PATH` |
 | `--resume LOG` | go on from a conversation saved in `.hx/log/`: `LOG` is the file, by its name there or its path, or `last` for the newest that is not an agent's (see [The loop](loop.md)) |
@@ -57,6 +55,7 @@ default), outside the Landlock wall. Both global (`-g`/`--global`) and per-proje
 current directory's canonical path) settings live there, so nothing inside the project can weaken or widen the wall.
 
 ```
+hx config -l --workflow rpi           # choose a workflow for this project
 hx config -g --effort medium -y        # set global defaults
 hx config -l --model carbon --sandbox  # override for this project
 hx config                              # show global and local config
@@ -65,6 +64,13 @@ hx config -l --reset                   # clear local config for this project
 ```
 
 Precedence is defaults < global < local < command line. List options (`--ro`, `--rw`, `--keep-env`, `--endpoint`)
-merge across scopes; scalar and boolean options override. Boolean flags saved in config can be turned off for a
-single run or in local config with `--sandbox`, `--no-quiet`, `--input`, `--no-rpi`, `--no-built-in-loop` and
+merge across scopes; scalar and boolean options override. Saved options can be turned off for a
+single run or in local config with `--sandbox`, `--no-quiet`, `--input`, `--no-workflow`, `--no-built-in-loop` and
 `--no-unix-sockets`. To pass a task whose first word is `config`, put `--` before it (`hx -- config ...`).
+
+## Migrating saved workflows
+
+Use `--workflow rpi` in place of the former `--rpi` flag. In older config files replace
+`"rpi": true` with `"workflow": "rpi"` and `"rpi": false` with `"workflow": ""` in each affected
+scope. The old key is no longer recognized. The built-in judge and its submission API have been removed.
+Workflow checks run with the agent's permissions. Use a separate evaluator for hidden tests.

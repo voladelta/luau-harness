@@ -1,6 +1,7 @@
 #ifndef HX_EMBEDDED_H_
 #define HX_EMBEDDED_H_
 
+#include <array>
 #include <string_view>
 #include <utility>
 
@@ -12,13 +13,14 @@ inline constexpr std::string_view kDefaultLoop = R"HXLUAU(@HX_LOOP_SOURCE@)HXLUA
 
 inline constexpr std::string_view kLoopOverlay = R"HXLUAU(@HX_OVERLAY_SOURCE@)HXLUAU";
 
-inline constexpr std::string_view kJudge = R"HXLUAU(@HX_JUDGE_SOURCE@)HXLUAU";
-
 inline constexpr std::pair<std::string_view, std::string_view> kExtensions[] = {
 @HX_EXTENSIONS@};
 
 inline constexpr std::pair<std::string_view, std::string_view> kSkills[] = {
 @HX_SKILLS@};
+
+inline constexpr std::array<std::pair<std::string_view, std::string_view>, @HX_INIT_COUNT@> kInitializers = {{
+@HX_INITIALIZERS@}};
 
 }  // namespace hx
 

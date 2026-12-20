@@ -221,4 +221,10 @@ raises("a cwd that is not a directory", "is not a directory", host.spawn, { cwd 
 	function() end)
 raises("options other than cwd", "the options are { cwd = DIR }", host.spawn, {}, function() end)
 
+local unselected = host.spawn(function() return "left" end)
+local selected = host.spawn(function() return "right" end)
+check("an empty filter has no children", select(2, host.wait(0, {})), 0)
+check("a filter selects only the requested child", host.wait(5, { [selected] = true }), selected)
+check("an unselected child remains available", host.wait(5), unselected)
+
 checks.done("spawn")

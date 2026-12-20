@@ -26,13 +26,13 @@ that directory named: `--ro ~/.pyenv`, say. A `PATH` entry, trust root or git fi
 or under a `--rw` path is inside already and gets no rule of its own, so the model cannot later put a link under
 a name the wall would open again.
 
-When stdin is a terminal (unless `--no-input` or `--judge` is set), if a file tool is denied access outside the
+When stdin is a terminal (unless `--no-input` is set), if a file tool is denied access outside the
 wall's grants—or the model calls `ask_access(path, "ro" | "rw")` after a command hits `Permission denied`—hx asks
 whether to grant that path and resume. Only `y` (or `Y`) approves. A yes saves the conversation, including the
 denied tool result, and starts a new worker with that grant and any earlier grants. Existing files are granted
 individually; a write to a new file grants its nearest existing directory. The model continues from the saved
 result; hx doesn't replay the tool call. A no leaves the wall unchanged. This doesn't apply to non-terminal,
-`--no-input`, or judged runs, raw shell output, or ordinary file permissions inside the wall.
+`--no-input` runs, raw shell output, or ordinary file permissions inside the wall.
 
 Git reads your name, aliases and ignore rules inside: `~/.gitconfig`, and `config`, `ignore` and `attributes` in
 `$XDG_CONFIG_HOME/git` (`~/.config/git` by default). Nothing else in that directory opens, so the tokens
@@ -50,9 +50,6 @@ Also in force:
 - `hx` refuses to start in `/`, in your home directory or in any directory that contains it, such as `/home`,
   where the wall would leave your home directory open. It refuses a `--ro` or `--rw` path of that kind too.
 - No setuid program can raise privileges (`no_new_privs`), so `sudo` does not work inside.
-- Under a judge whose kit sets `cpus`, a seccomp filter answers `sched_setaffinity` with success and does
-  nothing, in the session and in the judge, so neither can step onto the other's CPUs: `taskset`, `numactl` and
-  thread pinning run, and everything stays on the CPUs its side was given.
 - On Linux 6.12 or later, confined processes cannot signal processes outside the sandbox or reach their
   abstract unix sockets.
 - Unix sockets by path are walled off too. From Landlock ABI 9 the kernel refuses a connection to a socket whose

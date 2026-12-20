@@ -43,16 +43,11 @@ usage:
                                       every word after FILE goes to the script, even one starting with -
   hx --init [--full]                  write .hx/loop.luau, a loop that starts from the built-in one;
                                       with --full, a copy of the whole built-in loop
-  hx --judge KIT [options] [TASK...]  run the agent with a judge: only changes it submits and the kit's
-                                      measurements confirm count; KIT must lie outside the wall
-  hx --rpi [options] [TASK...]        run the agent as a lead, on Carbon: it researches and plans, agents
-                                      on Helium implement side by side, and it verifies their work
   hx config [-g|-l] [options]         view or save default options globally (-g/--global) or for this
                                       project (-l/--local); run 'hx config --help' for details
 
 examples:
   hx "add a --json flag to the export command and test it"
-  hx --rpi "move the config loader to TOML, with its tests and docs"
   hx config -g --effort medium -y
   { echo review this change; git diff; } | hx
   hx --ro ~/.rustup --ro ~/.cargo --rw ~/.cargo/registry "fix the failing test"
@@ -63,11 +58,7 @@ options:
                     gemini-4-helium)
   --effort LEVEL    the model's thinking level: low, medium, high or xhigh, where xhigh is high on a
                     model without it (default high)
-  --judge KIT       judge the agent's changes with the kit in directory KIT (run, and optionally build
-                    and check); the agent cannot read the kit, and the champion, its patch and the
-                    ledger go to a directory outside the wall
-  --rpi             lead the task by the rpi workflow (research, plan, implement): the model is carbon
-                    unless --model names another, and its agents run on gemini-4-helium
+  --workflow NAME   activate a skill as the lead workflow (--no-workflow clears a saved selection)
   --endpoint NAME=URL
                     one more endpoint for host.post(NAME, body), for an extension of yours: its key is
                     read from NAME_API_KEY (my-api has MY_API_API_KEY) and sent as a Bearer token, to
@@ -88,7 +79,7 @@ options:
   -h, --help        show this text
   --version         show the version
 
-  Boolean flags saved in config can be overridden per run with --sandbox, --no-quiet, --input, --no-rpi,
+  Boolean flags saved in config can be overridden per run with --sandbox, --no-quiet, --input, --no-workflow,
   --no-built-in-loop and --no-unix-sockets.
 
   Options go before the task: every word from the first one that is not an option on is the task.
@@ -147,8 +138,6 @@ constexpr std::pair<std::string_view, std::string_view> kModelAliases[] = {
     {"neon", "gemini-4-neon"},
     {"helium", "gemini-4-helium"},
 };
-constexpr std::string_view kRpiLead = "carbon";
-constexpr const char* kRpiWorkflow = "rpi";
 constexpr std::string_view kEfforts[] = {"low", "medium", "high", "xhigh"};
 
 constexpr std::string_view kOptionNames[] = {
@@ -169,9 +158,8 @@ constexpr std::string_view kOptionNames[] = {
     "--run",
     "--help",
     "--version",
-    "--judge",
-    "--rpi",
-    "--no-rpi",
+    "--workflow",
+    "--no-workflow",
     "--built-in-loop",
     "--no-built-in-loop",
     "--no-unix-sockets",
@@ -198,8 +186,8 @@ constexpr std::string_view kConfigOptionNames[] = {
     "--no-quiet",
     "--no-input",
     "--input",
-    "--rpi",
-    "--no-rpi",
+    "--workflow",
+    "--no-workflow",
     "--built-in-loop",
     "--no-built-in-loop",
     "--endpoint",
@@ -330,14 +318,11 @@ void check_combinations(const Options& options) {
     if (options.mode == Mode::Init && !options.args.empty()) {
         throw UsageError("--init takes no task");
     }
-    if (options.rpi && options.mode != Mode::Agent) {
-        throw UsageError("--rpi leads the agent on a task: it goes with neither --run nor --init");
+    if (options.workflow && !options.workflow->empty() && options.mode != Mode::Agent) {
+        throw UsageError("--workflow leads the agent on a task: it goes with neither --run nor --init");
     }
     if (options.built_in_loop && options.mode != Mode::Agent) {
         throw UsageError("--built-in-loop picks the agent's loop: it goes with neither --run nor --init");
-    }
-    if (options.judge && !options.sandbox) {
-        throw UsageError("--judge needs the wall: without it the agent could read the kit and rewrite the ledger");
     }
 }
 
@@ -381,8 +366,8 @@ Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector
     return secrets;
 }
 
-std::string choose_model(const std::optional<std::string>& flag, bool rpi) {
-    std::string model = flag.value_or(rpi ? std::string(kRpiLead) : std::string(kModel));
+std::string choose_model(const std::optional<std::string>& flag) {
+    std::string model = flag.value_or(std::string(kModel));
     for (const auto& [alias, name] : kModelAliases) {
         if (model == alias) {
             model = name;
@@ -527,12 +512,11 @@ Options parse_config_args(const std::vector<std::string_view>& argv) {
         } else if (arg == "--input") {
             option.flag();
             action.set.no_input = false;
-        } else if (arg == "--rpi") {
+        } else if (arg == "--workflow") {
+            action.set.workflow = option.value("NAME");
+        } else if (arg == "--no-workflow") {
             option.flag();
-            action.set.rpi = true;
-        } else if (arg == "--no-rpi") {
-            option.flag();
-            action.set.rpi = false;
+            action.set.workflow = "";
         } else if (arg == "--built-in-loop") {
             option.flag();
             action.set.built_in_loop = true;
@@ -567,8 +551,7 @@ Options parse_config_args(const std::vector<std::string_view>& argv) {
                 action.set.endpoints.emplace();
             }
             action.set.endpoints->push_back(std::move(pair));
-        } else if (arg == "--run" || arg == "--init" || arg == "--full" || arg == "--judge" || arg == "--resume" ||
-                   arg == "--version") {
+        } else if (arg == "--run" || arg == "--init" || arg == "--full" || arg == "--resume" || arg == "--version") {
             throw UsageError(fmt::format("{} cannot be saved in config", arg));
         } else {
             throw unknown_config_option(arg);
@@ -643,20 +626,17 @@ Options parse_args(const std::vector<std::string_view>& argv) {
         } else if (arg == "--effort") {
             options.effort = option.value("LEVEL");
             options.cli_set.effort = options.effort;
-        } else if (arg == "--judge") {
-            options.judge = option.value("KIT");
         } else if (arg == "--endpoint") {
             options.endpoints.push_back(named_endpoint(option.value("NAME=URL"), options.endpoints));
         } else if (arg == "--resume") {
             options.resume = option.value("LOG");
-        } else if (arg == "--rpi") {
+        } else if (arg == "--workflow") {
+            options.workflow = option.value("NAME");
+            options.cli_set.workflow = options.workflow;
+        } else if (arg == "--no-workflow") {
             option.flag();
-            options.rpi = true;
-            options.cli_set.rpi = true;
-        } else if (arg == "--no-rpi") {
-            option.flag();
-            options.rpi = false;
-            options.cli_set.rpi = false;
+            options.workflow = "";
+            options.cli_set.workflow = "";
         } else if (arg == "--built-in-loop") {
             option.flag();
             options.built_in_loop = true;
@@ -773,7 +753,7 @@ void apply_config(Options& options, const ConfigStore& store, const fs::path& pr
     options.no_input = pick_bool(options.cli_set.no_input, local.no_input, global.no_input, false);
     options.unix_sockets = pick_bool(options.cli_set.unix_sockets, local.unix_sockets, global.unix_sockets, false);
     if (options.mode == Mode::Agent) {
-        options.rpi = pick_bool(options.cli_set.rpi, local.rpi, global.rpi, false);
+        options.workflow = pick_string(options.cli_set.workflow, local.workflow, global.workflow);
         options.built_in_loop =
             pick_bool(options.cli_set.built_in_loop, local.built_in_loop, global.built_in_loop, false);
     }
@@ -873,7 +853,8 @@ HostConfig build_host_config(const Options& options) {
     HostConfig config;
     config.endpoints =
         resolve_endpoints(options.endpoints, take_secrets(key_envs(options.endpoints), options.keep_env));
-    config.model = choose_model(options.model, options.rpi);
+    config.model = choose_model(options.model);
+    config.model_explicit = options.model.has_value();
     config.effort = options.effort;
     config.args = options.args;
     config.interactive = options.mode == Mode::Agent && options.args.empty() && stdin_tty && !options.no_input;
@@ -886,8 +867,9 @@ HostConfig build_host_config(const Options& options) {
         config.skills.emplace_back(name, text);
     }
     config.ca_bundle = ca_bundle();
-    if (options.rpi) {
-        config.workflow = kRpiWorkflow;
+    config.workflow = options.workflow.value_or("");
+    for (const auto& [name, source] : kInitializers) {
+        config.initializers.emplace_back(name, source);
     }
     config.resume = options.resume.value_or("");
     return config;

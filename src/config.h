@@ -18,7 +18,7 @@ struct ConfigLayer {
     std::optional<bool> no_sandbox;
     std::optional<bool> quiet;
     std::optional<bool> no_input;
-    std::optional<bool> rpi;
+    std::optional<std::string> workflow;
     std::optional<bool> built_in_loop;
     std::optional<bool> unix_sockets;
     std::optional<std::vector<std::string>> read_paths;

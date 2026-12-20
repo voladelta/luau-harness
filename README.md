@@ -3,15 +3,16 @@
 A small coding-agent host for one project at a time: a Luau VM, one tool that runs Luau, and one kernel-enforced
 wall.
 
-The host is a few C++ files. The agent loop is one Luau file, and your project can change any part of
-it. The model can extend the harness by writing Luau modules into the project.
+The C++ host runs a Luau loop and scheduler. Your project can change the loop, and the model can extend
+the harness by writing Luau modules into the project.
 
 ```
 cd my-project
 export GEMINI_API_KEY=...
 hx "add a --json flag to the export command and test it"
 hx --model carbon "same, on Gemini 4 Carbon"
-hx --rpi "move the config loader to TOML"   # Carbon researches and plans, Helium agents implement
+hx --workflow rpi "move the config loader to TOML"   # Carbon researches and plans, Helium agents implement
+hx --workflow review "review the current diff"
 hx --resume last "now add the tests"        # go on from the last conversation saved in .hx/log
 ```
 
@@ -30,10 +31,10 @@ hx --resume last "now add the tests"        # go on from the last conversation s
 - **One wall, built by the kernel.** Before anything runs, the process confines itself with Landlock. The VM,
   the file functions and every command the model starts inherit the same rules, so no function needs a path
   check and no command needs to be judged by its text.
-- **A change counts when a judge says so.** With `--judge KIT`, a second process, behind a wall of its own,
-  measures what the model submits with a kit the model cannot read, and keeps only gains that hold up twice.
+- **A workflow is a skill.** Select it with `--workflow NAME`. Its instructions guide the lead for the session.
+  An optional `init.luau` beside the skill can set defaults, add functions and compose checks before a reply.
 - **A lead and its agents.** The model can give tasks to agents, each a model with a conversation of its own in a
-  fork of hx behind the same wall, and they work at the same time. With `--rpi`, Carbon leads by the rpi workflow:
+  fork of hx behind the same wall, and they work at the same time. With `--workflow rpi`, Carbon leads by the rpi workflow:
   it researches and plans, agents on Helium implement, and it verifies their work and sends back what
   fails.
 - **Extensions have no more power than the model.** An extension is Luau running in the same confined process.
@@ -60,8 +61,7 @@ compiler), [yyjson](https://github.com/ibireme/yyjson) and [{fmt}](https://githu
 hx [options] [TASK...]              run the agent; without a task, read it from stdin or start a prompt
 hx [options] --run FILE [ARGS...]   run a Luau script with the host primitives (FILE - reads stdin)
 hx --init [--full]                  write .hx/loop.luau, which starts from the built-in loop (--full: a copy)
-hx --judge KIT [options] [TASK...]  run the agent with a judge: only what it submits and the kit confirms counts
-hx --rpi [options] [TASK...]        run the agent as a lead: it plans, its agents implement, it verifies
+hx --workflow NAME [options] [TASK...]  lead a session with a skill such as rpi or review
 hx config [-g|-l] [options]         view or save default options globally (-g/--global) or per project (-l/--local)
 hx --help | --version
 ```
@@ -77,10 +77,9 @@ stderr, so `hx "..." > answer.txt` captures the answer. Every option, variable a
 | [Usage](docs/usage.md) | options, environment variables, exit status, the prompt |
 | [The wall](docs/wall.md) | what Landlock lets in, how secrets are kept from the model, and what the wall does not do |
 | [The loop](docs/loop.md) | the agent's one tool and its functions, `.hx/loop.luau`, Gemini settings, compaction, caching, logs |
-| [Agents](docs/agents.md) | `agents()`, which runs tasks side by side, and the `--rpi` workflow |
-| [The judge](docs/judge.md) | `--judge KIT`: kits, trials, verdicts and the walls that keep them honest |
+| [Agents](docs/agents.md) | `agents()`, which runs tasks side by side, request handles, and workflows |
 | [Extensions](docs/extensions.md) | `.hx/ext/`, and the built-in `bytes`, `text`, `path`, `csv`, `data`, `search`, `http`, `web` and `exa` |
-| [Skills](docs/skills.md) | where hx finds skills, how the model loads them, and the built-in `hx` and `rpi` |
+| [Skills](docs/skills.md) | where hx finds skills, how the model loads them, and the built-in `hx`, `rpi` and `review` |
 | [Host primitives](docs/host.md) | every `host.*` and `json.*` call Luau has |
 | [Development](docs/development.md) | the source files, the dev build, linters and tests |
 

@@ -712,78 +712,8 @@ int Host::l_file_permission(lua_State* L) {
     return 1;
 }
 
-int Host::l_judge(lua_State* L) {
-    Host& host = of(L);
-    constexpr std::size_t kMaxLine = std::size_t{64} << 10;
-    std::size_t length = 0;
-    const char* line = luaL_optlstring(L, 1, nullptr, &length);
-    if (!host.config_.judge.valid()) {
-        luaL_error(L, "host.judge: no judge in this session (start hx with --judge KIT)");
-    }
-    if (line != nullptr) {
-        if (!host.config_.judge_pinned && !host.spawned_.empty()) {
-            luaL_error(L, "host.judge: cannot submit while a spawned child has not been waited for");
-        }
-        if (!std::ranges::all_of(host.spawned_, &Spawned::confined)) {
-            luaL_error(L,
-                       "host.judge: cannot submit while a spawned child that can write the project has not been "
-                       "waited for");
-        }
-        if (std::memchr(line, '\n', length) != nullptr || length > kMaxLine) {
-            luaL_error(L, "host.judge: send one line, without a newline, of at most 64 KiB");
-        }
-    }
-    raise_if_signaled(L);
-    const int fd = host.config_.judge.get();
-    if (line != nullptr) {
-        if (host.judge_owed_ > 0) {
-            luaL_error(L, "host.judge: the judge is still judging the last submission; wait for its verdict first");
-        }
-        if (!write_all(fd, std::string(line, length) + "\n")) {
-            host.judge_owed_ = 0;
-            luaL_error(L, "host.judge: the judge is gone");
-        }
-        ++host.judge_owed_;
-    }
-    const double until = host.deadline_ > 0 ? host.deadline_ - kDeadlineSlack : 0;
-    std::array<char, kBufferSize> buffer{};
-    lua_newtable(L);
-    int answers = 0;
-    for (;;) {
-        for (std::size_t end = host.judge_in_.find('\n'); end != std::string::npos; end = host.judge_in_.find('\n')) {
-            lua_pushlstring(L, host.judge_in_.data(), end);
-            lua_rawseti(L, -2, ++answers);
-            host.judge_in_.erase(0, end + 1);
-            --host.judge_owed_;
-        }
-        raise_if_signaled(L);
-        if (host.judge_owed_ == 0 || (until > 0 && now() >= until)) {
-            lua_pushinteger(L, host.judge_owed_);
-            return 2;
-        }
-        pollfd waiter{.fd = fd, .events = POLLIN, .revents = 0};
-        wait_for({&waiter, 1}, until > 0 ? std::max(until - now(), 0.0) : -1.0);
-        const ssize_t n = recv(fd, buffer.data(), buffer.size(), MSG_DONTWAIT);
-        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
-            host.judge_owed_ = 0;
-            luaL_error(L, "host.judge: the judge is gone");
-        }
-        if (n > 0) {
-            host.judge_in_.append(buffer.data(), static_cast<std::size_t>(n));
-        }
-    }
-}
-
-int Host::l_judge_owed(lua_State* L) {
-    lua_pushinteger(L, of(L).judge_owed_);
-    return 1;
-}
-
 int Host::l_spawn(lua_State* L) {
     Host& host = of(L);
-    if (!host.config_.judge_pinned && host.judge_owed_ > 0) {
-        luaL_error(L, "host.spawn: cannot spawn while the judge owes a verdict");
-    }
     std::string cwd;
     std::string tmp;
     std::optional<Wall> wall;
@@ -842,9 +772,7 @@ int Host::l_spawn(lua_State* L) {
         try {
             host.is_child_ = true;
             host.spawned_.clear();
-            host.config_.judge.reset();
             host.config_.permission_channel.reset();
-            host.judge_owed_ = 0;
             host.deadline_ = 0;
             ++host.tries_;
             if (!cwd.empty()) {
@@ -877,8 +805,7 @@ int Host::l_spawn(lua_State* L) {
     }
     fcntl(reader.get(), F_SETFL, O_NONBLOCK);
     const int id = ++host.spawn_count_;
-    host.spawned_.push_back(
-        {.id = id, .pid = pid, .result = std::move(reader), .data = {}, .ended = false, .confined = wall.has_value()});
+    host.spawned_.push_back({.id = id, .pid = pid, .result = std::move(reader), .data = {}, .ended = false});
     lua_pushinteger(L, id);
     return 1;
 }
@@ -908,12 +835,28 @@ int Host::l_wait(lua_State* L) {
     if (host.deadline_ > 0) {
         until = until > 0 ? std::min(until, host.deadline_ - kDeadlineSlack) : host.deadline_ - kDeadlineSlack;
     }
+    const bool filter = !lua_isnoneornil(L, 2);
+    if (filter) {
+        luaL_checktype(L, 2, LUA_TTABLE);
+    }
+    std::array<pollfd, kMaxSpawned> waiters;
     for (;;) {
         raise_if_signaled(L);
-        for (Spawned& child : host.spawned_) {
-            drain_spawned(child.result, child.data, child.ended);
-        }
-        if (const auto done = std::ranges::find(host.spawned_, true, &Spawned::ended); done != host.spawned_.end()) {
+        std::size_t pending = 0;
+        for (auto done = host.spawned_.begin(); done != host.spawned_.end(); ++done) {
+            if (filter) {
+                lua_rawgeti(L, 2, done->id);
+                const bool selected = !lua_isnil(L, -1);
+                lua_pop(L, 1);
+                if (!selected) {
+                    continue;
+                }
+            }
+            drain_spawned(done->result, done->data, done->ended);
+            if (!done->ended) {
+                waiters[pending++] = {.fd = done->result.get(), .events = POLLIN, .revents = 0};
+                continue;
+            }
             const Spawned child = std::move(*done);
             host.spawned_.erase(done);
             reap_exited();
@@ -925,17 +868,12 @@ int Host::l_wait(lua_State* L) {
             lua_pushlstring(L, text.data(), text.size());
             return 3;
         }
-        if (host.spawned_.empty() || (until > 0 && now() >= until)) {
+        if (pending == 0 || (until > 0 && now() >= until)) {
             lua_pushnil(L);
-            lua_pushinteger(L, static_cast<int>(host.spawned_.size()));
+            lua_pushinteger(L, static_cast<int>(pending));
             return 2;
         }
-        std::vector<pollfd> waiters;
-        waiters.reserve(host.spawned_.size());
-        for (const Spawned& child : host.spawned_) {
-            waiters.push_back({.fd = child.result.get(), .events = POLLIN, .revents = 0});
-        }
-        wait_for(waiters, until > 0 ? std::max(until - now(), 0.0) : -1.0);
+        wait_for({waiters.data(), pending}, until > 0 ? std::max(until - now(), 0.0) : -1.0);
     }
 }
 
@@ -1030,8 +968,6 @@ void Host::open(lua_State* L) {
         {.name = "env", .func = l_env},
         {.name = "wall_time", .func = l_wall_time},
         {.name = "cpus", .func = l_cpus},
-        {.name = "judge", .func = l_judge},
-        {.name = "judge_owed", .func = l_judge_owed},
         {.name = "clip", .func = l_clip},
         {.name = "spawn", .func = l_spawn},
         {.name = "wait", .func = l_wait},
@@ -1073,6 +1009,7 @@ void Host::open(lua_State* L) {
     set_text(L, "default_loop", config_.default_loop);
     set_flag(L, "tty", isatty(STDOUT_FILENO) != 0);
     set_text(L, "model", config_.model);
+    set_flag(L, "model_explicit", config_.model_explicit);
     set_text(L, "effort", config_.effort);
     lua_createtable(L, 0, static_cast<int>(config_.endpoints.size()));
     for (const Endpoint& each : config_.endpoints) {
@@ -1080,8 +1017,6 @@ void Host::open(lua_State* L) {
     }
     lua_setreadonly(L, -1, 1);
     lua_setfield(L, -2, "endpoints");
-    set_flag(L, "judged", config_.judge.valid());
-    set_flag(L, "judge_pinned", config_.judge_pinned);
     if (!config_.copies.empty()) {
         set_text(L, "copies", config_.copies.string());
     }
@@ -1092,7 +1027,8 @@ void Host::open(lua_State* L) {
         set_text(L, "resume", config_.resume);
     }
     for (const auto& [field, texts] :
-         {std::pair{"extensions", &config_.extensions}, std::pair{"skills", &config_.skills}}) {
+         {std::pair{"extensions", &config_.extensions}, std::pair{"skills", &config_.skills},
+          std::pair{"initializers", &config_.initializers}}) {
         lua_createtable(L, 0, static_cast<int>(texts->size()));
         for (const auto& [name, text] : *texts) {
             set_text(L, name.c_str(), text);

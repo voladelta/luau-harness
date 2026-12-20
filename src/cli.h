@@ -23,10 +23,9 @@ struct Options {
     std::vector<std::string> keep_env;
     std::optional<std::string> model;
     std::string effort = "high";
-    std::optional<std::string> judge;
     std::optional<std::string> resume;
     std::vector<Endpoint> endpoints;
-    bool rpi = false;
+    std::optional<std::string> workflow;
     bool built_in_loop = false;
     bool sandbox = true;
     bool unix_sockets = false;

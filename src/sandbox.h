@@ -22,13 +22,6 @@ struct Rule {
     bool inert = false;
 };
 
-struct JudgeWalls {
-    std::vector<Rule> system;
-    std::vector<Rule> user;
-    std::vector<Rule> agent;
-    bool unix_sockets = false;
-};
-
 class SandboxError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -74,14 +67,11 @@ class WallPolicy {
                                                 const std::filesystem::path& copies_read = {}) const;
     [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp, const std::filesystem::path& copies,
                                   const std::filesystem::path& copies_read = {}) const;
-    [[nodiscard]] JudgeWalls judge_walls(const std::filesystem::path& tmp) const;
     [[nodiscard]] std::vector<Rule> confined_rules() const;
-    [[nodiscard]] std::string unwritable_path() const;
 
   private:
     [[nodiscard]] std::vector<std::filesystem::path> writable_roots() const;
     [[nodiscard]] std::vector<Rule> user_rules() const;
-    [[nodiscard]] std::vector<Rule> settled_user_rules() const;
     [[nodiscard]] std::vector<Rule> agent_rules(const std::filesystem::path& tmp) const;
 
     std::filesystem::path project_;

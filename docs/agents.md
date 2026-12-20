@@ -25,7 +25,7 @@ conversation, which the lead's process keeps. The lead's own conversation holds 
 the agents' steps, which is what keeps a long job inside its context.
 
 - **The model.** Agents run on `M.agent_model`, which is the lead's own model unless a project names another, or
-  a workflow does: under `--rpi` they run on `gemini-4-helium`. Every model is asked through the session's
+  a workflow does: under `--workflow rpi` they run on `gemini-4-helium`. Every model is asked through the session's
   endpoint with its key. Their tokens are counted with the session's, on the line of their model.
 - **The prompt.** An agent gets the session's system prompt and `M.agent_prompt` after it: that it is one of
   several, to change only what its task gives it, to leave git's index and branches alone, to check its own work
@@ -72,11 +72,8 @@ the agents' steps, which is what keeps a long job inside its context.
   `write` and `edit`, up to `M.agent_wrote_listed` (20), and, when the project has `.hx/`, the file its whole
   conversation is saved in. The lead reads that file when a report leaves out what it needs, rather than
   sending the agent back to say it again.
-- **What an agent lacks.** It has no `agents` function, so agents do not multiply, and no `submit` under
-  `--judge`: the lead submits, and only while no agent is at work, so that their edits and CPU use stay out of
-  the measure; while a verdict is owed, `agents` starts no task. When the judge has CPUs of its own (`cpus` in
-  its kit), only agents in the project hold up a submission, and agents start while a verdict is owed. Its words go to stderr as progress lines headed by its name, `[parser] bash make
-  test-parse`, and only the lead's words are the answer on stdout.
+- **Delegation and output.** Only the lead has `agent`, `wait` and `agents`. Each worker writes progress
+  to stderr with its name, as in `[parser] bash make test-parse`. The lead writes the answer to stdout.
 - **Stopping.** `agents({ { name = "parser", stop = true } })` stops one agent's run (`host.stop`): what it
   started is killed, its report says it was stopped, and it has the conversation it had before that task. One
   that was still waiting for a place is taken off the list. Ctrl-C reaches the agents as it reaches hx, and each ends its run; an agent stopped that way keeps
@@ -84,11 +81,47 @@ the agents' steps, which is what keeps a long job inside its context.
   started. A lead that answers while agents are at work would end them that way, so that reply is withheld and it is
   told once; its next answer stands.
 
+## Request handles
+
+For independent follow-ups, send work and choose what to wait for. In a project loop the same
+functions are `M.agent` and `M.wait`. Keep handles in globals to use them in a later tool call.
+
+```lua
+parser = agent("parser")
+a = parser:send("Update parse_line in src/parse.c and check it with make test-parse.")
+b = agent("notes"):send("Document the new line endings in README.md.")
+return wait.any({ a, b })
+```
+
+```lua
+return wait.all({ a, b })
+```
+
+- `agent(name, options?)` names a conversation. Set `copy`, `model` (a full model ID) or `effort` on
+  first use. The same options work in a task passed to `agents`. Reusing a name with conflicting
+  options fails. A worker takes one request at a time.
+- `worker:send(task)` starts work or queues it in order of submission. Its handle has `name` and a
+  session-local `id`. The scheduler services the queue when sending or waiting. While the lead is
+  asking the model, running workers continue and queued workers wait for the next scheduling call.
+- `r:wait(seconds?)` waits for one result. `wait.any(requests, seconds?)` returns a ready result,
+  preferring input order if several are ready. `wait.all(requests, seconds?)` returns a list in input
+  order. Waits default to `M.agent_wait`, return `nil` on timeout and accept zero to poll. They leave
+  results available through the same handles, even after further work on the same conversation.
+- A result has `id`, `name`, `kind` (`completed`, `failed` or `cancelled`) and a printable `report`.
+  `text` holds the worker's answer, `error` a failure reason and `patch` a patch path when available.
+  A completed turn still needs verification by the lead.
+- `r:cancel()` returns true if it removed a queued request or signalled a running child. Wait for the
+  result before reusing the worker. A child that finished before the signal took effect keeps its result.
+- `agents()` collects outstanding work as text. For repeatable results, keep the handles. When using
+  raw `host.spawn` alongside agents, pass a set of your own child IDs to `host.wait`.
+- Handles survive conversation compaction in the same process. A new session, including `--resume`,
+  starts with no workers. A permission restart names interrupted requests in the conversation.
+  Inspect partial writes before resending work.
+
 ## The rpi workflow
 
-`hx --rpi TASK` runs the task by **rpi**: research, plan, implement. The lead is Gemini 4 Carbon, unless `--model`
-names another, and its agents are Helium's (`M.workflow_agents.rpi`), as Google's guidance for Carbon has it: the
-expensive model reads, decides and judges, and the cheap ones type.
+`hx --workflow rpi TASK` selects research, plan and implementation. Its `init.luau` selects Carbon as
+the lead default and Helium for workers. A project can override the worker model with `M.agent_model`.
 
 1. **Research.** The lead reads the code the task touches, and runs the project's build and tests once to know
    where it starts. It changes nothing.
@@ -100,13 +133,5 @@ expensive model reads, decides and judges, and the cheap ones type.
 4. **Verify.** It reads the whole diff against the plan and runs the whole build and tests itself. What fails
    goes back to the agent that wrote it, under its name, with the failing output; then it verifies again.
 
-The procedure is a skill, `rpi`, built into hx (`lua/skills/rpi/SKILL.md`). `--rpi` puts its text into the lead's
-system prompt, so it holds for every message of the session, is cached with the prompt and outlasts a compaction;
-the agents' prompt does not carry it. Without the flag the skill is listed like any other, and a session on any
-model follows it when asked: `hx "use the rpi skill to ..."`. A project's own `.hx/skills/rpi/SKILL.md` takes its
-place in both cases, so a project can say how its own work is to be split and checked.
-
-`--rpi` is one case of a **workflow**: a skill that leads the whole session rather than one the model picks.
-`M.workflow` names it (`host.workflow`, which is `"rpi"` with the flag), and a project's `.hx/loop.luau` can set
-it to any skill, to start every session there under that skill. A workflow whose skill is missing stops hx
-rather than running without it.
+The [skill](../lua/skills/rpi/SKILL.md) gives the lead this procedure. The runtime tracks requests
+and results. It has no fixed phases. See [Skills](skills.md) to write another workflow or override one.

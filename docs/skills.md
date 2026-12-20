@@ -31,23 +31,48 @@ from its code:
 Scripts in a skill run through `bash`, inside the wall like any other command. A skill in the project can be
 written by the model, and a skill in a repository you cloned is text from whoever wrote it, like its README.
 
-## Built in: hx and rpi
+## Built-in skills
 
-Two skills come with hx, and every session's prompt lists them, marked `(built in)`. Built-in skills come after
-every skill directory, so a project's own skill of the same name takes the place of one. Having no directory, a
-built-in skill is one text with no files beside it.
+The built-in skills are `hx`, `rpi` and `review`. A project skill of the same name replaces the entire
+built-in skill, including its initializer. The build embeds `lua/skills/NAME/SKILL.md` and its optional
+`init.luau`. See [Agents](agents.md) for the RPI workflow.
 
-`rpi` is the workflow `hx --rpi` leads by (see [Agents](agents.md)). Its text is `lua/skills/rpi/SKILL.md`, and every
-`lua/skills/NAME/SKILL.md` is built in under its name: that directory is for skills meant for the model hx runs
-and for nobody else.
+## Workflows
 
-`hx` is on using and extending hx itself: starting it from a shell, scripts with `--run`, the judge, agents and
+`hx --workflow NAME TASK` selects a skill for the lead. A project can also set `M.workflow` in its loop.
+The selected skill's instructions stay in the lead prompt across compaction. Reading a skill with
+`skill(NAME)` only returns text. Only the selected workflow runs code.
+
+An optional `init.luau` in the selected directory returns a function of the loop table. It runs once
+per lead process after the project overlay loads and before prompts and conversations are built.
+A missing or ambiguous skill, a broken initializer or an initialization error stops startup.
+
+```lua
+return function(M)
+    M.default_model = M.default_model or "gemini-4-carbon"
+    M.agent_model = M.agent_model or "gemini-4-helium"
+    M.before_finish = M.checks(M.before_finish, function()
+        local result = host.sh("make check", { timeout = 60 })
+        if result.code ~= 0 then
+            return "Check failed. Review the output and fix the failure.\n" .. result.out
+        end
+        return nil
+    end)
+end
+```
+
+A model selected on the command line or in config takes precedence over `M.default_model`. The
+initializer has the same access as the project loop. Its checks run inside the project's wall.
+A permission restart loads the workflow again. Keep durable evidence in files when needed.
+
+## The hx skill
+
+`hx` is on using and extending hx itself: starting it from a shell, scripts with `--run`, agents and
 the rpi workflow, and what to make for which need, from an extension or a skill to a function or a sub-agent in
 `.hx/loop.luau` to a change in hx's source. The prompt's paragraph on extending hx points to it, because a model
 that is not pointed there takes that paragraph for all there is to know and loads nothing.
 
-Its text is `.claude/skills/hx/SKILL.md` in this repository, compiled into the binary. Claude Code looks there
-too, so when it works on hx it follows the same file. To give the skill to Claude Code everywhere, so that it can
+Its text is `.agents/skills/hx/SKILL.md` in this repository, compiled into the binary. To give the skill to Claude Code everywhere, so that it can
 hand a task to hx or write an extension for it in any project, write it out of the binary, from any project
 directory:
 

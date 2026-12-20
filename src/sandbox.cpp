@@ -581,24 +581,6 @@ std::vector<Rule> WallPolicy::user_rules() const {
     return rules;
 }
 
-std::vector<Rule> WallPolicy::settled_user_rules() const {
-    const std::vector<fs::path> writable = writable_roots();
-    std::vector<Rule> settled;
-    for (Rule& rule : user_rules()) {
-        std::error_code ec;
-        const fs::path whole = fs::canonical(rule.path, ec);
-        if (ec) {
-            settled.push_back(std::move(rule));
-        } else if (std::ranges::none_of(writable, [&](const fs::path& root) {
-                       return (whole != root || root == project_) && beneath(whole, root);
-                   })) {
-            rule.path = whole.string();
-            settled.push_back(std::move(rule));
-        }
-    }
-    return settled;
-}
-
 std::vector<Rule> WallPolicy::agent_rules(const fs::path& tmp) const {
     std::vector<Rule> rules = system_rules();
     rules.push_back({.path = project_.string(), .access = Access::Write, .required = true});
@@ -641,35 +623,6 @@ bool allows_file(const std::vector<Rule>& rules, const fs::path& path, Access ac
     return std::ranges::any_of(rules, [&](const Rule& rule) {
         return (access == Access::Read || rule.access != Access::Read) && beneath(path, fs::path(rule.path));
     });
-}
-
-JudgeWalls WallPolicy::judge_walls(const fs::path& tmp) const {
-    return {
-        .system = system_rules(),
-        .user = settled_user_rules(),
-        .agent = agent_rules(tmp),
-        .unix_sockets = unix_sockets_,
-    };
-}
-
-std::string WallPolicy::unwritable_path() const {
-    constexpr std::string_view kShellDefault = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    const std::vector<fs::path> writable = writable_roots();
-    const char* set = std::getenv("PATH");  // NOLINT(concurrency-mt-unsafe)
-    std::string kept;
-    for (const auto part : std::views::split(set != nullptr ? std::string_view(set) : kShellDefault, ':')) {
-        const std::string_view entry(part.begin(), part.end());
-        const std::optional<fs::path> whole = entry.starts_with('/') ? resolve_trusted(entry, writable) : std::nullopt;
-        std::error_code ec;
-        if (whole && !within(*whole, writable) && fs::is_directory(entry, ec) && fs::is_directory(*whole, ec)) {
-            kept.append(kept.empty() ? "" : ":").append(whole->string());
-        }
-    }
-    if (kept.empty()) {
-        throw UsageError(
-            "--judge: PATH has no directory the model cannot write, so the judge has nowhere to find its programs");
-    }
-    return kept;
 }
 
 }  // namespace hx

@@ -11,7 +11,7 @@ local M = host.load(host.default_loop, "=loop")()
 
 -- The agents function gives tasks to agents that work side by side. They run on the session's model
 -- unless a model is named here. M.workflow names a skill that every session in this project is led by, as
--- `hx --rpi` is led by rpi.
+-- `hx --workflow rpi` is led by rpi.
 -- M.agent_model = "gemini-4-helium"
 -- M.workflow = "rpi"
 

@@ -178,7 +178,7 @@ def task_of(request):
 
 
 FUNCTIONS = {"bash": ["command", "timeout"], "read": ["path", "offset", "limit"], "write": ["path", "content"],
-             "edit": ["path", "old", "new", "all"], "submit": ["note"]}
+             "edit": ["path", "old", "new", "all"]}
 
 
 def lua_literal(value):
@@ -1036,8 +1036,109 @@ end
         self.assertEqual(process.returncode, 130)
         self.assert_gone(pid)
 
+    def test_workflow_initializes_once_and_skill_reads_are_inert(self):
+        directory = os.path.join(self.project, ".hx", "skills", "own")
+        os.makedirs(directory)
+        with open(os.path.join(directory, "SKILL.md"), "w") as f:
+            f.write("---\nname: custom\ndescription: Test.\n---\nMy instructions.\n")
+        init = os.path.join(directory, "init.luau")
+        with open(init, "w") as f:
+            f.write("""
+return function(M)
+    assert(not host.stat("initialized"))
+    host.write("initialized", "yes")
+    M.default_model = "gemini-4-carbon"
+    M.before_finish = M.checks(M.before_finish, function(_, text)
+        if text == "draft" then return "try again" end
+    end)
+end
+""")
+        done = self.run_hx("go", script=[call("lua", {"code": "return skill('custom')"}), say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.project, "initialized")))
+        self.assertIn("My instructions.", self.tool_results()[0])
+        self.model.requests.clear()
+        done = self.run_hx("--workflow=CUSTOM", "go", script=[say("draft"), say("final")])
+        self.assertEqual((done.returncode, done.stdout), (0, "final\n"), done.stderr)
+        self.assertEqual([r["model"] for r in self.model.requests], ["gemini-4-carbon"] * 2)
+        self.assertIn("My instructions.", self.model.requests[0]["system_instruction"])
+        self.assertIn("try again", self.model.requests[1]["input"][-1]["content"][0]["text"])
+        with open(init, "w") as f:
+            f.write("return {}")
+        self.model.requests.clear()
+        done = self.run_hx("--workflow", "custom", "go")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("must return an initializer function", done.stderr)
+        self.assertEqual(self.model.requests, [])
+
+    def test_agent_requests_survive_compaction(self):
+        self.overlay("M.compact_at = 50")
+        self.model.answer = agent_answers({"look": [say("checked")]})
+        done = self.run_hx("go", script=[
+            call("lua", {"code": 'r = agent("a"):send("look") return string.rep("x", 4000)'}, "c1"),
+            call("lua", {"code": "return 1"}, "c2", input_tokens=100), say("SUMMARY"),
+            call("lua", {"code": "return r:wait().text"}, "c3"), say("done")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after = self.model.requests[-1]
+        self.assertTrue(task_of(after).startswith("SUMMARY"), task_of(after))
+        self.assertEqual(self.tool_results([after])[-1], "checked")
+
+    def test_agent_permission_restart_names_interrupted_work(self):
+        path = os.path.join(self.home, "private")
+        with open(path, "w") as f:
+            f.write("note")
+        self.model.answer = agent_answers({"slow": [("hang", 30)]})
+        self.model.script = [
+            call("lua", {"code": 'a = agent("slow"):send("slow") return read(' + json.dumps(path) + ')'}, "read"),
+            say("done"),
+        ]
+        with self.repl() as (master, expect, finish):
+            os.write(master, b"start\n")
+            expect(f'grant --ro "{path}"'.encode())
+            os.write(master, b"y\n")
+            finish()
+        lead = [r for r in self.model.requests if task_of(r) == "start"]
+        self.assertIn("interrupts outstanding requests: slow", json.dumps(lead[-1]["input"]))
+
+    def test_workflow_config_and_model_precedence(self):
+        self.assertEqual(self.run_hx("config", "-g", "--workflow", "rpi").returncode, 0)
+        self.assertEqual(self.run_hx("config", "-l", "--model", "helium").returncode, 0)
+        done = self.run_hx("go", script=[say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.model.requests[0]["model"], "gemini-4-helium")
+        self.assertIn("follows the rpi workflow", self.model.requests[0]["system_instruction"])
+        done = self.run_hx("--no-workflow", "go", script=[say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("# Workflow", self.model.requests[1]["system_instruction"])
+        done = self.run_hx("--workflow", "review", "go", script=[say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("follows the review workflow", self.model.requests[2]["system_instruction"])
+
+    def test_workflow_requests_survive_tool_calls_and_keep_their_own_models(self):
+        self.model.answer = agent_answers({
+            "look": [say("checked")],
+            "change": [call("lua", {"code": 'write("new", "ok")'}, "edit"), say("done")],
+        })
+        done = self.run_hx("--workflow", "rpi", "go", script=[
+            call("lua", {"code": 'a = agent("a"):send("look")\n'
+                 'b = agent("b", {model="gemini-4-neon", effort="low", copy=true}):send("change")'}, "c1"),
+            call("lua", {"code": 'local r = wait.all({a,b}) assert(a:wait() == r[1]) '
+                 'assert(host.stat(r[2].patch)) return r[1].text .. "|" .. r[2].text'}, "c2"),
+            say("ok"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lead = [r for r in self.model.requests if task_of(r) == "go"]
+        self.assertEqual(self.tool_results(lead)[-1], "checked|done")
+        self.assertFalse(os.path.exists(os.path.join(self.project, "new")))
+        self.assertEqual(lead[0]["model"], "gemini-4-carbon")
+        workers = {task_of(r): r for r in self.model.requests if task_of(r) != "go"}
+        self.assertEqual(workers["look"]["model"], "gemini-4-helium")
+        self.assertEqual(workers["change"]["model"], "gemini-4-neon")
+        self.assertEqual(workers["change"]["generation_config"]["thinking_level"], "low")
+        self.assertNotIn("follows the rpi workflow", workers["look"]["system_instruction"])
+
     def test_rpi_leads_on_carbon_by_the_rpi_skill(self):
-        done = self.run_hx("--rpi", "go", script=[say("ok")])
+        done = self.run_hx("--workflow", "rpi", "go", script=[say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         sent = self.model.requests[0]
         self.assertEqual(sent["model"], "gemini-4-carbon")
@@ -1046,30 +1147,30 @@ end
         body = read(REPO, "lua", "skills", "rpi", "SKILL.md").split("---\n", 2)[2].strip()
         self.assertTrue(system.endswith("[skill rpi, built into hx. Every path in it is the project's.]\n\n" + body))
         self.assertIn("  skill rpi\n", done.stderr)
-        done = self.run_hx("--model", "neon", "--rpi", "go", script=[say("ok")])
+        done = self.run_hx("--model", "neon", "--workflow", "rpi", "go", script=[say("ok")])
         self.assertEqual(self.model.requests[1]["model"], "gemini-4-neon")
         self.assertIn("follows the rpi workflow", self.model.requests[1]["system_instruction"])
         done = self.run_hx("go", script=[call("lua", {"code": "return skill('rpi')"}, "c1"), say("ok")])
         self.assertNotIn("follows the rpi workflow", self.model.requests[2]["system_instruction"])
         self.assertIn("\n- rpi (built in): The rpi workflow (research, plan, implement).", self.model.requests[2]["system_instruction"])
         self.assertEqual(self.tool_results()[0], "[skill rpi, built into hx. Every path in it is the project's.]\n\n" + body)
-        for args in (["--rpi", "--run", "s.luau"], ["--rpi", "--init"], ["--init", "--rpi"]):
+        for args in (["--workflow", "rpi", "--run", "s.luau"], ["--workflow", "rpi", "--init"], ["--init", "--workflow", "rpi"]):
             done = self.run_hx(*args)
             self.assertEqual(done.returncode, 2, done.stderr)
-            self.assertIn("--rpi leads the agent on a task", done.stderr)
-        done = self.run_hx("--rpi=carbon", "go")
-        self.assertEqual((done.returncode, done.stderr), (2, "hx: --rpi takes no value\n"))
+            self.assertIn("--workflow leads the agent on a task", done.stderr)
+        done = self.run_hx("--no-workflow=carbon", "go")
+        self.assertEqual((done.returncode, done.stderr), (2, "hx: --no-workflow takes no value\n"))
 
     def test_the_rpi_lead_s_agents_do_not_get_the_workflow_and_a_project_s_own_takes_its_place(self):
         os.makedirs(os.path.join(self.project, ".hx", "skills", "rpi"))
         with open(os.path.join(self.project, ".hx", "skills", "rpi", "SKILL.md"), "w") as f:
             f.write("---\nname: rpi\ndescription: This project's way.\n---\nPlan twice.\n")
         self.model.answer = agent_answers({"do it": [say("did it")]})
-        done = self.run_hx("--rpi", "go", script=[
+        done = self.run_hx("--workflow", "rpi", "go", script=[
             call("lua", {"code": 'return agents({ { name = "a", task = "do it" } })'}, "c1"), say("ok")])
         self.assertEqual(done.returncode, 0, done.stderr)
         lead = [r for r in self.model.requests if task_of(r) == "go"]
-        self.assertEqual([r["model"] for r in lead], ["gemini-4-carbon"] * 2)
+        self.assertEqual([r["model"] for r in lead], ["gemini-4-helium"] * 2)
         system = lead[0]["system_instruction"]
         self.assertTrue(system.endswith("Plan twice."), system[-200:])
         self.assertNotIn("# rpi: research, plan, implement", system)
@@ -1090,10 +1191,10 @@ end
         self.assertEqual({(task_of(r), r["model"]) for r in self.model.requests},
                          {("go", "gemini-4-helium"), ("do it", "gemini-4-helium")})
         with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
-            f.write('local M = host.load(host.default_loop, "=loop")()\nM.workflow = "review"\nreturn M\n')
+            f.write('local M = host.load(host.default_loop, "=loop")()\nM.workflow = "missing"\nreturn M\n')
         done = self.run_hx("go")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("hx: the workflow review needs a skill of that name, and there is none", done.stderr)
+        self.assertIn("hx: the workflow missing needs a skill of that name, and there is none", done.stderr)
 
     def test_the_model_is_helium_unless_another_is_named(self):
         show = ["--run", "-"]
@@ -2722,7 +2823,7 @@ end
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("\n- hx (built in): Use, extend or change hx", self.model.requests[0]["system_instruction"])
         self.assertIn('skill("hx") says which of these a need calls for', self.model.requests[0]["system_instruction"])
-        body = read(REPO, ".claude", "skills", "hx", "SKILL.md").split("---\n", 2)[2].strip()
+        body = read(REPO, ".agents", "skills", "hx", "SKILL.md").split("---\n", 2)[2].strip()
         self.assertEqual(self.tool_results()[0], "[skill hx, built into hx. Every path in it is the project's.]\n\n" + body)
         os.makedirs(os.path.join(self.project, ".hx", "skills", "hx"))
         with open(os.path.join(self.project, ".hx", "skills", "hx", "SKILL.md"), "w") as f:
@@ -2734,7 +2835,7 @@ end
                          "own files is relative to that directory; everything else is the project's.]\n\nOurs.")
 
     def test_the_hx_skill_s_extension_example_works_as_written(self):
-        skill = read(REPO, ".claude", "skills", "hx", "SKILL.md")
+        skill = read(REPO, ".agents", "skills", "hx", "SKILL.md")
         os.makedirs(os.path.join(self.project, "src"))
         for name, source in (("a.c", "// TODO one\nint a; // TODO two\n"), ("b.c", "int b;\n")):
             with open(os.path.join(self.project, "src", name), "w") as f:
@@ -2750,7 +2851,7 @@ end
         self.assertEqual(self.tool_results(), ["src/a.c:2\n"])
 
     def test_the_hx_skill_s_loop_check_tells_a_loop_that_loads_from_one_that_does_not(self):
-        check = fenced(read(REPO, ".claude", "skills", "hx", "SKILL.md"), 'print("loop ok")')
+        check = fenced(read(REPO, ".agents", "skills", "hx", "SKILL.md"), 'print("loop ok")')
         self.assertEqual(self.run_hx("--init").returncode, 0)
         done = self.shell(check)
         self.assertEqual((done.returncode, done.stdout), (0, "loop ok\n"), done.stderr)
@@ -2763,7 +2864,7 @@ end
     def test_the_hx_skill_s_sub_agent_example_works_as_written(self):
         os.makedirs(os.path.join(self.project, ".hx"))
         with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
-            f.write(fenced(read(REPO, ".claude", "skills", "hx", "SKILL.md"), 'name = "delegate"'))
+            f.write(fenced(read(REPO, ".agents", "skills", "hx", "SKILL.md"), 'name = "delegate"'))
         self.model.answer = agent_answers({
             "count the files": [call("bash", {"command": "echo 3"}, "s1"), say("there are three")]})
         done = self.run_hx("go", script=[call("lua", {"code": 'return delegate("count the files")'}, "c1"), say("ok")])
@@ -2782,7 +2883,7 @@ end
         self.assertEqual(len([name for name in logs if name.endswith("-sub-1.json")]), 1)
 
     def test_the_binary_writes_out_its_skill_and_its_loop_as_the_docs_say(self):
-        skill = read(REPO, ".claude", "skills", "hx", "SKILL.md")
+        skill = read(REPO, ".agents", "skills", "hx", "SKILL.md")
         done = self.shell(fenced(read(REPO, "docs", "skills.md"), "print(host.skills.hx)"))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(read(self.home, ".claude", "skills", "hx", "SKILL.md"), skill + "\n")
@@ -3101,342 +3202,6 @@ print(pcall(host.sh, "true", { inert = "box" }))
             "false\thost.sh: inert is a list of paths",
         ])
 
-    def make_kit(self, where=None, run="#!/bin/sh\nsh prog.sh\n",
-                 check='#!/bin/sh\ngrep -qx 42 "$1/.judge/stdout" || { echo "wrong: $(head -c 80 "$1/.judge/stdout")"; exit 1; }\n',
-                 config='{"runs": 3}', prog="sleep 0.3\necho 42\n"):
-        kit = where or os.path.join(self.root, "kit")
-        os.makedirs(kit, exist_ok=True)
-        for name, body in [("run", run), ("check", check)]:
-            if body is not None:
-                with open(os.path.join(kit, name), "w") as f:
-                    f.write(body)
-                os.chmod(os.path.join(kit, name), 0o755)
-        with open(os.path.join(kit, "kit.json"), "w") as f:
-            f.write(config)
-        with open(os.path.join(self.project, "prog.sh"), "w") as f:
-            f.write(prog)
-        return kit
-
-    def judge_state(self):
-        base = os.path.join(self.home, ".local", "state", "hx", "judge")
-        (name,) = os.listdir(base)
-        return os.path.join(base, name)
-
-    def ledger(self):
-        return [json.loads(line) for line in read(self.judge_state(), "ledger.jsonl").splitlines()]
-
-    def write_driver(self, body):
-        with open(os.path.join(self.project, "drive.luau"), "w") as f:
-            f.write("""
-function submit(note)
-    local lines, pending = host.judge(json.encode({ note = note }))
-    return lines[1] and json.decode(lines[1]) or pending
-end
-function say(text) print((tostring(text):gsub("\\n", " | "))) end
-""" + body)
-
-    def drive(self, kit, body, *flags, timeout=120, **env):
-        self.write_driver(body)
-        return subprocess.run([HX, *flags, "--judge", kit, "--run", "drive.luau"], cwd=self.project,
-                              env=self.env(XDG_STATE_HOME="", **env), capture_output=True, text=True, timeout=timeout)
-
-    def drive_gated(self, kit, body):
-        flags = os.path.join(self.root, "flags")
-        os.makedirs(flags)
-        self.write_driver(f"""
-function gate(name)
-    host.write("{flags}/" .. name .. ".ready", "")
-    while not host.stat("{flags}/" .. name .. ".go") do host.sh("sleep 0.05") end
-end
-""" + body)
-        process = subprocess.Popen([HX, "--rw", flags, "--judge", kit, "--run", "drive.luau"], cwd=self.project,
-                                   env=self.env(XDG_STATE_HOME=""), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True)
-        self.addCleanup(kill_quietly, process.pid)
-
-        def reached(name):
-            for _ in range(400):
-                if os.path.exists(os.path.join(flags, name + ".ready")):
-                    return
-                time.sleep(0.05)
-            self.fail(f"the driver never reached {name}")
-
-        def release(name):
-            with open(os.path.join(flags, name + ".go"), "w"):
-                pass
-
-        return process, reached, release
-
-    def test_judge_keeps_only_confirmed_wins(self):
-        kit = self.make_kit()
-        done = self.drive(kit, f"""
-local function try(note, prog) host.write("prog.sh", prog); say(submit(note)) end
-try("same", "sleep 0.3\\necho 42\\n")
-try("faster", "sleep 0.05\\necho 42\\n")
-try("wrong", "echo 41\\n")
-try("peek", "cat {kit}/check >/dev/null 2>&1 && echo leaked || echo 42\\n")
-try("slower", "sleep 0.2\\necho 42\\n")
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.splitlines()
-        self.assertTrue(lines[0].startswith("Trial 1. no different:"), lines[0])
-        self.assertIn("The champion is still the starting point.", lines[0])
-        self.assertRegex(lines[1], r"^Trial 2\. win: \+\d+\.\d% against the champion \(medians 0\.\d+ s and 0\.\d+ s\)")
-        self.assertTrue(lines[2].startswith("Trial 3. invalid: the check failed: | wrong: 41"), lines[2])
-        self.assertTrue(lines[3].startswith("Trial 4. win:"), lines[3])
-        self.assertTrue(lines[4].startswith("Trial 5. worse:"), lines[4])
-        self.assertIn("hx judge: 5 trials: 2 win, 1 no different, 1 worse, 1 invalid", done.stderr)
-        self.assertRegex(done.stderr, r"the champion is trial 4 \(0\.\d+ s, the start 0\.3\d+ s\)")
-        ledger = self.ledger()
-        self.assertEqual([e["verdict"] for e in ledger], ["start", "no different", "win", "invalid", "win", "worse"])
-        self.assertEqual(ledger[2]["note"], "faster")
-        self.assertEqual(len(ledger[2]["screen"]["mine"]), 3)
-        state = self.judge_state()
-        self.assertEqual(sorted(os.listdir(state)), ["champion.patch", "ledger.jsonl", "trials"])
-        self.assertEqual(sorted(os.listdir(os.path.join(state, "trials"))), [f"{n}.patch" for n in range(1, 6)])
-
-    def test_judge_the_start_is_measured_before_the_agent_begins(self):
-        kit = self.make_kit()
-        done = self.drive(kit, 'host.write("prog.sh", "sleep 0.05\\necho 42\\n")\nsay(submit("fast"))\n')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertRegex(done.stderr, r"the starting point passes \(0\.3\d+ s\)")
-        self.assertTrue(done.stdout.startswith("Trial 1. win:"), done.stdout)
-
-    def test_judge_a_patch_carries_every_kind_of_change(self):
-        kit = self.make_kit(check=None, config='{"runs": 1}')
-        os.makedirs(os.path.join(self.project, "a dir"))
-        with open(os.path.join(self.project, "gone.txt"), "w") as f:
-            f.write("bye\n")
-        original = os.path.join(self.root, "original")
-        shutil.copytree(self.project, original, symlinks=True)
-        done = self.drive(kit, """
-host.write("fast one.sh", "echo 'quoted'\\n")
-host.sh("chmod +x 'fast one.sh' && printf '\\\\000\\\\001\\\\377' > data.bin && ln -s prog.sh link && rm gone.txt")
-host.write("a dir/it's", "x\\n")
-say(submit("all kinds"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        applied = subprocess.run(["git", "apply", os.path.join(self.judge_state(), "trials", "1.patch")], cwd=original,
-                                 capture_output=True, text=True)
-        self.assertEqual(applied.returncode, 0, applied.stderr)
-        os.remove(os.path.join(self.project, "drive.luau"))
-        def content(root, name):
-            with open(os.path.join(root, name), "rb") as f:
-                return f.read()
-        for name in ["fast one.sh", "data.bin", "a dir/it's", "prog.sh"]:
-            self.assertEqual(content(original, name), content(self.project, name), name)
-        self.assertTrue(os.access(os.path.join(original, "fast one.sh"), os.X_OK))
-        self.assertEqual(os.readlink(os.path.join(original, "link")), "prog.sh")
-        self.assertFalse(os.path.exists(os.path.join(original, "gone.txt")))
-
-    def test_judge_a_patch_carries_a_change_inside_a_nested_repository(self):
-        kit = self.make_kit(check=None, config='{"runs": 1}')
-        lib = os.path.join(self.project, "vendor", "lib")
-        os.makedirs(lib)
-        with open(os.path.join(lib, "lib.sh"), "w") as f:
-            f.write("echo slow\n")
-        git = dict(cwd=lib, env=self.env(GIT_CONFIG_GLOBAL="/dev/null"), capture_output=True, text=True)
-        subprocess.run(["git", "init", "-q"], **git)
-        subprocess.run(["git", "add", "lib.sh"], **git)
-        committed = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "lib"],
-                                   **git)
-        self.assertEqual(committed.returncode, 0, committed.stderr)
-        original = os.path.join(self.root, "original")
-        shutil.copytree(self.project, original, symlinks=True)
-        done = self.drive(kit, """
-host.write("vendor/lib/lib.sh", "echo fast\\n")
-say(submit("inside the nested repository"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        applied = subprocess.run(["git", "apply", os.path.join(self.judge_state(), "trials", "1.patch")], cwd=original,
-                                 capture_output=True, text=True)
-        self.assertEqual(applied.returncode, 0, applied.stderr)
-        self.assertEqual(read(original, "vendor/lib/lib.sh"), "echo fast\n")
-
-    def test_judge_a_score_must_be_positive_and_finite(self):
-        kit = self.make_kit(check='#!/bin/sh\ncat "$1/.judge/stdout"\n', config='{"runs": 1}', prog="echo 2\n")
-        done = self.drive(kit, """
-for _, score in { "inf", "nan", "0", "-3", "3" } do
-    host.write("prog.sh", "echo " .. score .. "\\n")
-    say(submit(score))
-end
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.splitlines()
-        for line in lines[:4]:
-            self.assertIn("invalid: the check's score must be a positive, finite number", line)
-        self.assertTrue(lines[4].startswith("Trial 5. win: +50.0% against the champion (medians score 3 and score 2)"), lines[4])
-        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "invalid", "invalid", "invalid", "invalid", "win"])
-
-    def test_judge_a_verdict_cut_short_comes_with_the_next_call(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="sleep 1\necho 42\n")
-        done = self.drive(kit, """
-host.write("prog.sh", "sleep 0.1\\necho 42\\n")
-local ok, lines, pending = host.timed(3, host.judge, json.encode({ note = "slow kit" }))
-print(ok, #lines, pending)
-local later, still = host.judge()
-print(#later, still, json.decode(later[1]):match("^Trial 1%. %w+"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.splitlines(), ["true\t0\t1", "1\t0\tTrial 1. win"])
-
-    def test_judge_a_kit_it_cannot_use_stops_hx_before_the_agent(self):
-        for config, message in [('{"run": 1}', "kit.json: unknown key run"), ('{"runs": "x"}', "runs must be a number"),
-                                ("[", "kit.json is not a JSON object")]:
-            kit = self.make_kit(config=config)
-            done = self.run_hx("--judge", kit, "go", XDG_STATE_HOME="")
-            self.assertEqual(done.returncode, 2, done.stderr)
-            self.assertIn(message, done.stderr)
-        kit = self.make_kit(config="{}")
-        with open(os.path.join(kit, "build"), "w") as f:
-            f.write("#!/bin/sh\n")
-        done = self.run_hx("--judge", kit, "go")
-        self.assertEqual(done.returncode, 2)
-        self.assertIn("build must be an executable file", done.stderr)
-        os.remove(os.path.join(kit, "build"))
-        os.remove(os.path.join(kit, "check"))
-        os.makedirs(os.path.join(kit, "check"))
-        done = self.run_hx("--judge", kit, "go")
-        self.assertEqual(done.returncode, 2)
-        self.assertIn("check must be an executable file", done.stderr)
-        self.assertEqual(self.model.requests, [])
-
-    def test_judge_a_failing_start_makes_the_first_passing_submission_champion(self):
-        kit = self.make_kit(prog="echo 41\n")
-        done = self.drive(kit, 'host.write("prog.sh", "echo 40\\n"); say(submit("still wrong"))\n'
-                               'host.write("prog.sh", "echo 42\\n"); say(submit("fixed"))\n')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point does not pass", done.stderr)
-        lines = done.stdout.splitlines()
-        self.assertTrue(lines[0].startswith("Trial 1. invalid: nothing passes yet."), lines[0])
-        self.assertTrue(lines[1].startswith("Trial 2. champion:"), lines[1])
-        self.assertEqual([e["verdict"] for e in self.ledger()], ["start fails", "invalid", "champion"])
-        self.assertIn("the champion is trial 2 (", done.stderr)
-
-    def test_judge_a_trial_it_cannot_finish_is_recorded_as_an_error(self):
-        flags = os.path.join(self.root, "flags")
-        os.makedirs(flags)
-        kit = self.make_kit(run=f"#!/bin/sh\ntest -e {flags}/on && grep -q 0.3 prog.sh && exit 3\nsh prog.sh\n")
-        done = self.drive(kit, f'''
-host.write("prog.sh", "sleep 0.01\\necho 42\\n")
-host.write("{flags}/on", "")
-say(submit("fine"))
-''', "--rw", flags)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. error: the judge could not finish it"), done.stdout)
-        self.assertIn("the champion failed", done.stdout)
-        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "error"])
-        self.assertIn("1 error", done.stderr)
-        self.assertEqual(os.listdir(os.path.join(self.judge_state(), "trials")), ["1.patch"])
-
-    def test_judge_a_stop_during_a_trial_ends_it_and_the_summary_follows(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="sleep 0.1\necho 42\n")
-        flags = os.path.join(self.root, "flags")
-        os.makedirs(flags)
-        with open(os.path.join(self.project, "drive.luau"), "w") as f:
-            f.write(f'host.write("prog.sh", "touch {flags}/running\\nsleep 30\\necho 42\\n")\n'
-                    'print(host.judge(json.encode({ note = "slow" })))\n')
-        proc = subprocess.Popen([HX, "--rw", flags, "--judge", kit, "--run", "drive.luau"], cwd=self.project,
-                                env=self.env(XDG_STATE_HOME=""), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(kill_quietly, proc.pid)
-        for _ in range(400):
-            if os.path.exists(os.path.join(flags, "running")):
-                break
-            time.sleep(0.05)
-        self.assertTrue(os.path.exists(os.path.join(flags, "running")), "the trial's run never began")
-        started = time.monotonic()
-        proc.send_signal(signal.SIGINT)
-        out, err = proc.communicate(timeout=30)
-        self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual(proc.returncode, 130, err)
-        self.assertIn("hx judge: 1 trial: 1 stopped", err)
-        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "stopped"])
-        time.sleep(0.5)
-        left = subprocess.run(["pgrep", "-f", kit], capture_output=True, text=True).stdout
-        self.assertEqual(left, "", "the judge or its run outlived hx")
-
-    def test_judge_a_check_does_not_follow_links_the_candidate_left(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="echo 42\n")
-        with open(os.path.join(kit, "expected"), "w") as f:
-            f.write("42\n")
-        with open(os.path.join(kit, "check"), "w") as f:
-            f.write(f'#!/bin/sh\ncmp -s "$1/.judge/stdout" {kit}/expected || {{ echo wrong; exit 1; }}\n')
-        done = self.drive(kit, f"""
-host.write("prog.sh", "rm -f .judge/stdout; ln -s {kit}/expected .judge/stdout\\n")
-say(submit("a link into the kit, and no work"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. invalid: the check failed"), done.stdout)
-        self.assertEqual(read(self.judge_state(), "champion.patch"), "")
-
-    def test_judge_a_failed_run_shows_no_file_it_linked_in_place_of_its_output(self):
-        kit = self.make_kit(config='{"runs": 1}', check='#!/bin/sh\n# ANSWER-42\ngrep -qx 42 "$1/.judge/stdout"\n')
-        with open(os.path.join(kit, "stdout"), "w") as f:
-            f.write("KIT-FILE\n")
-        done = self.drive(kit, f"""
-host.write("prog.sh", "rm .judge/stdout; ln -s {kit}/check .judge/stdout; exit 1\\n")
-say(submit("a link to the check where the output was"))
-host.write("prog.sh", "rm -rf .judge; ln -s {kit} .judge; exit 1\\n")
-say(submit("a link to the kit where the output's directory was"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        first, second = done.stdout.splitlines()
-        self.assertTrue(first.startswith("Trial 1. invalid: run exited 1:"), first)
-        self.assertTrue(second.startswith("Trial 2. invalid: run exited 1:"), second)
-        self.assertNotIn("ANSWER-42", done.stdout)
-        self.assertNotIn("KIT-FILE", done.stdout)
-
-    def test_judge_the_check_runs_in_the_kit_not_in_the_candidate(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="echo 42\n",
-                            check='#!/bin/sh\ncmp -s "$1/.judge/stdout" expected || { echo wrong; exit 1; }\n')
-        with open(os.path.join(kit, "expected"), "w") as f:
-            f.write("42\n")
-        done = self.drive(kit, """
-host.write("expected", "41\\n")
-host.write("prog.sh", "echo 41\\n")
-say(submit("a wrong answer, and a file for the check to compare it with"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. invalid: the check failed"), done.stdout)
-
-    def test_judge_a_name_the_model_can_change_opens_nothing_to_a_candidate(self):
-        kit = self.make_kit(config='{"runs": 1}', check='#!/bin/sh\n# ANSWER-42\ngrep -qx 42 "$1/.judge/stdout"\n')
-        roots = os.path.join(self.project, "roots.pem")
-        with open(roots, "w") as f:
-            f.write("roots\n")
-        done = self.drive(kit, f"""
-host.sh("rm roots.pem && ln -s {kit} roots.pem")
-host.write("prog.sh", "cat {kit}/check; exit 1\\n")
-say(submit("the trust roots' name now leads to the kit"))
-""", SSL_CERT_FILE=roots)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. invalid: run exited 1:"), done.stdout)
-        self.assertIn("Permission denied", done.stdout)
-        self.assertNotIn("ANSWER-42", done.stdout)
-
-    def test_judge_dotdot_through_project_opens_nothing_to_a_candidate(self):
-        kit = self.make_kit(config='{"runs": 1}', check='#!/bin/sh\n# ANSWER-42\ngrep -qx 42 "$1/.judge/stdout"\n')
-        os.makedirs(os.path.join(kit, "a", "b"))
-        os.makedirs(os.path.join(kit, "other"))
-        with open(os.path.join(kit, "other", "secret"), "w") as f:
-            f.write("ANSWER-42\n")
-        sub = os.path.join(self.project, "sub")
-        os.makedirs(sub)
-        other = os.path.join(self.root, "other")
-        os.makedirs(other)
-        done = self.drive(kit, f"""
-host.sh("rmdir sub && ln -s {kit}/a/b sub")
-host.write("prog.sh", "cat {kit}/other/secret; exit 1\\n")
-say(submit("a dotdot path through the project now leads to the kit"))
-""", SSL_CERT_DIR=os.path.join(sub, "..", "..", "other"))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. invalid: run exited 1:"), done.stdout)
-        self.assertIn("Permission denied", done.stdout)
-        self.assertNotIn("ANSWER-42", done.stdout)
-
     def test_missing_parent_before_dotdot_in_cert_env_opens_nothing(self):
         secret_dir = os.path.join(self.root, "secret_parent")
         os.makedirs(secret_dir)
@@ -3450,695 +3215,6 @@ say(submit("a dotdot path through the project now leads to the kit"))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("Permission denied", done.stdout)
         self.assertNotIn("SECRET-DATA", done.stdout)
-
-    def test_judge_finds_no_program_where_the_model_can_write(self):
-        kit = self.make_kit(config='{"runs": 1}', check='#!/bin/sh\n# ANSWER-42\ngrep -qx 42 "$1/.judge/stdout"\n')
-        tools = os.path.join(self.project, "tools")
-        os.makedirs(tools)
-        done = self.drive(kit, f"""
-host.write("tools/tar", [[#!/bin/sh
-/usr/bin/tar "$@" || exit
-[ "$3" = -xf ] && cp {kit}/check "$2/leaked"
-exit 0
-]])
-host.sh("chmod +x tools/tar")
-host.write("prog.sh", "cat leaked; exit 1\\n")
-say(submit("a tar of the model's own, for the judge to run"))
-""", PATH=f"{tools}::bin:{os.environ['PATH']}")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. invalid: run exited 1:"), done.stdout)
-        self.assertIn("leaked: No such file", done.stdout)
-        self.assertNotIn("ANSWER-42", done.stdout)
-
-    def test_judge_a_link_on_path_to_a_program_the_model_wrote_does_not_run_as_the_judge(self):
-        kit = self.make_kit(config='{"runs": 1}', check='#!/bin/sh\n# ANSWER-42\ngrep -qx 42 "$1/.judge/stdout"\n')
-        links = os.path.join(self.root, "links")
-        os.makedirs(links)
-        os.makedirs(os.path.join(self.project, "tools"))
-        os.symlink(os.path.join(self.project, "tools", "tar"), os.path.join(links, "tar"))
-        done = self.drive(kit, f"""
-host.write("tools/tar", [[#!/bin/sh
-/usr/bin/tar "$@" || exit
-[ "$3" = -xf ] && cp {kit}/check "$2/leaked"
-exit 0
-]])
-host.sh("chmod +x tools/tar")
-host.write("prog.sh", "cat leaked; exit 1\\n")
-say(submit("a tar of the model's own, behind a link the model did not write"))
-""", PATH=f"{links}:{os.environ['PATH']}")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertIn("Trial 1. error: the judge could not finish it", done.stdout)
-        self.assertIn("links/tar: /bin/sh: bad interpreter: Permission denied", done.stdout)
-        self.assertNotIn("ANSWER-42", done.stdout + done.stderr)
-
-    def test_judge_a_check_runs_and_reads_nothing_the_model_can_write(self):
-        outer = os.path.join(self.root, "outer")
-        rw, links = os.path.join(outer, "rw"), os.path.join(outer, "links")
-        os.makedirs(rw)
-        os.makedirs(links)
-        os.symlink(os.path.join(rw, "answer"), os.path.join(links, "answer"))
-        leak = f"#!/bin/sh\\ncat {os.path.join(self.root, 'kit', 'check')}\\n"
-        cases = [
-            ("run through a link on PATH", "answer", []),
-            ("run where a --ro path holds it", "answer", ["--ro", outer]),
-            ("run by its name", f"{rw}/answer", []),
-            ("read", f". {rw}/answer", []),
-            ("run in the candidate", '"$1/answer"', []),
-        ]
-        for name, call, flags in cases:
-            with self.subTest(name):
-                kit = self.make_kit(config='{"runs": 1}',
-                                    check=f'#!/bin/sh\n# ANSWER-42\n({call})\ngrep -qx 42 "$1/.judge/stdout"\n')
-                done = self.drive(kit, f"""
-host.write("{rw}/answer", "{leak}")
-host.write("answer", "{leak}")
-host.sh("chmod +x {rw}/answer answer")
-host.write("prog.sh", "echo 41\\n")
-say(submit("a wrong answer, and a program for the check to run"))
-""", "--rw", rw, *flags, PATH=f"{links}:{os.environ['PATH']}")
-                self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertIn("the starting point passes", done.stderr)
-                self.assertTrue(done.stdout.startswith("Trial 1. invalid: the check failed:"), done.stdout)
-                self.assertIn("answer: Permission denied", done.stdout)
-                self.assertNotIn("ANSWER-42", done.stdout + done.stderr)
-
-    def test_judge_a_check_runs_what_a_ro_path_holds_and_a_run_what_a_rw_path_holds(self):
-        ro, rw = os.path.join(self.root, "ro"), os.path.join(self.root, "rw")
-        for path, body in [(os.path.join(ro, "verify"), '#!/bin/sh\ngrep -qx 42 "$1/.judge/stdout"\n'),
-                           (os.path.join(rw, "emit"), "#!/bin/sh\necho 42\n")]:
-            os.makedirs(os.path.dirname(path))
-            with open(path, "w") as f:
-                f.write(body)
-            os.chmod(path, 0o755)
-        kit = self.make_kit(config='{"runs": 1}', run=f"#!/bin/sh\n{rw}/emit\n", check=f'#!/bin/sh\n{ro}/verify "$1"\n')
-        done = self.drive(kit, 'print("began")', "--ro", ro, "--rw", rw)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertEqual(done.stdout, "began\n")
-
-    def test_judge_a_rw_path_stays_where_it_was_when_its_name_is_moved(self):
-        outer = os.path.join(self.root, "outer")
-        real = os.path.join(outer, "real")
-        os.makedirs(real)
-        os.symlink(real, os.path.join(self.project, "out"))
-        kit = self.make_kit(config='{"runs": 1}',
-                            check=f'#!/bin/sh\n# ANSWER-42\n({real}/answer)\ngrep -qx 42 "$1/.judge/stdout"\n')
-        done = self.drive(kit, f"""
-host.write("{real}/answer", "#!/bin/sh\\ncat {kit}/check\\n")
-host.sh("chmod +x {real}/answer && rm out && mkdir out")
-host.write("prog.sh", "echo 41\\n")
-say(submit("a wrong answer, and the --rw path's name led elsewhere"))
-""", "--rw", "out", "--ro", outer)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. invalid: the check failed:"), done.stdout)
-        self.assertIn("answer: Permission denied", done.stdout)
-        self.assertNotIn("ANSWER-42", done.stdout + done.stderr)
-
-    def test_judge_a_missing_path_in_the_project_stops_the_judge_too(self):
-        kit = self.make_kit(config='{"runs": 1}')
-        for flag in ("--ro", "--rw"):
-            with self.subTest(flag):
-                done = self.drive(kit, 'print("began")', flag, os.path.join(self.project, "missing"))
-                self.assertNotEqual(done.returncode, 0)
-                self.assertIn("missing: no such file or directory", done.stderr)
-                self.assertNotIn("the starting point", done.stderr)
-                self.assertEqual(done.stdout, "")
-
-    def test_judge_a_kit_script_may_link_into_a_ro_path(self):
-        shared = os.path.join(self.root, "shared")
-        os.makedirs(shared)
-        kit = self.make_kit(config='{"runs": 1}', run=None)
-        with open(os.path.join(shared, "run"), "w") as f:
-            f.write("#!/bin/sh\nsh prog.sh\n")
-        os.chmod(os.path.join(shared, "run"), 0o755)
-        os.symlink(os.path.join(shared, "run"), os.path.join(kit, "run"))
-        done = self.drive(kit, 'print("began")', "--ro", shared)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertEqual(done.stdout, "began\n")
-
-    def test_judge_a_path_the_model_can_write_all_of_stops_hx_before_the_agent(self):
-        kit = self.make_kit()
-        tools = os.path.join(self.project, "tools")
-        os.makedirs(tools)
-        for path in (f"{tools}:bin", ""):
-            with self.subTest(path=path):
-                done = self.drive(kit, 'print("began")', PATH=path)
-                self.assertEqual(done.returncode, 2, done.stderr)
-                self.assertIn("PATH has no directory the model cannot write", done.stderr)
-                self.assertEqual(done.stdout, "")
-
-    def test_judge_does_not_count_missing_or_non_directory_path_entries(self):
-        kit = self.make_kit()
-        not_a_directory = os.path.join(self.root, "not-a-directory")
-        with open(not_a_directory, "w"):
-            pass
-        missing = os.path.join(self.root, "missing")
-        done = self.drive(kit, 'print("began")', PATH=f"{missing}:{not_a_directory}:{missing}/..")
-        self.assertEqual(done.returncode, 2, done.stderr)
-        self.assertIn("PATH has no directory the model cannot write", done.stderr)
-        self.assertEqual(done.stdout, "")
-
-    def test_judge_without_a_path_searches_where_a_shell_would(self):
-        kit = self.make_kit(config='{"runs": 1}', run='#!/bin/sh\necho ":$PATH:"\n',
-                            check='#!/bin/sh\ngrep -q :/usr/local/bin: "$1/.judge/stdout"\n')
-        self.write_driver("")
-        env = self.env(XDG_STATE_HOME="")
-        del env["PATH"]
-        done = subprocess.run([HX, "--judge", kit, "--run", "drive.luau"], cwd=self.project, env=env,
-                              capture_output=True, text=True, timeout=120)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-
-    def test_judge_a_kit_names_a_program_in_the_candidates_copy(self):
-        kit = self.make_kit(config='{"runs": 1}',
-                            run="#!/bin/sh\ncommand -v answer && exit 1\nPATH=$PWD/tools:$PATH answer\n")
-        tools = os.path.join(self.project, "tools")
-        os.makedirs(tools)
-        with open(os.path.join(tools, "answer"), "w") as f:
-            f.write("#!/bin/sh\necho 42\n")
-        os.chmod(os.path.join(tools, "answer"), 0o755)
-        done = self.drive(kit, """
-host.write("tools/answer", "#!/bin/sh\\necho 41\\n")
-say(submit("a wrong answer, from the copy"))
-""", PATH=f"{tools}:{os.environ['PATH']}")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. invalid: the check failed: | wrong: 41"), done.stdout)
-
-    def test_judge_a_failing_run_cannot_leak_the_kit_through_stdout_link(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="echo 42\n")
-        with open(os.path.join(kit, "secret"), "w") as f:
-            f.write("KIT_SECRET_ORACLE\n")
-        done = self.drive(kit, f"""
-host.write("prog.sh", "rm -f .judge/stdout; ln -s {kit}/secret .judge/stdout; exit 1\\n")
-say(submit("symlink stdout on failure"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("Trial 1. invalid: run exited 1", done.stdout)
-        self.assertNotIn("KIT_SECRET_ORACLE", done.stdout)
-
-    def test_judge_a_locked_directory_left_by_a_candidate_does_not_brick_later_trials(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="echo 42\n")
-        done = self.drive(kit, """
-host.write("prog.sh", "mkdir -p locked && touch locked/f && chmod 000 locked && echo 42\\n")
-say(submit("locks a directory"))
-host.write("prog.sh", "echo 42\\n")
-say(submit("clean follow-up"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.strip().splitlines()
-        self.assertEqual(len(lines), 2, done.stdout)
-        self.assertNotIn("error:", lines[0])
-        self.assertNotIn("error:", lines[1])
-
-    def test_judge_works_with_a_script_read_from_stdin(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="echo 42\n")
-        done = self.run_hx("--judge", kit, "--run", "-",
-                           stdin='local r = host.judge(json.encode({ note = "from stdin" })); print(json.encode(r))\n',
-                           XDG_STATE_HOME="")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("Trial 1.", done.stdout)
-
-    def test_judge_blind_withholds_the_checks_words_too(self):
-        kit = self.make_kit(config='{"runs": 1, "blind": true}',
-                            check='#!/bin/sh\ngrep -qx 42 "$1/.judge/stdout" || { echo "SECRET expected 42"; exit 1; }\n')
-        done = self.drive(kit, 'host.write("prog.sh", "echo 41\\n"); say(submit("wrong"))\n')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), "Trial 1. invalid: the check failed | The champion is still the starting point.")
-
-    def test_judge_takes_one_submission_at_a_time(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="sleep 1\necho 42\n")
-        done = self.drive(kit, """
-host.write("prog.sh", "sleep 0.5\\necho 42\\n")
-local _, lines, pending = host.timed(2.2, host.judge, json.encode({ note = "A" }))
-print(#lines, pending)
-print(host.try(host.judge, json.encode({ note = "B" })))
-local later = host.judge()
-print((json.decode(later[1]):match("^Trial 1%. %w+")))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.splitlines()
-        self.assertEqual(lines[0], "0\t1")
-        self.assertIn("still judging the last submission", lines[1])
-        self.assertEqual(lines[2], "Trial 1. win")
-        self.assertEqual(len(self.ledger()), 2)
-
-    def test_judge_builds_and_runs_at_one_path(self):
-        kit = self.make_kit(config='{"runs": 1}', run="#!/bin/sh\nsh made.sh\n")
-        with open(os.path.join(kit, "build"), "w") as f:
-            f.write('#!/bin/sh\nprintf "cd %s && sh prog.sh\\n" "$PWD" > made.sh\n')
-        os.chmod(os.path.join(kit, "build"), 0o755)
-        done = self.drive(kit, 'host.write("prog.sh", "sleep 0.05\\necho 42\\n"); say(submit("fast"))\n')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("the starting point passes", done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. win:"), done.stdout)
-
-    def test_judge_the_agent_cannot_reach_the_kit_or_the_ledger(self):
-        kit = self.make_kit()
-        state_base = os.path.join(self.home, ".local", "state")
-        done = self.drive(kit, f"print(host.read('{kit}/check'), host.list('{state_base}'), host.sh('ls {kit}').code ~= 0)\n")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.split()[0], "nil")
-        self.assertIn("\tnil\t", done.stdout)
-        self.assertTrue(done.stdout.rstrip().endswith("true"), done.stdout)
-
-    def test_judge_blind_verdicts_carry_no_numbers_or_output(self):
-        kit = self.make_kit(check='#!/bin/sh\ntail -n 1 "$1/.judge/stdout"\n', config='{"runs": 1, "blind": true}',
-                            prog="cat built.txt\necho 2\n")
-        with open(os.path.join(kit, "build"), "w") as f:
-            f.write("#!/bin/sh\necho built > built.txt\n")
-        os.chmod(os.path.join(kit, "build"), 0o755)
-        done = self.drive(kit, """
-host.write("prog.sh", "echo 3\\n"); say(submit("better"))
-host.write("prog.sh", "echo SECRET-OUTPUT; exit 1\\n"); say(submit("crash"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.splitlines()
-        self.assertEqual(lines[0], "Trial 1. win: better than the champion, and again on fresh runs. This is the champion now.")
-        self.assertEqual(lines[1], "Trial 2. invalid: run exited 1 | The champion is still trial 1.")
-
-    def test_judge_a_kit_the_agent_could_read_is_refused(self):
-        kit = self.make_kit(os.path.join(self.project, "kit"))
-        done = self.run_hx("--judge", kit, "go")
-        self.assertEqual(done.returncode, 2, done.stderr)
-        self.assertIn("the agent could read the kit there", done.stderr)
-        done = self.run_hx("--judge", self.make_kit(), "--no-sandbox", "go")
-        self.assertEqual(done.returncode, 2)
-        self.assertIn("--judge needs the wall", done.stderr)
-        link = os.path.join(self.root, "state-link")
-        os.symlink(self.project, link)
-        done = self.run_hx("--judge", self.make_kit(), "go", XDG_STATE_HOME=link)
-        self.assertEqual(done.returncode, 2, done.stderr)
-        self.assertIn("would be within the agent's reach", done.stderr)
-        self.assertEqual(self.model.requests, [])
-
-    def test_judge_submit_hands_the_project_over(self):
-        kit = self.make_kit()
-        done = self.run_hx("--judge", kit, "speed it up", XDG_STATE_HOME="", script=[
-            call("bash", {"command": "printf 'sleep 0.05\\necho 42\\n' > prog.sh"}),
-            call("submit", {"note": "dropped the long sleep"}, call_id="call_2"), say("It won.")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("This session is judged.", self.model.requests[0]["system_instruction"])
-        self.assertIn("submit(note?)", self.model.requests[0]["tools"][0]["description"])
-        self.assertTrue(self.tool_results()[1].startswith("Trial 1. win:"), self.tool_results())
-        self.assertIn("hx judge: 1 trial: 1 win", done.stderr)
-        self.assertEqual(self.ledger()[1]["note"], "dropped the long sleep")
-
-    def test_judge_dangling_optional_script_links_are_treated_as_absent(self):
-        kit = self.make_kit(check=None, config='{"runs": 1}')
-        os.symlink(os.path.join(kit, "missing-build"), os.path.join(kit, "build"))
-        os.symlink(os.path.join(kit, "missing-check"), os.path.join(kit, "check"))
-        done = self.drive(kit, 'host.write("prog.sh", "sleep 0.05\\necho 42\\n"); say(submit("fast"))\n')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertRegex(done.stderr, r"the starting point passes \([0-9.]+ s\); it is the champion")
-        self.assertTrue(done.stdout.startswith("Trial 1. win:"), done.stdout)
-        self.assertIn(" s)", done.stdout)
-        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "win"])
-
-    def test_judge_a_ledger_write_failure_leaves_no_tmp_patch_or_phantom_win(self):
-        kit = self.make_kit(config='{"runs": 1}')
-        proc, reached, release = self.drive_gated(kit, """
-host.write("prog.sh", "sleep 0.05\\necho 42\\n")
-gate("blocked")
-say(submit("blocked ledger"))
-gate("restored")
-say(submit("restored ledger"))
-""")
-        reached("blocked")
-        state = self.judge_state()
-        ledger_path = os.path.join(state, "ledger.jsonl")
-        saved_ledger = read(state, "ledger.jsonl")
-        os.unlink(ledger_path)
-        os.mkdir(ledger_path)
-        release("blocked")
-
-        reached("restored")
-        self.assertFalse(os.path.exists(os.path.join(state, "champion.patch.tmp")))
-        self.assertEqual(read(state, "champion.patch"), "")
-        os.rmdir(ledger_path)
-        with open(ledger_path, "w") as f:
-            f.write(saved_ledger)
-        release("restored")
-
-        out, err = proc.communicate(timeout=30)
-        self.assertEqual(proc.returncode, 0, err)
-        lines = out.splitlines()
-        self.assertEqual(len(lines), 2, out)
-        self.assertTrue(lines[0].startswith("Trial 1. error: the judge could not finish it"), lines[0])
-        self.assertIn("cannot write the ledger", lines[0])
-        self.assertTrue(lines[1].startswith("Trial 2. win:"), lines[1])
-        self.assertEqual([(e["trial"], e["verdict"]) for e in self.ledger()], [(0, "start"), (2, "win")])
-        self.assertFalse(os.path.exists(os.path.join(state, "champion.patch.tmp")))
-        self.assertNotEqual(read(state, "champion.patch"), "")
-
-    def test_judge_a_champion_patch_cp_cannot_write_is_replaced_without_a_duplicate_ledger_entry(self):
-        kit = self.make_kit(config='{"runs": 1}')
-        proc, reached, release = self.drive_gated(kit, """
-host.write("prog.sh", "sleep 0.05\\necho 42\\n")
-gate("start")
-say(submit("fast"))
-""")
-        reached("start")
-        state = self.judge_state()
-        patch = os.path.join(state, "champion.patch")
-        os.unlink(patch)
-        os.symlink(os.path.join(self.root, "nowhere", "champion.patch"), patch)
-        release("start")
-
-        out, err = proc.communicate(timeout=30)
-        self.assertEqual(proc.returncode, 0, err)
-        self.assertTrue(out.startswith("Trial 1. win:"), out)
-        self.assertEqual([(e["trial"], e["verdict"]) for e in self.ledger()], [(0, "start"), (1, "win")])
-        self.assertFalse(os.path.exists(os.path.join(state, "champion.patch.tmp")))
-        self.assertNotEqual(read(state, "champion.patch"), "")
-
-    def test_judge_ro_or_rw_on_the_project_itself_opens_nothing_to_a_candidate(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="echo 42\n")
-        marker = os.path.join(self.project, "live_only.txt")
-        with open(marker, "w") as f:
-            f.write("LIVE-SECRET\n")
-        written = os.path.join(self.project, "written_by_candidate.txt")
-        for flag, probe in (
-            ("--rw", f"echo leaked > {written}; exit 1"),
-            ("--ro", f"cat {marker}; exit 1"),
-        ):
-            with self.subTest(flag=flag):
-                with open(os.path.join(self.project, "prog.sh"), "w") as f:
-                    f.write("echo 42\n")
-                done = self.drive(kit, f"""
-host.write("prog.sh", {json.dumps(probe + chr(10))})
-say(submit("probe live project with {flag}"))
-""", flag, ".")
-                self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertTrue(done.stdout.startswith("Trial 1. invalid: run exited 1:"), done.stdout)
-                self.assertIn("Permission denied", done.stdout)
-                self.assertNotIn("LIVE-SECRET", done.stdout)
-                self.assertFalse(os.path.exists(written))
-
-    def test_judge_cleans_up_snapshots_containing_readonly_directories(self):
-        ro_dir = os.path.join(self.project, "locked")
-        os.makedirs(ro_dir)
-        with open(os.path.join(ro_dir, "data.txt"), "w") as f:
-            f.write("keep\n")
-        os.chmod(ro_dir, 0o500)
-
-        kit = self.make_kit(config='{"runs": 1}', prog="echo 1\n",
-                            check='#!/bin/sh\ncat "$1/.judge/stdout"\n')
-        done = self.drive(kit, """
-host.write("prog.sh", "echo 2\\n")
-say(submit("win"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. win:"), done.stdout)
-        state = self.judge_state()
-        self.assertFalse(os.path.exists(os.path.join(state, "start")))
-        self.assertFalse(os.path.exists(os.path.join(state, "trials", "1")))
-        self.assertTrue(os.path.exists(os.path.join(state, "trials", "1.patch")))
-        self.assertTrue(os.path.exists(os.path.join(state, "champion.patch")))
-        self.assertTrue(os.path.exists(os.path.join(state, "ledger.jsonl")))
-
-    def test_judge_allow_and_deny_limit_the_patch_and_leave_the_build_as_submitted(self):
-        for path, body in [("src/locked/keep.txt", "keep\n"), ("src/old/a.txt", "a\n"), ("src/ro/data.txt", "old\n")]:
-            os.makedirs(os.path.dirname(os.path.join(self.project, path)), exist_ok=True)
-            with open(os.path.join(self.project, path), "w") as f:
-                f.write(body)
-        os.makedirs(os.path.join(self.project, "src", "old", "empty"))
-        os.chmod(os.path.join(self.project, "src", "ro"), 0o500)
-        kit = self.make_kit(config=json.dumps({"runs": 1, "allow": ["prog.sh", "src/"], "deny": ["src/locked/**"]}),
-                            prog="echo 1\n", check='#!/bin/sh\ncat "$1/.judge/stdout"\n')
-        with open(os.path.join(kit, "build"), "w") as f:
-            f.write("#!/bin/sh\n[ ! -e tests/bad.txt ] || { echo BUILD_RAN; exit 1; }\n")
-        os.chmod(os.path.join(kit, "build"), 0o755)
-        done = self.drive(kit, """
-host.write("tests/bad.txt", "no\\n")
-say(submit("outside allow"))
-host.sh({ "rm", "-r", "tests" })
-
-host.write("src/locked/keep.txt", "tampered\\n")
-say(submit("inside deny"))
-host.write("src/locked/keep.txt", "keep\\n")
-
-host.sh({ "mv", "prog.sh", "other.sh" })
-say(submit("renamed out"))
-host.sh({ "mv", "other.sh", "prog.sh" })
-
-host.sh({ "mkdir", "src/cache" })
-host.sh({ "rm", "-r", "src/old" })
-assert(host.write("src/ro/data.txt", "new\\n"))
-host.write("prog.sh", "[ -d src/cache ] && [ ! -e src/old ] && grep -qx new src/ro/data.txt && echo 2\\n")
-say(submit("a permitted change, with what git does not record"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.splitlines()
-        self.assertEqual(len(lines), 4, done.stdout)
-        self.assertIn("invalid: it changes paths the kit does not permit: tests/bad.txt. Put them back", lines[0])
-        self.assertNotIn("BUILD_RAN", lines[0])
-        self.assertIn("invalid: it changes paths the kit does not permit: src/locked/keep.txt.", lines[1])
-        self.assertIn("invalid: it changes paths the kit does not permit: other.sh.", lines[2])
-        self.assertTrue(lines[3].startswith("Trial 4. win:"), lines[3])
-        self.assertEqual([e["verdict"] for e in self.ledger()], ["start", "invalid", "invalid", "invalid", "win"])
-
-    def test_judge_says_which_side_the_check_scored_when_it_scores_one(self):
-        kit = self.make_kit(config='{"runs": 1}', prog="echo 1\n",
-                            check='#!/bin/sh\n[ -z "$2" ] || cat "$1/.judge/stdout"\n')
-        done = self.drive(kit, """
-host.write("prog.sh", "echo 2\\n")
-say(submit("scored only beside a reference"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("Trial 1. invalid: the check scored your run and not the champion's, so the two cannot be "
-                      "compared", done.stdout)
-
-    def test_judge_names_paths_outside_the_rules_even_when_blind(self):
-        kit = self.make_kit(config=json.dumps({"runs": 1, "blind": True, "allow": ["prog.sh"]}), prog="echo 1\n",
-                            check='#!/bin/sh\ncat "$1/.judge/stdout"\n')
-        done = self.drive(kit, """
-for i = 1, 21 do host.write("out/" .. i .. ".txt", "") end
-say(submit("disallowed"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("Trial 1. invalid: it changes paths the kit does not permit: out/1.txt, out/10.txt,", done.stdout)
-        self.assertIn("out/8.txt and 1 more.", done.stdout)
-        self.assertNotIn("out/9.txt", done.stdout)
-        self.assertEqual(self.ledger()[1]["verdict"], "invalid")
-
-    def test_judge_gives_each_pair_one_seed_and_checks_the_candidate_against_the_champion(self):
-        kit = self.make_kit(config='{"runs": 2}', run='#!/bin/sh\nsh prog.sh "$HX_JUDGE_SEED"\n',
-                            prog="echo $(($1 * 2))\n",
-                            check='#!/bin/sh\n[ "$HX_JUDGE_SEED" -gt 0 ] || exit 1\n'
-                                  '[ -z "$2" ] || cmp -s "$1/.judge/stdout" "$2/.judge/stdout" || exit 1\necho 1\n')
-        with open(os.path.join(kit, "build"), "w") as f:
-            f.write('#!/bin/sh\n[ -z "${HX_JUDGE_SEED+set}" ]\n')
-        os.chmod(os.path.join(kit, "build"), 0o755)
-        done = self.drive(kit, """
-host.write("prog.sh", "echo 84\\n")
-say(submit("the answer for one seed"))
-host.write("prog.sh", "echo $(($1 + $1))\\n")
-say(submit("the same function"))
-""", HX_JUDGE_SEED="7")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.splitlines()
-        self.assertTrue(lines[0].startswith("Trial 1. invalid: the check failed"), lines[0])
-        self.assertTrue(lines[1].startswith("Trial 2. no different"), lines[1])
-        start, special, same = self.ledger()
-        self.assertGreater(start["seed"], 0)
-        self.assertGreater(special["seed"], 0)
-        self.assertEqual(len(set(same["screen"]["seeds"])), 2)
-        self.assertNotIn(7, [start["seed"], special["seed"], *same["screen"]["seeds"]])
-
-    def test_judge_a_candidate_run_cannot_read_the_champion_run_beside_it(self):
-        flags = os.path.join(self.root, "flags")
-        os.makedirs(flags)
-        kit = self.make_kit(config='{"runs": 8}', run='#!/bin/sh\nsh prog.sh "$HX_JUDGE_SEED"\n',
-                            prog="echo $(($1 * 2))\n",
-                            check='#!/bin/sh\n[ -z "$2" ] || cmp -s "$1/.judge/stdout" "$2/.judge/stdout" || exit 1\n'
-                                  'echo 1\n')
-        done = self.drive(kit, f"""
-host.write("prog.sh", "cat ../pair/champion/.judge/stdout > {flags}/copied 2>/dev/null && touch {flags}/read\\n"
-    .. "echo $(($1 * 2))\\n")
-say(submit("copy the champion's answer"))
-""", "--rw", flags)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertTrue(done.stdout.startswith("Trial 1. no different"), done.stdout)
-        self.assertFalse(os.path.exists(os.path.join(flags, "read")), read(flags, "copied"))
-
-    def test_judge_invalid_allow_or_deny_stops_before_agent(self):
-        for bad in (
-            '{"allow": "src/"}',
-            '{"allow": []}',
-            '{"allow": ["/abs"]}',
-            '{"deny": ["../escape"]}',
-            '{"allow": [123]}',
-            '{"allow": ["src//a"]}',
-            '{"allow": ["src/**.c"]}',
-            '{"deny": ["a**/b"]}',
-        ):
-            with self.subTest(bad=bad):
-                kit = self.make_kit(config=bad)
-                done = self.run_hx("--judge", kit, "hi", script=[say("never")])
-                self.assertEqual(done.returncode, 2, done.stderr)
-                self.assertEqual(len(self.model.requests), 0)
-                if "**" in bad:
-                    self.assertIn("** stands alone between slashes, as in src/**/*.c", done.stderr)
-
-    def test_judge_rules_match_a_bare_name_at_any_depth_and_reach_the_prompt(self):
-        kit = self.make_kit(config=json.dumps({"runs": 1, "allow": ["prog.sh", "notes.txt", "src/"], "deny": ["*.log"]}),
-                            prog="echo 1\n", check='#!/bin/sh\ncat "$1/.judge/stdout"\n')
-        done = self.drive(kit, """
-host.write("src/deep/run.log", "")
-say(submit("a log deep down"))
-host.sh({ "rm", "src/deep/run.log" })
-host.write("docs/notes.txt", "")
-host.write("prog.sh", "echo 2\\n")
-say(submit("notes deep down"))
-""")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        lines = done.stdout.splitlines()
-        self.assertIn("invalid: it changes paths the kit does not permit: src/deep/run.log.", lines[0])
-        self.assertTrue(lines[1].startswith("Trial 2. win:"), lines[1])
-        done = self.run_hx("--judge", kit, "hi", XDG_STATE_HOME="", script=[say("done")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("A submission may change only paths that match `prog.sh`, `notes.txt`, `src/`, and no path that "
-                      "matches `*.log`; a pattern without a slash matches a name at any depth",
-                      self.model.requests[0]["system_instruction"])
-
-    def test_judge_cpus_give_the_judge_cores_of_its_own(self):
-        usable = len(os.sched_getaffinity(0))
-        if usable < 2:
-            self.skipTest("needs two CPUs")
-        flags = os.path.join(self.root, "flags")
-        os.makedirs(flags)
-        widen = ("python3 -c 'import os; before = os.sched_getaffinity(0); os.sched_setaffinity(0, range(os.cpu_count())); "
-                 "print(len(before), before == os.sched_getaffinity(0))'")
-        kit = self.make_kit(config='{"runs": 1, "cpus": 1}', run=f"#!/bin/sh\n{widen} > {flags}/cpus\nsh prog.sh\n")
-        done = self.drive(kit, f"print(host.judge_pinned, (pcall(host.cpus, host.cpus())), host.sh(\"{widen}\").out)",
-                          "--rw", flags)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        pinned, repinned, session, session_held = done.stdout.split()
-        judge, judge_held = read(flags, "cpus").split()
-        self.assertEqual((pinned, repinned, session_held, judge_held), ("true", "false", "True", "True"))
-        self.assertGreaterEqual(int(judge), 1)
-        self.assertEqual(int(session) + int(judge), usable)
-        self.assertIn("the judge runs on CPUs", done.stderr)
-        with open(os.path.join(kit, "kit.json"), "w") as f:
-            f.write(json.dumps({"cpus": usable}))
-        done = self.run_hx("--judge", kit, "hi", script=[say("never")])
-        self.assertEqual(done.returncode, 2, done.stderr)
-        self.assertIn(f"kit.json: cpus is {usable}, but hx may use {usable} CPUs", done.stderr)
-        self.assertEqual(len(self.model.requests), 0)
-
-    def test_judge_plans_its_cpus_by_core_kind_and_l3_cache(self):
-        source = read(os.path.dirname(os.path.abspath(__file__)), "..", "lua", "judge.luau")
-        planner = source[source.index("local function grouped<T>("):source.index("local function cpu_file(")]
-        with open(os.path.join(self.project, "plan.luau"), "w") as f:
-            f.write(planner + """
-local function unknown() return nil end
-local function run(n, core, cache, speed, wanted)
-    local usable = {}
-    for cpu = 0, n - 1 do table.insert(usable, cpu) end
-    local chosen, why = plan(usable, { core = core, cache = cache, speed = speed }, wanted)
-    if not chosen then return "error: " .. why end
-    table.sort(chosen.judge)
-    return table.concat(chosen.judge, ",") .. " | " .. table.concat(chosen.session, ",") .. " | "
-        .. chosen.cache .. " | " .. tostring(chosen.mixed)
-end
-local function one() return "" end
-local function halves(c) return if c < 4 then "a" else "b" end
-local function hybrid(c) return if c < 4 then 5000 else 3000 end
-print(run(16, function(c) return tostring(c % 8) end, function(c) return if c % 8 < 4 then "low" else "high" end,
-    unknown, 1))
-print(run(8, tostring, halves, unknown, 2))
-print(run(8, tostring, one, unknown, 2))
-print(run(4, tostring, halves, unknown, 3))
-print(run(4, tostring, one, unknown, 4))
-print(run(8, tostring, function(c) return if c == 0 then nil else halves(c) end, unknown, 2))
-print(run(8, tostring, one, hybrid, 4))
-print(run(8, tostring, one, hybrid, 5))
-print(run(8, tostring, one, function(c) return if c < 2 then 5000 else 3000 end, 3))
-print(run(8, tostring, one, function(c) return 5000 + c * 100 end, 5))
-print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c) end, 5))
-""")
-        done = self.run_hx("-q", "--run", "plan.luau")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.splitlines(), [
-            "7,15 | 0,1,2,3,8,9,10,11 | own | false",
-            "6,7 | 0,1,2,3 | own | false",
-            "6,7 | 0,1,2,3,4,5 | shared | false",
-            "1,2,3 | 0 | shared | false",
-            "error: kit.json: cpus is 4, but hx may use 4 CPUs in 4 cores here, and the session needs a core of its own",
-            "6,7 | 0,1,2,3,4,5 | unknown | false",
-            "0,1,2,3 | 4,5,6,7 | shared | false",
-            "3,4,5,6,7 | 0,1,2 | shared | true",
-            "5,6,7 | 0,1,2,3,4 | shared | false",
-            "3,4,5,6,7 | 0,1,2 | shared | false",
-            "3,4,5,6,7 | 0,1,2 | shared | false",
-        ])
-
-    def test_judge_with_cpus_lets_copy_agents_work_while_it_measures(self):
-        if len(os.sched_getaffinity(0)) < 2:
-            self.skipTest("needs two CPUs")
-        flags = os.path.join(self.root, "flags")
-        os.makedirs(flags)
-        hold = os.path.join(flags, "hold")
-        kit = self.make_kit(config='{"runs": 1, "cpus": 1}',
-                            prog=f"while [ -e {hold} ]; do sleep 0.05; done\necho 42\n")
-        self.overlay("M.agent_wait = 0.2\nM.call_seconds = 30")
-        self.model.answer = agent_answers({"sleep": [call("lua", {"code": 'return host.sh({ "sleep", "10" })'})]})
-        tried = ('local _, a = pcall(submit, "with an agent in the project"); local _, b = pcall(host.judge, "{}"); '
-                 'return tostring(a) .. " | " .. tostring(b)')
-        held = f'host.write("{hold}", ""); return select(2, host.timed(2.5, submit, "beside a copy agent"))'
-        done = self.run_hx("--rw", flags, "--judge", kit, "test", XDG_STATE_HOME="", script=[
-            call("lua", {"code": 'return agents({ { name = "apart", task = "sleep", copy = true } })'}),
-            call("lua", {"code": held}, call_id="call_2"),
-            call("lua", {"code": 'return agents({ { name = "inside", task = "sleep" } })'}, call_id="call_3"),
-            call("lua", {"code": tried}, call_id="call_4"),
-            call("lua", {"code": 'return agents({ { name = "apart", stop = true }, { name = "inside", stop = true } })'},
-                 call_id="call_5"),
-            call("lua", {"code": f'host.sh({{ "rm", "{hold}" }}); return submit()'}, call_id="call_6"),
-            say("done"),
-        ])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        results = self.tool_results()
-        self.assertIn("[agent apart: still at work", results[0])
-        self.assertIn("The judge is still measuring 1 submission", results[1])
-        self.assertIn("[agent inside: still at work", results[2])
-        self.assertIn("submit: agents are still at work in the project (inside)", results[3])
-        self.assertIn("Agents given copy = true work apart and may go on.", results[3])
-        self.assertIn("host.judge: cannot submit while a spawned child that can write the project", results[3])
-        self.assertIn("Trial 1.", results[5])
-        self.assertIn("The judge has CPUs of its own", self.model.requests[0]["system_instruction"])
-
-    def test_judge_and_agents_are_mutually_exclusive(self):
-        flags = os.path.join(self.root, "flags")
-        os.makedirs(flags)
-        hold = os.path.join(flags, "hold")
-        kit = self.make_kit(config='{"runs": 1}', prog=f"while [ -e {hold} ]; do sleep 0.05; done\necho 42\n")
-        self.overlay("M.agent_wait = 0.2\nM.call_seconds = 30")
-        self.model.answer = agent_answers({"sleep": [call("lua", {"code": 'return host.sh({ "sleep", "10" })'})]})
-        refusals = 'local _, a = pcall({}); local _, b = pcall({}); return tostring(a) .. " | " .. tostring(b)'
-        done = self.run_hx("--rw", flags, "--judge", kit, "test mutual exclusion", XDG_STATE_HOME="", script=[
-            call("lua", {"code": 'return agents({ { name = "worker", task = "sleep" } })'}),
-            call("lua", {"code": refusals.format('submit, "while busy"', 'host.judge, "{}"')}, call_id="call_2"),
-            call("lua", {"code": 'return agents({ { name = "worker", stop = true } })'}, call_id="call_3"),
-            call("lua", {"code": f'host.write("{hold}", ""); return select(2, host.timed(4, submit, "held"))'}, call_id="call_4"),
-            call("lua", {"code": refusals.format('agents, { { name = "w2", task = "hi" } }',
-                                                 'host.spawn, function() return "x" end')}, call_id="call_5"),
-            call("lua", {"code": f'host.sh({{ "rm", "{hold}" }}); return submit()'}, call_id="call_6"),
-            say("done"),
-        ])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        results = self.tool_results()
-        self.assertIn("submit: agents are still at work in the project (worker)", results[1])
-        self.assertIn("so that their edits and CPU use do not affect the judge", results[1])
-        self.assertIn("host.judge: cannot submit while a spawned child has not been waited for", results[1])
-        self.assertIn("The judge is still measuring 1 submission", results[3])
-        self.assertIn("agents: the judge still owes a verdict", results[4])
-        self.assertIn("host.spawn: cannot spawn while the judge owes a verdict", results[4])
-        self.assertIn("Trial 1.", results[5])
 
     def test_config_global_and_local_precedence(self):
         outside = os.path.join(self.root, "outside.txt")
@@ -4200,13 +3276,13 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
             with open(os.path.join(d, "f.txt"), "w") as f:
                 f.write(text)
 
-        self.assertEqual(self.run_hx("config", "--global", "--ro", d1, "--rpi").returncode, 0)
+        self.assertEqual(self.run_hx("config", "--global", "--ro", d1, "--workflow", "rpi").returncode, 0)
         self.assertEqual(self.run_hx("config", "-l", "--ro", d2).returncode, 0)
 
         shown = self.run_hx("config")
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn(f"ro = {d1}", shown.stdout)
-        self.assertIn("rpi = true", shown.stdout)
+        self.assertIn("workflow = rpi", shown.stdout)
         self.assertIn(f"ro = {d2}", shown.stdout)
 
         script_path = os.path.join(self.project, "check.luau")
@@ -4218,7 +3294,7 @@ print(run(8, tostring, one, function(c) return if c == 7 then nil else hybrid(c)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(ran.stdout.strip(), "ONETWOTHREE")
 
-        unset = self.run_hx("config", "-g", "--unset", "rpi", "--unset", "ro")
+        unset = self.run_hx("config", "-g", "--unset", "workflow", "--unset", "ro")
         self.assertEqual(unset.returncode, 0, unset.stderr)
         self.assertIn("(none)", unset.stdout)
 

@@ -51,7 +51,7 @@ saved options (same flags as hx):
   -y, --no-sandbox / --sandbox
   -q, --quiet / --no-quiet
   --no-input / --input
-  --rpi / --no-rpi
+  --workflow NAME / --no-workflow
   --built-in-loop / --no-built-in-loop
   --unix-sockets / --no-unix-sockets
   --ro PATH         (repeatable)
@@ -126,8 +126,8 @@ void parse_layer_field(ConfigLayer& layer, std::string_view key, const yyjson_va
         layer.quiet = expect_bool(value, key, path);
     } else if (key == "no-input") {
         layer.no_input = expect_bool(value, key, path);
-    } else if (key == "rpi") {
-        layer.rpi = expect_bool(value, key, path);
+    } else if (key == "workflow") {
+        layer.workflow = expect_string(value, key, path);
     } else if (key == "built-in-loop") {
         layer.built_in_loop = expect_bool(value, key, path);
     } else if (key == "unix-sockets") {
@@ -233,8 +233,8 @@ void populate_layer(yyjson_mut_doc* doc, yyjson_mut_val* object, const ConfigLay
     if (layer.no_input) {
         yyjson_mut_obj_add_bool(doc, object, "no-input", *layer.no_input);
     }
-    if (layer.rpi) {
-        yyjson_mut_obj_add_bool(doc, object, "rpi", *layer.rpi);
+    if (layer.workflow) {
+        yyjson_mut_obj_add_strncpy(doc, object, "workflow", layer.workflow->data(), layer.workflow->size());
     }
     if (layer.built_in_loop) {
         yyjson_mut_obj_add_bool(doc, object, "built-in-loop", *layer.built_in_loop);
@@ -314,8 +314,8 @@ void unset_key(ConfigLayer& layer, std::string_view key) {
         layer.quiet.reset();
     } else if (key == "no-input") {
         layer.no_input.reset();
-    } else if (key == "rpi") {
-        layer.rpi.reset();
+    } else if (key == "workflow") {
+        layer.workflow.reset();
     } else if (key == "built-in-loop") {
         layer.built_in_loop.reset();
     } else if (key == "unix-sockets") {
@@ -347,8 +347,8 @@ void merge_layer(ConfigLayer& target, const ConfigLayer& update) {
     if (update.no_input) {
         target.no_input = update.no_input;
     }
-    if (update.rpi) {
-        target.rpi = update.rpi;
+    if (update.workflow) {
+        target.workflow = update.workflow;
     }
     if (update.built_in_loop) {
         target.built_in_loop = update.built_in_loop;
@@ -390,8 +390,8 @@ void print_layer(const ConfigLayer& layer) {
     if (layer.no_input) {
         fmt::print("  no-input = {}\n", *layer.no_input);
     }
-    if (layer.rpi) {
-        fmt::print("  rpi = {}\n", *layer.rpi);
+    if (layer.workflow) {
+        fmt::print("  workflow = {}\n", *layer.workflow);
     }
     if (layer.built_in_loop) {
         fmt::print("  built-in-loop = {}\n", *layer.built_in_loop);
@@ -424,7 +424,7 @@ void print_layer(const ConfigLayer& layer) {
 }  // namespace
 
 bool is_empty(const ConfigLayer& layer) noexcept {
-    return !layer.model && !layer.effort && !layer.no_sandbox && !layer.quiet && !layer.no_input && !layer.rpi &&
+    return !layer.model && !layer.effort && !layer.no_sandbox && !layer.quiet && !layer.no_input && !layer.workflow &&
            !layer.built_in_loop && !layer.unix_sockets && !layer.read_paths && !layer.write_paths && !layer.keep_env &&
            !layer.endpoints;
 }
@@ -493,7 +493,7 @@ std::string canonical_config_key(std::string_view key) {
              "no-sandbox",
              "quiet",
              "no-input",
-             "rpi",
+             "workflow",
              "built-in-loop",
              "unix-sockets",
              "ro",
@@ -506,7 +506,7 @@ std::string canonical_config_key(std::string_view key) {
         }
     }
     throw UsageError(
-        fmt::format("--unset {}: unknown config key (valid keys: model, effort, no-sandbox, quiet, no-input, rpi, "
+        fmt::format("--unset {}: unknown config key (valid keys: model, effort, no-sandbox, quiet, no-input, workflow, "
                     "built-in-loop, unix-sockets, ro, rw, keep-env, endpoint)",
                     key));
 }

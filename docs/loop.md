@@ -1,6 +1,6 @@
 # The loop
 
-`lua/loop.luau` is the whole agent, in one file. It is written for Gemini: it speaks the Interactions API, keeps
+`lua/loop.luau` runs the conversation and uses `lua/ext/_agents.luau` for scheduling. It is written for Gemini: it speaks the Interactions API, keeps
 the conversation as that API's steps, and sends thought steps back exactly as they came. Regular turns use `--effort`
 (default `high`). Checkpoints use `M.compact_effort` (default `low`). hx gives the model one tool, `lua`, which
 runs the code it is sent in the project directory and returns what the code prints and returns. Globals persist from one
@@ -16,6 +16,8 @@ call to the next. The code acts through these functions:
 | `see(path)` | puts a file into the call's result, after the text, for the model to look at: a PNG, JPEG or WebP image, at most `M.image_bytes` (5 MiB, as base64), or a PDF, Word, PowerPoint, Excel or OpenDocument file, at most `M.document_bytes` (20 MiB, as base64), which Gemini reads itself, text, tables and pictures. One call shows `M.images_per_call` (8) files and `M.call_image_bytes` (20 MiB, as base64) at most; past `M.session_image_bytes` (60 MiB, as base64) across a conversation, the oldest earlier files are dropped from history so stateless requests stay within the API's size limit. `M.vision = false` turns it away for a model that takes none |
 | `skill(name?)` | a skill's instructions, by name; with no name, or a name no skill has, the list of skills to pick from (see [Skills](skills.md)) |
 | `ext(name)` | an extension's table of functions |
+| `agent(name, options?)` | returns a named worker. `worker:send(task)` returns a request with repeatable waits |
+| `wait.any(requests, seconds?)`, `wait.all(requests, seconds?)` | wait for one result or an ordered list. A timeout returns `nil` |
 | `agents(tasks)` | gives each task to an agent, all at work at the same time, and returns their reports (see [Agents](agents.md)) |
 
 `host.*` and `json.*` are there too, for working on raw data. The tool's description asks the model to do a
@@ -79,6 +81,10 @@ The built-in loop offers two optional hooks for the lead, not subagents:
   limits how many such retries a turn gets, within `M.max_replies`. A rejection with no retries left fails the
   turn and reports the last feedback instead of printing the draft. The hook does not run on interruption,
   errors, the reply-limit fallback, or end of input.
+
+Use `M.checks(M.before_finish, check_a, check_b)` to compose checks in order. It skips absent
+checks and returns the first non-nil response. All checks share the turn's retry limit.
+A [workflow](skills.md) can install hooks in its initializer.
 
 For example, a project can require its checks to pass before accepting the model's final answer:
 
