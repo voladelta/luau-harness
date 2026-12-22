@@ -338,6 +338,7 @@ Endpoint named_endpoint(std::string_view pair, const std::vector<Endpoint>& take
         .auth = Auth::Bearer,
         .key = "",
         .key_env = key_env + "_API_KEY",
+        .model_suffix = {},
     };
 }
 
@@ -403,14 +404,12 @@ void check_effort(std::string_view effort, std::string_view provider = {}) {
     if (std::ranges::find(kEfforts, effort) != std::end(kEfforts)) {
         return;
     }
-    if (provider.empty() || provider == "deepseek") {
-        if (effort == "minimal" || effort == "max" || effort == "ultra") {
-            return;
-        }
-        throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh, plus minimal, max "
-                                     "and ultra for DeepSeek", effort));
+    const bool deepseek = provider.empty() || provider == "deepseek";
+    if (deepseek && (effort == "minimal" || effort == "max" || effort == "ultra")) {
+        return;
     }
-    throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh for {}", effort, provider));
+    const auto suffix = deepseek ? ", plus minimal, max and ultra for DeepSeek" : fmt::format(" for {}", provider);
+    throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh{}", effort, suffix));
 }
 
 std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
@@ -448,6 +447,7 @@ std::vector<Endpoint> resolve_endpoints(const Options& options, const Secrets& s
             .auth = service.auth,
             .key = key(service.key_env),
             .key_env = service.key_env,
+            .model_suffix = {},
         });
     }
     for (Endpoint endpoint : options.endpoints) {
@@ -897,7 +897,7 @@ HostConfig build_host_config(const Options& options) {
     config.quiet = options.quiet;
     config.default_loop = kDefaultLoop;
     for (const auto& [name, source] : kExtensions) {
-        const auto service = std::ranges::find(kServices, name, &Service::name);
+        const auto* service = std::ranges::find(kServices, name, &Service::name);
         if (service != std::end(kServices) && service->requires_key &&
             std::ranges::find(config.endpoints, name, &Endpoint::name) == config.endpoints.end()) {
             continue;

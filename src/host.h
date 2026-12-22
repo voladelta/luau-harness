@@ -25,7 +25,7 @@ struct Endpoint {
     Auth auth = Auth::ApiKey;
     std::string key;
     std::string key_env;
-    std::string model_suffix{};
+    std::string model_suffix;
 };
 
 inline constexpr std::string_view kSessionEndpoint = "session";

@@ -31,12 +31,12 @@ std::string google_model(const Options& options, const char* fallback) {
 std::string vertex_url(const std::string& project) {
     const auto location = env_or("HX_VERTEX_LOCATION", "global");
     const auto valid = [](const std::string& value) {
-        return !value.empty() && std::ranges::all_of(value, [](unsigned char c) {
-            return std::isalnum(c) != 0 || c == '-';
-        });
+        return !value.empty() &&
+               std::ranges::all_of(value, [](unsigned char c) { return std::isalnum(c) != 0 || c == '-'; });
     };
     if (!valid(project) || !valid(location)) {
-        throw UsageError("Vertex AI requires HX_VERTEX_PROJECT and HX_VERTEX_LOCATION with letters, digits and hyphens");
+        throw UsageError(
+            "Vertex AI requires HX_VERTEX_PROJECT and HX_VERTEX_LOCATION with letters, digits and hyphens");
     }
     const auto prefix = location == "global" ? std::string() : location + "-";
     const auto base = env_or("HX_VERTEX_BASE_URL", "https://" + prefix + "aiplatform.googleapis.com");
@@ -47,39 +47,40 @@ std::string vertex_url(const std::string& project) {
 
 Provider resolve_provider(const Options& options) {
     const auto project = env_or("HX_VERTEX_PROJECT");
-    const auto name = env_or("HX_PROVIDER", project.empty() ? "gemini" : "vertex");
-    Endpoint session;
-    session.name = kSessionEndpoint;
-    if (name == "deepseek") {
+    Provider provider;
+    provider.name = env_or("HX_PROVIDER", project.empty() ? "gemini" : "vertex");
+    auto& session = provider.session;
+    if (provider.name == "deepseek") {
+        provider.model = options.model.value_or("deepseek-flash");
         session.url = env_or("HX_DEEPSEEK_URL", "https://api.deepseek.com/responses");
         session.auth = Auth::Bearer;
         session.key_env = kDeepSeekKey;
-        return {name, options.model.value_or("deepseek-flash"), std::move(session)};
-    }
-    if (name == "gemini") {
+    } else if (provider.name == "gemini") {
+        provider.model = google_model(options, "gemini-4-helium");
+        provider.key_optional = true;
         session.url = env_or("HX_API_URL", "https://generativelanguage.googleapis.com/v1/interactions");
         session.auth = Auth::GoogleKey;
         session.key_env = kGeminiKey;
-        return {name, google_model(options, "gemini-4-helium"), std::move(session), true};
-    }
-    if (name == "vertex") {
+    } else if (provider.name == "vertex") {
+        provider.model = google_model(options, "gemini-helium");
         session.url = vertex_url(project);
         session.model_suffix = ":streamGenerateContent";
         session.auth = Auth::Bearer;
         session.key_env = kVertexToken;
-        return {name, google_model(options, "gemini-helium"), std::move(session)};
+    } else {
+        const auto endpoint = std::ranges::find(options.endpoints, provider.name, &Endpoint::name);
+        if (endpoint == options.endpoints.end()) {
+            throw UsageError(fmt::format("HX_PROVIDER={0}: configure --endpoint {0}=URL and .hx/ext/_provider_{0}.luau",
+                                         provider.name));
+        }
+        if (!options.model || options.model->empty()) {
+            throw UsageError(fmt::format("HX_PROVIDER={} requires --model NAME", provider.name));
+        }
+        provider.model = *options.model;
+        session = *endpoint;
     }
-    const auto endpoint = std::ranges::find(options.endpoints, name, &Endpoint::name);
-    if (endpoint == options.endpoints.end()) {
-        throw UsageError(fmt::format("HX_PROVIDER={}: configure --endpoint {}=URL and .hx/ext/_provider_{}.luau",
-                                     name, name, name));
-    }
-    if (!options.model || options.model->empty()) {
-        throw UsageError(fmt::format("HX_PROVIDER={} requires --model NAME", name));
-    }
-    session = *endpoint;
     session.name = kSessionEndpoint;
-    return {name, *options.model, std::move(session)};
+    return provider;
 }
 
 }  // namespace hx

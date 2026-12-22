@@ -241,7 +241,9 @@ class VmResource final : public std::pmr::memory_resource {
         alloc_(user_, block, bytes, 0);
     }
 
-    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+    [[nodiscard]] bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+        return this == &other;
+    }
 
     void* user_ = nullptr;
     lua_Alloc alloc_;
