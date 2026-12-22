@@ -1668,9 +1668,13 @@ local function owed(steps: { Step }): { Step }
 			end
 		elseif step.type == "function_call" then
 			if type(step.id) ~= "string" or step.id == "" or not answered[step.id] then
-				table.insert(calls, 1, step)
+				table.insert(calls, step)
 			end
 		end
+	end
+	for i = 1, math.floor(#calls / 2) do
+		local j = #calls + 1 - i
+		calls[i], calls[j] = calls[j], calls[i]
 	end
 	return calls
 end

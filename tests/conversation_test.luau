@@ -108,6 +108,25 @@ t:reply({ { type = "thought", signature = "s" }, { type = "model_output", conten
 check("a reply without calls leaves it idle", t:state(), "idle")
 t:say("and then")
 
+local partial = Conversation.new()
+partial:say("task")
+local batch = {}
+for i = 1, 6 do
+	table.insert(batch, { type = "function_call", id = tostring(i), name = "lua", arguments = {} })
+end
+local pending = partial:reply(batch)
+for i, call in batch do
+	check("reply keeps call " .. i .. " in order", pending[i], call)
+end
+table.insert(partial.steps, { type = "function_result", call_id = "3", name = "lua", result = {} })
+local executed = {}
+partial:answer(function(call)
+	table.insert(executed, call.id)
+	return "ok"
+end)
+check("remaining calls run in original order", table.concat(executed, ","), "1,2,4,5,6")
+check("the completed batch is sound", partial:problem(), nil)
+
 local looked = loop.Conversation.new()
 looked:say("look")
 looked:reply({ { type = "function_call", id = "a", name = "lua", arguments = { code = "see('x.png')" } } })
