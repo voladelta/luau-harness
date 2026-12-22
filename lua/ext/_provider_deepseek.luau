@@ -3,6 +3,8 @@
 
 local deepseek = { stable_prefix = true }
 
+local efforts: { [string]: string } = { minimal = "low", low = "low", max = "max", ultra = "max" }
+
 local function parts(content: { any }, assistant: boolean): { any }
 	local result = json.array({})
 	for _, part in content do
@@ -64,7 +66,7 @@ function deepseek.request(request: any): any
 		instructions = request.system,
 		input = input,
 		tools = tools,
-		reasoning = { effort = if request.effort == "low" then "low" else "high" },
+		reasoning = { effort = efforts[request.effort] or "high" },
 		max_output_tokens = request.max_output_tokens,
 	}
 end

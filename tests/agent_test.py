@@ -825,6 +825,25 @@ end
         for secret in ("fakeuser", "fakepass", "fakequery", "fakefragment"):
             self.assertNotIn(secret, transcript)
 
+    def test_deepseek_effort_mapping(self):
+        env = dict(HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="test-deepseek", HX_DEEPSEEK_URL=self.model.url)
+        message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+        reply = (200, {"status": "completed", "output": [message]})
+        for requested, expected in (("minimal", "low"), ("low", "low"), ("medium", "high"), ("high", "high"),
+                                    ("xhigh", "high"), ("max", "max"), ("ultra", "max")):
+            with self.subTest(effort=requested):
+                done = self.run_hx("--effort", requested, "go", script=[reply], **env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.model.requests[-1]["reasoning"], {"effort": expected})
+        saved = self.run_hx("config", "-l", "--effort", "max")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        done = self.run_hx("go", script=[reply], **env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.model.requests[-1]["reasoning"], {"effort": "max"})
+        refused = self.run_hx("go", HX_PROVIDER="gemini")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("--effort max", refused.stderr)
+
     def test_deepseek_session(self):
         url = self.model.url.removesuffix("/v1/interactions") + "/responses"
         env = dict(HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="test-deepseek", HX_DEEPSEEK_URL=url,

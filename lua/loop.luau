@@ -2553,7 +2553,8 @@ local function validate_agent(name: string, options: AgentOptions)
 	assert(options.copy == nil or type(options.copy) == "boolean", "copy must be a boolean")
 	assert(options.model == nil or type(options.model) == "string" and options.model:find("%S"), "invalid agent model")
 	local effort = options.effort
-	assert(effort == nil or effort == "low" or effort == "medium" or effort == "high" or effort == "xhigh",
+	assert(effort == nil or effort == "low" or effort == "medium" or effort == "high" or effort == "xhigh"
+		or (host.provider == "deepseek" and (effort == "minimal" or effort == "max" or effort == "ultra")),
 		"invalid agent effort")
 	if agent then
 		assert(not options.model or options.model == agent.model, "agent model already set")

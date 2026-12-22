@@ -57,8 +57,8 @@ examples:
 options:
   --model NAME      model to ask: carbon, argon, neon, helium or a full name (default
                     gemini-4-helium)
-  --effort LEVEL    the model's thinking level: low, medium, high or xhigh, where xhigh is high on a
-                    model without it (default high)
+  --effort LEVEL    the model's thinking level: low, medium, high (default) or xhigh. DeepSeek
+                    also accepts minimal, max and ultra
   --workflow NAME   activate a skill as the lead workflow (--no-workflow clears a saved selection)
   --endpoint NAME=URL
                     one more endpoint for host.post(NAME, body), for an extension of yours: its key is
@@ -399,10 +399,18 @@ Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector
     return secrets;
 }
 
-void check_effort(std::string_view effort) {
-    if (std::ranges::find(kEfforts, effort) == std::end(kEfforts)) {
-        throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh", effort));
+void check_effort(std::string_view effort, std::string_view provider = {}) {
+    if (std::ranges::find(kEfforts, effort) != std::end(kEfforts)) {
+        return;
     }
+    if (provider.empty() || provider == "deepseek") {
+        if (effort == "minimal" || effort == "max" || effort == "ultra") {
+            return;
+        }
+        throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh, plus minimal, max "
+                                     "and ultra for DeepSeek", effort));
+    }
+    throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh for {}", effort, provider));
 }
 
 std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
@@ -843,7 +851,6 @@ void apply_config(Options& options, const ConfigStore& store, const fs::path& pr
     merge_endpoints(merged_endpoints, options.endpoints);
     options.endpoints = std::move(merged_endpoints);
 
-    check_effort(options.effort);
     check_combinations(options);
 }
 
@@ -871,7 +878,6 @@ int init_project(bool full) {
 }
 
 HostConfig build_host_config(const Options& options) {
-    check_effort(options.effort);
     const bool stdin_tty = isatty(STDIN_FILENO) != 0;
     if (options.no_input && options.mode == Mode::Agent && options.args.empty() && stdin_tty) {
         throw UsageError("no task, and --no-input forbids the prompt: give the task as arguments or on stdin");
@@ -879,6 +885,7 @@ HostConfig build_host_config(const Options& options) {
 
     HostConfig config;
     auto provider = resolve_provider(options);
+    check_effort(options.effort, provider.name);
     const auto secrets = take_secrets(key_envs(options.endpoints), options.keep_env);
     config.endpoints = resolve_endpoints(options, secrets, provider);
     config.provider = std::move(provider.name);

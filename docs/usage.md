@@ -21,7 +21,7 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | Option | Meaning |
 |---|---|
 | `--model NAME` | the model to ask (default `gemini-4-helium`); `carbon`, `argon`, `neon` and `helium` are the Gemini 4 models |
-| `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), translated by the selected provider. The built-in adapters send `high` for `xhigh` on models outside their supported list |
+| `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), translated by the selected provider. [DeepSeek](providers.md#deepseek) also accepts `minimal`, `max` and `ultra`. Use `max` for its highest effort |
 | `--workflow NAME` | activate a [skill](skills.md) for the lead. `rpi` plans and delegates implementation. `review` looks for regressions. `--no-workflow` clears a saved selection |
 | `--ro PATH` | also allow reading `PATH` |
 | `--rw PATH` | also allow writing `PATH` |

@@ -20,13 +20,18 @@ Export `DEEPSEEK_API_KEY` in your shell. hx reads the environment and leaves dot
 
 ```sh
 HX_PROVIDER=deepseek hx "review the diff"
-HX_PROVIDER=deepseek hx --model deepseek-flash --effort high "review the diff"
+HX_PROVIDER=deepseek hx --model deepseek-flash --effort max "review the diff"
 ```
 
 The first command defaults to Flash and high effort. Saved model and effort settings still apply.
 The second sets both explicitly. The adapter uses the [Responses API](https://api-docs.deepseek.com/api/create-response/)
-at `https://api.deepseek.com/responses`. It sends `low` for low effort and `high` for medium, high
-and xhigh, following [DeepSeek's effort mapping](https://api-docs.deepseek.com/guides/thinking_mode/).
+at `https://api.deepseek.com/responses`. It follows [DeepSeek's effort mapping](https://api-docs.deepseek.com/guides/thinking_mode/).
+
+| Requested effort | Sent as `reasoning.effort` |
+|---|---|
+| `minimal`, `low` | `low` |
+| `medium`, `high`, `xhigh` | `high` |
+| `max`, `ultra` | `max` |
 
 The [Responses API is stateless](https://api-docs.deepseek.com/guides/responses_api/).
 hx sends the full history, including reasoning items and tool outputs, on each request.

@@ -46,6 +46,7 @@ hx --workflow NAME [options] TASK...  lead with a skill such as rpi or review
 - Start it in the project directory. It refuses `/`, the home directory and any directory that holds it.
 - The default provider uses `GEMINI_API_KEY`. Setting `HX_VERTEX_PROJECT` selects Vertex with `HX_VERTEX_TOKEN`.
   `HX_PROVIDER=deepseek` uses `DEEPSEEK_API_KEY` with `deepseek-flash` and high effort by default.
+  For maximum DeepSeek effort use `--effort max`. DeepSeek maps `ultra` to `max`, `xhigh` to `high` and `minimal` to `low`.
   `HX_PROVIDER` can also select `gemini`, `vertex` or a named endpoint. For a custom provider, add
   `.hx/ext/_provider_NAME.luau`, set `NAME_API_KEY` and pass `--endpoint NAME=URL --model ID` (see `docs/providers.md`).
 - For Gemini, `--model carbon|argon|neon|helium|NAME` picks the model,
