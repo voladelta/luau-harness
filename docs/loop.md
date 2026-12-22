@@ -219,11 +219,15 @@ The Interactions API accepts one shape of history only: every `function_call` is
 `function_result`, and the model is asked only after the user's input or a result. The loop keeps the history
 in a `Conversation` whose state is read off its steps, and each operation is legal in some states only:
 
-| State | The steps end with | Legal operations |
+| State | History | Allowed operations |
 |---|---|---|
-| `idle` | nothing, or a finished reply | `say` |
-| `ready` | the user's input, or the results of every call | `say`, `reply` |
-| `owing` | a call with no result | `answer`, `abandon` |
+| `idle` | Empty or a finished reply | `say`, `restart` |
+| `ready` | User input or a complete batch of results | `say`, `restart`, `reply` |
+| `owing` | At least one unanswered call | `answer` |
+
+`abandon` answers every outstanding call with an error and otherwise does nothing. A fork, a restored
+session and a restart with retained steps all derive their state from the resulting history. Once the
+first result arrives, only results may follow until every call in that batch has an answer.
 
 An illegal operation raises and changes nothing, so an interrupt, a cut-off reply or a compaction cannot leave
 a history the API would reject. `tests/conversation_test.luau` checks this with a random walk over every

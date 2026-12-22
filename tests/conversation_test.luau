@@ -119,6 +119,16 @@ for i, call in batch do
 	check("reply keeps call " .. i .. " in order", pending[i], call)
 end
 table.insert(partial.steps, { type = "function_result", call_id = "3", name = "lua", result = {} })
+check("partial results still owe calls", partial:state(), "owing")
+local resumed = Conversation.new()
+resumed.steps = json.decode(json.encode(partial.steps))
+check("restored partial results still owe calls", resumed:state(), "owing")
+resumed:abandon("interrupted")
+check("abandon completes the restored batch", resumed:state(), "ready")
+check("abandon answers only missing calls", #resumed.steps, 13)
+check("abandon leaves valid history", resumed:problem(), nil)
+check("a fork before the calls is ready", resumed:fork(1):state(), "ready")
+check("a fork inside the batch owes results", resumed:fork(8):state(), "owing")
 local executed = {}
 partial:answer(function(call)
 	table.insert(executed, call.id)
@@ -166,6 +176,8 @@ broken("call with empty id", { said, { type = "function_call", id = "", name = "
 broken("call with non-string id", { said, { type = "function_call", id = 123, name = "bash", arguments = {} } }, "without an id")
 broken("duplicate open call id", { said, use, use }, "repeats tool call id a")
 broken("result without call_id", { said, use, { type = "function_result", name = "bash", result = {} } }, "was not made")
+broken("new call during a partial batch",
+	{ said, use, { type = "function_call", id = "b" }, result, { type = "function_call", id = "c" } }, "unanswered")
 broken("partially answered calls before model output",
 	{ said, use, { type = "function_call", id = "b", name = "bash", arguments = {} }, result,
 		{ type = "model_output", content = { { type = "text", text = "x" } } } }, "unanswered")

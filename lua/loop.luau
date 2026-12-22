@@ -1648,6 +1648,13 @@ type ConversationFields = {
 }
 type Conversation = typeof(setmetatable({} :: ConversationFields, Conversation))
 type State = "idle" | "ready" | "owing"
+type Operation = "say" | "reply" | "answer" | "restart"
+
+local allowed: { [State]: { [Operation]: boolean } } = {
+	idle = { say = true, restart = true },
+	ready = { say = true, restart = true, reply = true },
+	owing = { answer = true },
+}
 
 function Conversation.new(model: string?): Conversation
 	return setmetatable({ steps = {}, model = model, on_answer = nil }, Conversation)
@@ -1662,14 +1669,10 @@ local function owed(steps: { Step }): { Step }
 			continue
 		elseif step.type == "user_input" then
 			break
-		elseif step.type == "function_result" then
-			if type(step.call_id) == "string" and step.call_id ~= "" then
-				answered[step.call_id] = true
-			end
-		elseif step.type == "function_call" then
-			if type(step.id) ~= "string" or step.id == "" or not answered[step.id] then
-				table.insert(calls, step)
-			end
+		elseif step.type == "function_result" and type(step.call_id) == "string" and step.call_id ~= "" then
+			answered[step.call_id] = true
+		elseif step.type == "function_call" and not (step.id and answered[step.id]) then
+			table.insert(calls, step)
 		end
 	end
 	for i = 1, math.floor(#calls / 2) do
@@ -1679,28 +1682,32 @@ local function owed(steps: { Step }): { Step }
 	return calls
 end
 
-function Conversation.state(self: Conversation): State
-	local last = self.steps[#self.steps]
-	if not last then
-		return "idle"
-	elseif #owed(self.steps) > 0 then
-		return "owing"
+local function inspect(steps: { Step }): (State, { Step })
+	local calls = owed(steps)
+	if #calls > 0 then
+		return "owing", calls
 	end
-	return if last.type == "user_input" or last.type == "function_result" then "ready" else "idle"
+	local last = steps[#steps]
+	if last and (last.type == "user_input" or last.type == "function_result") then
+		return "ready", calls
+	end
+	return "idle", calls
 end
 
-local function expect(self: Conversation, operation: string, ...: State)
-	local now = self:state()
-	for _, allowed in { ... } do
-		if now == allowed then
-			return
-		end
+function Conversation.state(self: Conversation): State
+	return (inspect(self.steps))
+end
+
+local function expect(self: Conversation, operation: Operation): { Step }
+	local state, calls = inspect(self.steps)
+	if not allowed[state][operation] then
+		error(("conversation: cannot %s while %s"):format(operation, state), 3)
 	end
-	error(("conversation: cannot %s while %s"):format(operation, now), 3)
+	return calls
 end
 
 function Conversation.say(self: Conversation, text: string)
-	expect(self, "say", "idle", "ready")
+	expect(self, "say")
 	local last = self.steps[#self.steps]
 	if last and last.type == "user_input" then
 		table.insert(last.content :: { Part }, { type = "text", text = text })
@@ -1732,7 +1739,7 @@ local function reply_problem(steps: { Step }, offset: number): string?
 end
 
 function Conversation.reply(self: Conversation, steps: { Step }): { Step }
-	expect(self, "reply", "ready")
+	expect(self, "reply")
 	local problem = reply_problem(steps, #self.steps)
 	if problem then
 		error("conversation: " .. problem, 0)
@@ -1802,10 +1809,10 @@ local function trim_media(steps: { Step })
 end
 
 function Conversation.answer(self: Conversation, run: (Step) -> (string, boolean?, { Part }?))
-	expect(self, "answer", "owing")
+	local calls = expect(self, "answer")
 	local results: { Step } = {}
 	local added_media = false
-	for _, call in owed(self.steps) do
+	for _, call in calls do
 		local text, failed, images = run(call)
 		local result: { Part } = { { type = "text", text = text } }
 		if images then
@@ -1837,7 +1844,7 @@ function Conversation.abandon(self: Conversation, reason: string)
 end
 
 function Conversation.restart(self: Conversation, text: string, tail: { Step }?)
-	expect(self, "restart", "idle", "ready")
+	expect(self, "restart")
 	table.clear(self.steps)
 	self:say(text)
 	if tail then
@@ -1858,16 +1865,15 @@ end
 function Conversation.problem(self: Conversation): string?
 	local open: { [string]: boolean } = {}
 	local unanswered = 0
-	local answering = false
+	local phase: "model" | "results" = "model"
 	for i, step in self.steps do
 		if type(step) ~= "table" then
 			return ("step %d is not a step"):format(i)
 		elseif i == 1 and step.type ~= "user_input" then
 			return "step 1 is the model's, where the user should speak"
+		elseif phase == "results" and step.type ~= "function_result" then
+			return ("step %d leaves a tool call unanswered"):format(i)
 		elseif step.type == "function_call" then
-			if answering then
-				return ("step %d leaves a tool call unanswered"):format(i)
-			end
 			local id = step.id
 			if type(id) ~= "string" or id == "" then
 				return ("step %d is a tool call without an id"):format(i)
@@ -1884,10 +1890,8 @@ function Conversation.problem(self: Conversation): string?
 			end
 			open[call_id] = nil
 			unanswered -= 1
-			answering = unanswered > 0
+			phase = if unanswered > 0 then "results" else "model"
 		elseif step.type == "user_input" and unanswered > 0 then
-			return ("step %d leaves a tool call unanswered"):format(i)
-		elseif answering then
 			return ("step %d leaves a tool call unanswered"):format(i)
 		end
 	end
@@ -1895,7 +1899,8 @@ function Conversation.problem(self: Conversation): string?
 end
 
 local function ask(system: string, talk: Conversation, effort: string?): Reply
-	local problem = talk:state() ~= "ready" and "it is " .. talk:state() .. ", not ready" or talk:problem()
+	local state = talk:state()
+	local problem = if state == "ready" then talk:problem() else "it is " .. state .. ", not ready"
 	if problem then
 		error("this conversation cannot be sent: " .. problem, 0)
 	end
