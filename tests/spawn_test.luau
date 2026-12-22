@@ -51,6 +51,14 @@ check("as an error", done[returns_number].ok, false)
 check("a long result comes back whole", #done[big].text, 3000000)
 check("the parent's globals are its own", shared, "the parent's")
 
+local oversized = host.spawn(function()
+	return string.rep("x", 256 * 1024 * 1024 + 1)
+end)
+local over_id, over_ok, over_text = host.wait(30)
+check("an oversized result identifies the child", over_id, oversized)
+check("an oversized result is an error", over_ok, false)
+has("the error names the limit", over_text, "256 MiB")
+
 local began = os.clock()
 for _ = 1, 4 do
 	host.spawn(function()
@@ -206,6 +214,9 @@ has("refused by the wall", why, "Permission denied")
 check("nor read it", kept, "nil")
 check("and which stays as it was", host.read("kept.txt"), "the project's\n")
 local parent_tmp = host.env("TMPDIR") :: string
+local before_invalid = #host.list(parent_tmp)
+raises("a missing child function", "function expected", host.spawn, { cwd = apart }, 42)
+check("invalid spawn leaves no scratch directory", #host.list(parent_tmp), before_invalid)
 local own_tmp = host.spawn({ cwd = apart }, function()
 	local mine = host.env("TMPDIR") :: string
 	return table.concat({ tostring(mine ~= parent_tmp), tostring(mine:sub(1, #parent_tmp) == parent_tmp),

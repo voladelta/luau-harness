@@ -417,6 +417,13 @@ bool confirm_permission(const PermissionRequest& request) {
 int supervise_permissions(hx::Options options) {
     const SessionDirs dirs(project_path(), options.quiet);
     constexpr std::array kSignals{SIGINT, SIGTERM, SIGHUP};
+    sigset_t stops{};
+    sigemptyset(&stops);
+    for (const int sig : kSignals) {
+        sigaddset(&stops, sig);
+    }
+    sigset_t before{};
+    pthread_sigmask(SIG_BLOCK, &stops, &before);
     struct sigaction relay{};
     relay.sa_sigaction = forward_permission_signal;
     relay.sa_flags = SA_SIGINFO;
@@ -445,6 +452,7 @@ int supervise_permissions(hx::Options options) {
             for (std::size_t i = 0; i < kSignals.size(); ++i) {
                 sigaction(kSignals.at(i), &original.at(i), nullptr);
             }
+            pthread_sigmask(SIG_SETMASK, &before, nullptr);
             if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor) {
                 _exit(kExitFailure);
             }
@@ -460,6 +468,7 @@ int supervise_permissions(hx::Options options) {
             _exit(status);
         }
         permission_worker = pid;
+        pthread_sigmask(SIG_SETMASK, &before, nullptr);
         child.reset();
         std::optional<PermissionRequest> approved;
         bool restart = false;
@@ -475,6 +484,7 @@ int supervise_permissions(hx::Options options) {
             if (std::cmp_less_equal(got, buffer.size())) {
                 const std::string_view message(buffer.data(), static_cast<std::size_t>(got));
                 if (message == "+" && approved) {
+                    pthread_sigmask(SIG_BLOCK, &stops, nullptr);
                     restart = true;
                     break;
                 }

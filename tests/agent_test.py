@@ -2188,6 +2188,37 @@ end
         self.assertTrue(os.path.exists(os.path.join(outside, name, "kept")))
         self.assertFalse(os.path.exists(os.path.join(self.project, "moved", name)))
 
+    def test_supervisor_forwards_sigterm_during_worker_fork(self):
+        hook = os.path.join(self.root, "atfork.so")
+        subprocess.run(["c++", "-shared", "-fPIC", "-pthread", "-x", "c++", "-", "-o", hook],
+                       check=True, text=True, input="""
+#include <pthread.h>
+#include <signal.h>
+
+static void stop_supervisor() {
+    struct sigaction action{};
+    sigaction(SIGTERM, nullptr, &action);
+    if (action.sa_flags & SA_SIGINFO) {
+        raise(SIGTERM);
+    }
+}
+
+__attribute__((constructor)) static void setup() {
+    pthread_atfork(nullptr, stop_supervisor, nullptr);
+}
+""")
+        libs = subprocess.check_output(["ldd", HX], text=True)
+        preload = re.findall(r"libasan[^ ]* => (\S+)", libs) + [hook]
+        self.overlay('M.main = function() print("ran") return 0 end')
+        master, slave = pty.openpty()
+        try:
+            done = subprocess.run([HX, "go"], cwd=self.project, env=self.env(LD_PRELOAD=":".join(preload)),
+                                  stdin=slave, capture_output=True, text=True, timeout=15)
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertEqual((done.returncode, done.stdout), (143, ""), done.stderr)
+
     def test_sigterm_and_sighup_end_the_run_with_143_and_leave_its_log(self):
         os.makedirs(os.path.join(self.project, ".hx"))
         for sent in (signal.SIGTERM, signal.SIGHUP):

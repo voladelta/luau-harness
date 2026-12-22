@@ -2155,6 +2155,7 @@ function M.turn(system: string, talk: Conversation)
 		save(system, talk.steps, path)
 	end
 	if not ok then
+		talk.replies = nil
 		error(err, 0)
 	end
 end

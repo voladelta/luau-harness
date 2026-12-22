@@ -87,6 +87,16 @@ check("clip falls back to bytes when a line is too wide", parts, '["a\\nbbbb","b
 count, parts = clipped(host.clip(string.rep("\u{e9}", 10), 7))
 check("clip stays on a character boundary", parts, '["é","é"]')
 
+for _, char in { "é", "雪", "😀" } do
+	count, parts = clipped(host.clip(string.rep(char, 3), 2 * #char))
+	check("clip keeps a complete " .. char, parts, json.encode({ char, char }))
+	count, parts = clipped(host.clip(string.rep(char, 3), 2 * (#char - 1)))
+	check("clip removes an incomplete " .. char, parts, '["",""]')
+end
+local unicode = host.sh("head -c 8388604 /dev/zero; printf '😀'; head -c 8388609 /dev/zero")
+check("shell clipping counts only the missing middle byte", unicode.omitted, 1)
+check("shell clipping keeps the last complete character", unicode.out:sub(8388605, 8388608), "😀")
+
 raises("host.cpus rejects non-number entries", "is not a CPU this process may run on", host.cpus, { "foo" })
 raises("host.cpus rejects boolean entries", "is not a CPU this process may run on", host.cpus, { false })
 raises("host.cpus rejects numeric strings", "is not a CPU this process may run on", host.cpus, { "0" })

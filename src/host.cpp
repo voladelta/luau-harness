@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <csignal>
@@ -222,6 +223,10 @@ std::string result_text(lua_State* L, bool& returned) {
     if (lua_type(L, -1) == LUA_TSTRING) {
         std::size_t length = 0;
         const char* text = lua_tolstring(L, -1, &length);
+        if (length > kMaxResponse) {
+            returned = false;
+            return "host.spawn: the child result exceeds 256 MiB";
+        }
         return {text, length};
     }
     const bool was_returned = std::exchange(returned, false);
@@ -439,13 +444,15 @@ std::string_view cut_head(std::string_view head) {
     if (const std::size_t line = head.rfind('\n'); line != std::string_view::npos && 2 * (line + 1) > head.size()) {
         return head.substr(0, line + 1);
     }
-    while (!head.empty() && continues(head.back())) {
-        head.remove_suffix(1);
+    std::size_t end = head.size();
+    while (end > 0 && continues(head[end - 1])) {
+        --end;
     }
-    if (!head.empty() && static_cast<unsigned char>(head.back()) >= 0xC0U) {
-        head.remove_suffix(1);
+    if (end == 0) {
+        return {};
     }
-    return head;
+    const int width = std::countl_one(static_cast<unsigned char>(head[end - 1]));
+    return std::cmp_greater(width, head.size() - end + 1) ? head.substr(0, end - 1) : head;
 }
 
 std::string_view cut_tail(std::string_view tail) {
@@ -733,6 +740,19 @@ int Host::l_spawn(lua_State* L) {
         cwd = dir.string();
         lua_pop(L, 1);
         lua_remove(L, 1);
+    }
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    if (host.is_child_) {
+        luaL_error(L, "host.spawn: a spawned child cannot spawn");
+    }
+    if (host.spawned_.size() >= kMaxSpawned) {
+        luaL_error(L,
+                   "host.spawn: %d children are running or not yet waited for, which is the most; host.wait "
+                   "takes one off the list",
+                   static_cast<int>(kMaxSpawned));
+    }
+    raise_if_signaled(L);
+    if (!cwd.empty()) {
         tmp = (std::filesystem::path(env_or("TMPDIR", "/tmp")) / "spawn-XXXXXX").string();
         if (mkdtemp(tmp.data()) == nullptr) {
             luaL_error(L, "host.spawn: cannot make the child's TMPDIR: %s", error_text().c_str());
@@ -748,17 +768,6 @@ int Host::l_spawn(lua_State* L) {
             }
         }
     }
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    if (host.is_child_) {
-        luaL_error(L, "host.spawn: a spawned child cannot spawn");
-    }
-    if (host.spawned_.size() >= kMaxSpawned) {
-        luaL_error(L,
-                   "host.spawn: %d children are running or not yet waited for, which is the most; host.wait "
-                   "takes one off the list",
-                   static_cast<int>(kMaxSpawned));
-    }
-    raise_if_signaled(L);
     auto [reader, writer] = make_pipe(L);
     host.curl_.reset();
     static_cast<void>(std::fflush(nullptr));
@@ -816,7 +825,7 @@ void drain_spawned(UniqueFd& result, std::string& data, bool& ended) {
     std::array<char, kBufferSize> buffer{};
     while (!ended) {
         const ssize_t n = read(result.get(), buffer.data(), buffer.size());
-        if (n > 0 && data.size() + static_cast<std::size_t>(n) <= kMaxResponse) {
+        if (n > 0 && data.size() + static_cast<std::size_t>(n) <= kHeaderSize + kMaxResponse) {
             data.append(buffer.data(), static_cast<std::size_t>(n));
         } else if (n >= 0) {
             result.reset();

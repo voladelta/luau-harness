@@ -259,4 +259,16 @@ check("multi-call batch keeps later media within limit",
 	batch_talk.steps[6].result[2] == doc1 and batch_talk.steps[7].result[2] == img2, true)
 loop.session_image_bytes = saved_session_bytes
 
+local retry = Conversation.new()
+retry:say("task")
+loop.max_replies = 1
+loop.request = function()
+	error("request failed", 0)
+end
+checks.raises("a failed turn", "request failed", loop.turn, "system", retry)
+loop.request = function()
+	return { status = "completed", steps = { { type = "model_output", content = { { type = "text", text = "done" } } } } }
+end
+check("retrying a turn has a fresh reply budget", pcall(loop.turn, "system", retry), true)
+
 checks.done("conversation")
