@@ -137,12 +137,30 @@ check("and empty body is string", empty.body, "")
 local _, huge_err = pcall(http.request, base .. "/huge", { timeout = 3 })
 check("a body declared over 64 MiB raises before it arrives", huge_err,
 	"http.request " .. base .. "/huge: the response body: larger than 64 MiB")
+local private = "http://user:pass@127.0.0.1:" .. port .. "/huge#secret"
+local _, private_err = pcall(http.request, private)
+check("a size error omits credentials and fragments", private_err, huge_err)
 local _, stream_err = pcall(http.request, base .. "/huge-stream")
 check("a body that grows past 64 MiB raises", stream_err,
 	"http.request " .. base .. "/huge-stream: the response body: larger than 64 MiB")
 
 local _, err = pcall(http.request, "http://127.0.0.1:1/")
 has("a failed connection raises", err, "http.request http://127.0.0.1:1/: curl:")
+local real_sh = host.sh
+local target = "user:pass@example.test/path?token=secret"
+local sent
+host.sh = function(command: any, options: any): any
+	if command[1] == "curl" then
+		sent = command[#command]
+		return { code = 3, out = "curl: (3) invalid URL " .. sent }
+	end
+	return real_sh(command, options)
+end
+local _, echoed = pcall(http.request, target)
+host.sh = real_sh
+check("curl receives the original URL", sent, target)
+check("curl diagnostics cannot repeat a private URL", echoed, "http.request example.test/path: curl exited with status 3")
+
 local _, slow_err = pcall(http.request, base .. "/slow", { timeout = 0.2 })
 has("a request past its timeout raises what curl says", slow_err, "http.request " .. base .. "/slow: curl: (28)")
 host.sh(("(for _ in $(seq 50); do pkill -KILL -f '[c]url .*%s/slow' && break; sleep 0.1; done) >/dev/null 2>&1 &"):format(base))

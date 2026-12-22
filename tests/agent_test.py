@@ -808,6 +808,23 @@ end
         self.assertIn("This session started on 2001-02-03", prompt)
         self.assertIn("Use the new build command.", prompt)
 
+    def test_http_failure_keeps_url_secrets_out_of_the_session(self):
+        self.overlay("")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{sock.getsockname()[1]}/check"
+            with open(os.path.join(self.project, "target"), "w") as f:
+                f.write(f"http://fakeuser:fakepass@{address}?token=fakequery#fakefragment")
+            code = 'return ext("http").request((host.read("target")), {timeout=2})'
+            done = self.run_hx("check connection", script=[call("lua", {"code": code}), say("finished")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"http.request http://{address}: curl exited with status 7", self.tool_results()[0])
+        logs = os.path.join(self.project, ".hx", "log")
+        name, = [name for name in os.listdir(logs) if name.endswith(".json")]
+        transcript = done.stderr + done.stdout + json.dumps(self.model.requests) + read(logs, name)
+        for secret in ("fakeuser", "fakepass", "fakequery", "fakefragment"):
+            self.assertNotIn(secret, transcript)
+
     def test_deepseek_session(self):
         url = self.model.url.removesuffix("/v1/interactions") + "/responses"
         env = dict(HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="test-deepseek", HX_DEEPSEEK_URL=url,

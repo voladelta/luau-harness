@@ -60,7 +60,8 @@ end
 
 local function safe_url(url: string): string
 	local clean = url:gsub("%c", ""):gsub("[?#].*$", "")
-	return (clean:gsub("^(%a[%w+.-]*://)[^/@]+@", "%1"))
+	local prefix = clean:match("^%a[%w+.-]*:/+") or clean:match("^/+") or ""
+	return prefix .. (clean:sub(#prefix + 1):gsub("^[^/]*@", ""))
 end
 
 function M.request(url: string, options: Options?): { status: number, headers: { [string]: string }, body: string }
@@ -103,8 +104,9 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 		headers["Content-Type"] = "application/json"
 	end
 
+	local display = safe_url(url)
 	if not host.quiet then
-		host.log(("  http %s %s"):format(method or (if body ~= nil then "POST" else "GET"), safe_url(url)))
+		host.log(("  http %s %s"):format(method or (if body ~= nil then "POST" else "GET"), display))
 	end
 
 	seq += 1
@@ -172,26 +174,26 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 		stale = {}
 	end
 	if not ok then
-		error(result, 0)
+		error(if display == url then result else "http.request " .. display .. ": request failed", 0)
 	end
 	if result.code == 63 then
-		error(("http.request %s: the response body: %s"):format(url, too_large), 0)
+		error(("http.request %s: the response body: %s"):format(display, too_large), 0)
 	end
 	if result.code ~= 0 then
-		local detail = (tostring(result.out or ""):gsub("%s+$", ""))
+		local detail = if display == url then (tostring(result.out or ""):gsub("%s+$", "")) else ""
 		if detail == "" then
 			detail = if result.timed_out
 				then ("timed out after %g s"):format(timeout)
 				elseif result.signal then ("killed by signal %d"):format(result.signal)
 				else ("curl exited with status %s"):format(tostring(result.code))
 		end
-		error(("http.request %s: %s"):format(url, detail), 0)
+		error(("http.request %s: %s"):format(display, detail), 0)
 	end
 	if not head then
-		error(("http.request %s: the response headers: %s"):format(url, without_path(head_err, head_file)), 0)
+		error(("http.request %s: the response headers: %s"):format(display, without_path(head_err, head_file)), 0)
 	end
 	if not data then
-		error(("http.request %s: the response body: %s"):format(url, without_path(data_err, body_file)), 0)
+		error(("http.request %s: the response body: %s"):format(display, without_path(data_err, body_file)), 0)
 	end
 	local status, response = last_block(head)
 	return { status = status, headers = response, body = data }
