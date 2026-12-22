@@ -20,6 +20,9 @@ check("walk lists every entry under a directory, sorted, but .git", walk(),
 check("a glob with ** matches at the top too", walk({ glob = "**/*.luau" }), "src/a/b/c.luau top.luau")
 check("a * stays inside its directory", walk({ glob = "src/*.cpp" }), "src/a.cpp")
 check("a glob with no slash matches names at any depth", walk({ glob = "*.cpp" }), "src/a.cpp src/a/b.cpp")
+check("a path glob matches across siblings and depths", walk({ glob = "src/**/[ab].?pp" }), "src/a.cpp src/a/b.cpp")
+check("a trailing ** requires a descendant", walk({ glob = "src/a/**" }), "src/a/b.cpp src/a/b/ src/a/b/c.luau")
+check("consecutive ** can both match zero directories", walk({ glob = "**/**/*.luau" }), "src/a/b/c.luau top.luau")
 check("depth 1 is the directory's own entries", walk({ depth = 1 }), ".hidden link src/ top.luau")
 check("depth 2", walk({ depth = 2, glob = "src/**" }), "src/a.cpp src/a/")
 local deep = dir .. "deep/"

@@ -12,7 +12,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -143,49 +142,49 @@ bool replace_file(const std::filesystem::path& target, mode_t mode, std::string_
     return true;
 }
 
-std::vector<std::string_view> segments(std::string_view path) {
-    std::vector<std::string_view> parts;
-    while (!path.empty()) {
-        const std::size_t slash = path.find('/');
-        const std::string_view part = path.substr(0, slash);
-        if (!part.empty()) {
-            parts.push_back(part);
+class PathGlob {
+  public:
+    explicit PathGlob(std::string_view glob) {
+        while (!glob.empty()) {
+            const auto slash = glob.find('/');
+            if (slash != 0) {
+                pattern_.emplace_back(glob.substr(0, slash));
+            }
+            if (slash == std::string_view::npos) {
+                break;
+            }
+            glob.remove_prefix(slash + 1);
         }
-        path = slash == std::string_view::npos ? std::string_view{} : path.substr(slash + 1);
     }
-    return parts;
-}
 
-bool matches(std::span<const std::string_view> glob, std::span<const std::string_view> path) {
-    std::vector<bool> dp(path.size() + 1, false);
-    dp[path.size()] = true;
-    for (std::size_t i = glob.size(); i-- > 0;) {
-        std::vector<bool> cur(path.size() + 1, false);
-        if (glob[i] == "**") {
-            if (i + 1 == glob.size()) {
-                for (std::size_t j = 0; j < path.size(); ++j) {
-                    cur[j] = true;
+    bool matches(std::size_t depth, std::string name) {
+        path_.resize(depth + 1);
+        path_[depth] = std::move(name);
+        row_.assign(path_.size() + 1, 0);
+        row_.back() = 1;
+        for (std::size_t i = pattern_.size(); i-- > 0;) {
+            if (pattern_[i] == "**") {
+                for (std::size_t j = path_.size(); j-- > 0;) {
+                    row_[j] = row_[j] || row_[j + 1];
+                }
+                if (i + 1 == pattern_.size()) {
+                    row_.back() = 0;
                 }
             } else {
-                bool seen = false;
-                for (std::size_t j = path.size() + 1; j-- > 0;) {
-                    seen = seen || dp[j];
-                    cur[j] = seen;
+                for (std::size_t j = 0; j < path_.size(); ++j) {
+                    row_[j] = row_[j + 1] && fnmatch(pattern_[i].c_str(), path_[j].c_str(), 0) == 0;
                 }
-            }
-        } else {
-            const std::string segment(glob[i]);
-            for (std::size_t j = 0; j < path.size(); ++j) {
-                if (dp[j + 1]) {
-                    const std::string name(path[j]);
-                    cur[j] = fnmatch(segment.c_str(), name.c_str(), 0) == 0;
-                }
+                row_.back() = 0;
             }
         }
-        dp = std::move(cur);
+        return row_.front() != 0;
     }
-    return dp[0];
-}
+
+  private:
+    std::vector<std::string> pattern_;
+    std::vector<std::string> path_;
+    std::vector<unsigned char> row_;
+};
 
 const char* kind_of(mode_t mode) {
     if (S_ISREG(mode)) {
@@ -354,7 +353,7 @@ int l_walk(lua_State* L) {
         lua_pop(L, 1);
     }
     const bool by_name = glob.find('/') == std::string::npos;
-    const std::vector<std::string_view> pattern = segments(glob);
+    PathGlob pattern(glob);
 
     std::error_code ec;
     std::vector<std::string> paths;
@@ -373,7 +372,7 @@ int l_walk(lua_State* L) {
         Host::check_deadline(L);
         std::error_code type_ec;
         const bool dir = it->is_directory(type_ec) && !it->is_symlink(type_ec);
-        const std::string name = it->path().filename().string();
+        std::string name = it->path().filename().string();
         if (dir && name == ".git") {
             it.disable_recursion_pending();
             continue;
@@ -381,17 +380,17 @@ int l_walk(lua_State* L) {
         if (dir && static_cast<double>(it.depth() + 1) >= depth) {
             it.disable_recursion_pending();
         }
-        std::string relative = it->path().lexically_relative(base).generic_string();
-        if (!glob.empty()) {
-            const std::vector<std::string_view> parts = segments(relative);
-            const bool hit = by_name ? fnmatch(glob.c_str(), name.c_str(), 0) == 0 : matches(pattern, parts);
-            if (!hit) {
+        if (by_name) {
+            if (!glob.empty() && fnmatch(glob.c_str(), name.c_str(), 0) != 0) {
                 continue;
             }
+        } else if (!pattern.matches(static_cast<std::size_t>(it.depth()), std::move(name))) {
+            continue;
         }
         if (paths.size() == kMaxWalk) {
             return fail(L, fmt::format("{}: more than {} entries; narrow it with depth or glob", root, kMaxWalk));
         }
+        std::string relative = it->path().lexically_relative(base).generic_string();
         if (dir) {
             relative.push_back('/');
         }
