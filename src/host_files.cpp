@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <iterator>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -145,44 +147,35 @@ bool replace_file(const std::filesystem::path& target, mode_t mode, std::string_
 class PathGlob {
   public:
     explicit PathGlob(std::string_view glob) {
-        while (!glob.empty()) {
-            const auto slash = glob.find('/');
-            if (slash != 0) {
-                pattern_.emplace_back(glob.substr(0, slash));
+        for (const auto part : std::views::split(glob, '/')) {
+            if (!part.empty()) {
+                pattern_.emplace_back(part.begin(), part.end());
             }
-            if (slash == std::string_view::npos) {
-                break;
-            }
-            glob.remove_prefix(slash + 1);
         }
     }
 
-    bool matches(std::size_t depth, std::string name) {
-        path_.resize(depth + 1);
-        path_[depth] = std::move(name);
-        row_.assign(path_.size() + 1, 0);
+    bool matches(const std::filesystem::path& path, std::size_t count) {
+        const auto first = std::prev(path.end(), static_cast<std::ptrdiff_t>(count));
+        row_.assign(count + 1, 0);
         row_.back() = 1;
-        for (std::size_t i = pattern_.size(); i-- > 0;) {
-            if (pattern_[i] == "**") {
-                for (std::size_t j = path_.size(); j-- > 0;) {
+        for (const auto& segment : std::views::reverse(pattern_)) {
+            if (segment == "**") {
+                for (std::size_t j = count; j-- > 0;) {
                     row_[j] = row_[j] || row_[j + 1];
                 }
-                if (i + 1 == pattern_.size()) {
-                    row_.back() = 0;
-                }
             } else {
-                for (std::size_t j = 0; j < path_.size(); ++j) {
-                    row_[j] = row_[j + 1] && fnmatch(pattern_[i].c_str(), path_[j].c_str(), 0) == 0;
+                auto part = first;
+                for (std::size_t j = 0; j < count; ++j, ++part) {
+                    row_[j] = row_[j + 1] && fnmatch(segment.c_str(), part->c_str(), 0) == 0;
                 }
-                row_.back() = 0;
             }
+            row_.back() = 0;
         }
         return row_.front() != 0;
     }
 
   private:
     std::vector<std::string> pattern_;
-    std::vector<std::string> path_;
     std::vector<unsigned char> row_;
 };
 
@@ -372,8 +365,8 @@ int l_walk(lua_State* L) {
         Host::check_deadline(L);
         std::error_code type_ec;
         const bool dir = it->is_directory(type_ec) && !it->is_symlink(type_ec);
-        std::string name = it->path().filename().string();
-        if (dir && name == ".git") {
+        const auto& path = it->path();
+        if (dir && path.filename() == ".git") {
             it.disable_recursion_pending();
             continue;
         }
@@ -381,16 +374,16 @@ int l_walk(lua_State* L) {
             it.disable_recursion_pending();
         }
         if (by_name) {
-            if (!glob.empty() && fnmatch(glob.c_str(), name.c_str(), 0) != 0) {
+            if (!glob.empty() && fnmatch(glob.c_str(), path.filename().c_str(), 0) != 0) {
                 continue;
             }
-        } else if (!pattern.matches(static_cast<std::size_t>(it.depth()), std::move(name))) {
+        } else if (!pattern.matches(path, static_cast<std::size_t>(it.depth()) + 1)) {
             continue;
         }
         if (paths.size() == kMaxWalk) {
             return fail(L, fmt::format("{}: more than {} entries; narrow it with depth or glob", root, kMaxWalk));
         }
-        std::string relative = it->path().lexically_relative(base).generic_string();
+        std::string relative = path.lexically_relative(base).generic_string();
         if (dir) {
             relative.push_back('/');
         }

@@ -27,6 +27,8 @@ check("depth 1 is the directory's own entries", walk({ depth = 1 }), ".hidden li
 check("depth 2", walk({ depth = 2, glob = "src/**" }), "src/a.cpp src/a/")
 local deep = dir .. "deep/"
 host.write(deep .. string.rep("d/", 26) .. "file.txt", "x")
+check("a path glob starts at the supplied root", table.concat(host.walk(dir .. "src/./", { glob = "a/*/*.luau" }), " "), "a/b/c.luau")
+check("a path glob excludes the root name", #host.walk(dir .. "src", { glob = "src/**" }), 0)
 local glob_start = os.clock()
 check("a glob of many ** matches nothing", #host.walk(deep, { glob = string.rep("**/", 10) .. "nope.txt" }), 0)
 check("and takes time in step with the path, not every way to split it", os.clock() - glob_start < 5, true)
