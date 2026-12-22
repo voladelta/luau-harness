@@ -46,7 +46,7 @@ model to type fails a test.
 The Luau files in `lua/` are `--!strict`; an extension carries that on its second line, because its first is the
 description the system prompt shows. `.luaurc` names the globals the host provides. When `luau-analyze` is
 on PATH at configure time, CTest checks the loop, extensions, skill initializers and Luau tests.
-Any diagnostic fails the test. Use the default solver from Luau 0.747, matching this build.
+Any diagnostic fails the test. Use the default solver from Luau 0.751, matching this build.
 To require the check explicitly, run
 
 ```

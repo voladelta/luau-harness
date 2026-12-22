@@ -776,7 +776,7 @@ local function git_files(): { string }?
 	local result = host.sh('git ls-files -z --cached --others --exclude-standard 2>/dev/null >"$TMPDIR/hx-files"',
 		{ timeout = 10 })
 	local text: string? = result.code == 0 and host.read((host.env("TMPDIR") or "") .. "/hx-files") or nil
-	local files = {}
+	local files: { string } = {}
 	for _, path in (text or ""):split("\0") do
 		if path ~= "" then
 			table.insert(files, path)
