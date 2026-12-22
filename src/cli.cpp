@@ -24,6 +24,7 @@
 #include <fmt/format.h>
 
 #include "embedded.h"
+#include "provider.h"
 #include "sandbox.h"
 #include "sys.h"
 #include "vm.h"
@@ -86,8 +87,15 @@ options:
   A value can follow its option as the next word or after =, as in --ro=PATH.
 
 environment:
+  HX_PROVIDER       gemini, vertex, deepseek, or a custom --endpoint name with .hx/ext/_provider_NAME.luau
+  DEEPSEEK_API_KEY  bearer key for DeepSeek Responses (default deepseek-flash, high effort)
+  HX_DEEPSEEK_URL   trusted DeepSeek endpoint override (default https://api.deepseek.com/responses)
   GEMINI_API_KEY    API key for Gemini's Interactions API
                     (https://generativelanguage.googleapis.com/v1/interactions)
+  HX_VERTEX_PROJECT Google Cloud project ID to use Vertex AI instead (default model gemini-helium)
+  HX_VERTEX_LOCATION
+                    Vertex AI location (default global)
+  HX_VERTEX_TOKEN   bearer token from gcloud auth print-access-token
   HX_EXA_URL        Exa's search endpoint, which the built-in web and exa extensions search through
                     with EXA_API_KEY (default https://api.exa.ai/search)
   HX_EXA_CONTENTS_URL
@@ -102,10 +110,6 @@ exit status:
 
 docs: https://github.com/voladelta/luau-harness
 )";
-
-constexpr const char* kModelUrl = "https://generativelanguage.googleapis.com/v1/interactions";
-constexpr const char* kModelKeyEnv = "GEMINI_API_KEY";
-constexpr const char* kModel = "gemini-4-helium";
 
 struct Service {
     const char* name;
@@ -132,12 +136,6 @@ constexpr Service kServices[] = {
     },
 };
 
-constexpr std::pair<std::string_view, std::string_view> kModelAliases[] = {
-    {"carbon", "gemini-4-carbon"},
-    {"argon", "gemini-4-argon"},
-    {"neon", "gemini-4-neon"},
-    {"helium", "gemini-4-helium"},
-};
 constexpr std::string_view kEfforts[] = {"low", "medium", "high", "xhigh"};
 
 constexpr std::string_view kOptionNames[] = {
@@ -366,16 +364,6 @@ Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector
     return secrets;
 }
 
-std::string choose_model(const std::optional<std::string>& flag) {
-    std::string model = flag.value_or(std::string(kModel));
-    for (const auto& [alias, name] : kModelAliases) {
-        if (model == alias) {
-            model = name;
-        }
-    }
-    return model;
-}
-
 void check_effort(std::string_view effort) {
     if (std::ranges::find(kEfforts, effort) == std::end(kEfforts)) {
         throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh", effort));
@@ -383,7 +371,7 @@ void check_effort(std::string_view effort) {
 }
 
 std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
-    std::vector<std::string> names{kModelKeyEnv};
+    std::vector<std::string> names{kGeminiKey, kVertexToken, kDeepSeekKey};
     for (const Endpoint& endpoint : added) {
         names.emplace_back(endpoint.key_env);
     }
@@ -393,19 +381,20 @@ std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
     return names;
 }
 
-std::vector<Endpoint> resolve_endpoints(const std::vector<Endpoint>& added, const Secrets& secrets) {
+std::vector<Endpoint> resolve_endpoints(const Options& options, const Secrets& secrets, const Provider& provider) {
     const auto key = [&](std::string_view name) {
         const auto found = secrets.find(name);
         return found != secrets.end() ? found->second : std::string();
     };
+    Endpoint session = provider.session;
+    session.key = key(session.key_env);
+    if (provider.key_optional) {
+        session.key_env.clear();
+    } else if (options.mode == Mode::Agent && session.key.empty()) {
+        throw UsageError(fmt::format("the selected provider needs {}", session.key_env));
+    }
     std::vector<Endpoint> list;
-    list.push_back({
-        .name = std::string(kSessionEndpoint),
-        .url = env_or("HX_API_URL", kModelUrl),
-        .auth = Auth::GoogleKey,
-        .key = key(kModelKeyEnv),
-        .key_env = "",
-    });
+    list.push_back(std::move(session));
     for (const Service& service : kServices) {
         list.push_back({
             .name = service.name,
@@ -415,7 +404,7 @@ std::vector<Endpoint> resolve_endpoints(const std::vector<Endpoint>& added, cons
             .key_env = service.key_env,
         });
     }
-    for (Endpoint endpoint : added) {
+    for (Endpoint endpoint : options.endpoints) {
         endpoint.key = key(endpoint.key_env);
         list.push_back(std::move(endpoint));
     }
@@ -851,9 +840,11 @@ HostConfig build_host_config(const Options& options) {
     }
 
     HostConfig config;
-    config.endpoints =
-        resolve_endpoints(options.endpoints, take_secrets(key_envs(options.endpoints), options.keep_env));
-    config.model = choose_model(options.model);
+    auto provider = resolve_provider(options);
+    const auto secrets = take_secrets(key_envs(options.endpoints), options.keep_env);
+    config.endpoints = resolve_endpoints(options, secrets, provider);
+    config.provider = std::move(provider.name);
+    config.model = std::move(provider.model);
     config.model_explicit = options.model.has_value();
     config.effort = options.effort;
     config.args = options.args;

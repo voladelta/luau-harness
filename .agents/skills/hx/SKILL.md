@@ -44,7 +44,11 @@ hx --workflow NAME [options] TASK...  lead with a skill such as rpi or review
 ```
 
 - Start it in the project directory. It refuses `/`, the home directory and any directory that holds it.
-- It needs `GEMINI_API_KEY` in the environment. `--model carbon|argon|neon|helium|NAME` picks the model,
+- The default provider uses `GEMINI_API_KEY`. Setting `HX_VERTEX_PROJECT` selects Vertex with `HX_VERTEX_TOKEN`.
+  `HX_PROVIDER=deepseek` uses `DEEPSEEK_API_KEY` with `deepseek-flash` and high effort by default.
+  `HX_PROVIDER` can also select `gemini`, `vertex` or a named endpoint. For a custom provider, add
+  `.hx/ext/_provider_NAME.luau`, set `NAME_API_KEY` and pass `--endpoint NAME=URL --model ID` (see `docs/providers.md`).
+- For Gemini, `--model carbon|argon|neon|helium|NAME` picks the model,
   `gemini-4-helium` by default, and `--effort low|medium|high|xhigh` sets the thinking level (`high` by default;
   `xhigh` falls back to `high` on models without it). `--run` needs no key.
 - The answer goes to stdout, progress and errors to stderr: `hx -q "..." > answer.txt`. Exit status: 0 done, 1 the
@@ -112,9 +116,9 @@ return agents({
   under the name that did it. A new name starts a new agent.
 - The call returns after `M.agent_wait` seconds at most (270), with the reports so far and a line for each
   agent still at work; `agents()` with no tasks waits again. A report is given once.
-- Agents run on the session's model, and on Helium under `--workflow rpi`. They have no `agents` of their own, and their words go to stderr, not into the answer.
+- Agents run on the session's model, and on Helium with Gemini and Vertex under `--workflow rpi`. They have no `agents` of their own, and their words go to stderr, not into the answer.
 - `hx --workflow rpi TASK`, from outside, leads the whole task that way by the built-in skill `rpi` (research, plan,
-  implement): the lead, Carbon unless `--model` names another, researches and plans, agents implement, and it
+  implement): the lead, Carbon by default on Gemini and Vertex, researches and plans, agents implement, and it
   verifies and sends back what fails. Inside any session, `skill("rpi")` is the same procedure.
 - For independent waits, `a = agent("parser", {copy=true}):send(task)` returns a request. Keep it in
   a global. `a:wait()`, `wait.any({a,b})` and `wait.all({a,b})` return a result or an ordered list. A timeout
@@ -271,7 +275,7 @@ with a `main` function is a module: `main()` runs, and the number it returns is 
 | `host.log(text)`, `host.input(prompt)` | a line to stderr; a line from stdin, or `nil` at its end |
 | `host.sleep(seconds)`, `host.env(name)` | |
 | `host.wall_time()`, `host.printable(text)` | epoch `seconds, nanoseconds`; `text` without terminal control characters (other than tab and newline) or reordering marks |
-| `host.args`, `host.cwd`, `host.model`, `host.effort`, `host.sandboxed`, `host.quiet`, `host.tty`, `host.interactive`, `host.model_explicit`, `host.copies`, `host.workflow`, `host.resume`, `host.default_loop` | values, not calls (`tty` for stdout, `interactive` for a prompt, `copies` for the session's copies of the project, `workflow` for a skill name or `nil`, `resume` for `--resume` or `nil`) |
+| `host.args`, `host.cwd`, `host.provider`, `host.model`, `host.effort`, `host.sandboxed`, `host.quiet`, `host.tty`, `host.interactive`, `host.model_explicit`, `host.copies`, `host.workflow`, `host.resume`, `host.default_loop` | values, not calls (`tty` for stdout, `interactive` for a prompt, `copies` for the session's copies of the project, `workflow` for a skill name or `nil`, `resume` for `--resume` or `nil`) |
 | `host.endpoints`, `host.extensions`, `host.skills`, `host.initializers` | read-only tables: reachable endpoints (`true` when keyed or keyless), built-in extension sources and built-in skills and initializer sources |
 | `json.encode(value, {indent=})`, `json.decode(text)`, `json.array(t)`, `json.null` | keys are written sorted; `indent` puts a member on each line |
 
@@ -292,6 +296,7 @@ that alters one changes its paragraph too.
 | This skill, which is built into hx | `.agents/skills/hx/SKILL.md` |
 | A built-in skill for hx's model alone, such as `rpi` (each directory is one, by its name) | `lua/skills/NAME/SKILL.md` |
 | A primitive | `src/host*.cpp`, and the lists in `src/host.h`, `lua/loop.luau` and `docs/host.md` |
+| Model providers | `lua/ext/_provider_NAME.luau` and `src/provider.cpp` (see `docs/providers.md`) |
 | Options, secrets, what the wall lets in | `src/cli.cpp`, `src/sandbox.cpp` |
 
 ```

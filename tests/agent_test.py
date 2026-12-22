@@ -40,6 +40,7 @@ class Model(http.server.ThreadingHTTPServer):
         self.answer = None
         self.requests = []
         self.headers = []
+        self.paths = []
         self.hanging = threading.Event()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -52,6 +53,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         request = json.loads(body)
+        self.server.paths.append(self.path)
         self.server.requests.append(request)
         self.server.headers.append({name.lower(): value for name, value in self.headers.items()})
         answer = self.server.answer(request) if self.server.answer else None
@@ -252,7 +254,7 @@ class AgentTest(unittest.TestCase):
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.lower().endswith("_proxy") and not k.startswith("HX_") and
-               k not in ("GEMINI_API_KEY", "XDG_CONFIG_HOME")}
+               k not in ("GEMINI_API_KEY", "DEEPSEEK_API_KEY", "XDG_CONFIG_HOME")}
         env.update(HOME=self.home, HX_API_URL=self.model.url, GEMINI_API_KEY=KEY,
                    NO_PROXY="127.0.0.1", EXA_API_KEY="")
         env.update(extra)
@@ -659,6 +661,140 @@ end
         self.assertEqual(self.model.requests[1]["input"], [
             said("go"), thought, asked,
             {"type": "function_result", "call_id": "f1", "name": "lua", "result": [part("42")]}])
+
+    def test_project_provider(self):
+        directory = os.path.join(self.project, ".hx", "ext")
+        os.makedirs(directory)
+        with open(os.path.join(directory, "_provider_example.luau"), "w") as f:
+            f.write('assert(host.provider == "example")\n')
+            f.write('assert(not host.env("EXAMPLE_API_KEY") and not host.env("GEMINI_API_KEY") '
+                    'and not host.env("HX_VERTEX_TOKEN"))\n')
+            f.write(fenced(read(REPO, "docs", "providers.md"), "function provider.request"))
+        chunks = [{"code": "return 6 * 7", "id": "c1"}, {"answer": "forty-", "cursor": "next"}, {"answer": "two"}]
+        url = self.model.url.removesuffix("/v1/interactions") + "/custom"
+        done = self.run_hx("--endpoint", "example=" + url, "--model", "helium", "--effort", "xhigh",
+                           "--workflow", "rpi", "go", HX_PROVIDER="example", EXAMPLE_API_KEY="only-example",
+                           HX_VERTEX_PROJECT="other", HX_VERTEX_TOKEN="other-token",
+                           script=[(200, dict(chunk, input_tokens=10, output_tokens=2)) for chunk in chunks])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "forty-two\n")
+        self.assertIn("3 replies, 30 tokens in (0 read from cache), 6 out", done.stderr)
+        self.assertEqual(self.model.paths, ["/custom"] * 3)
+        for body, headers in zip(self.model.requests, self.model.headers):
+            self.assertEqual(headers["authorization"], "Bearer only-example")
+            self.assertNotIn("x-goog-api-key", headers)
+            self.assertEqual(body["engine"], "helium")
+            self.assertEqual(body["effort"], "xhigh")
+            self.assertTrue(body["instruction"])
+            self.assertEqual(body["functions"][0]["name"], "lua")
+            self.assertNotIn("run", body["functions"][0])
+        self.assertEqual(self.model.requests[1]["history"][-1]["result"], [part("42")])
+        self.assertEqual(self.model.requests[2], dict(self.model.requests[1], cursor="next"))
+
+    def test_provider_configuration_errors(self):
+        endpoint = ["--endpoint", "example=" + self.model.url]
+        for args, key, message in [
+                ([], "", "--endpoint example=URL"),
+                (endpoint, "", "--model"),
+                (endpoint + ["--model", "x"], "", "EXAMPLE_API_KEY"),
+                (endpoint + ["--model", "x"], "key", "_provider_example")]:
+            done = self.run_hx(*args, "go", HX_PROVIDER="example", EXAMPLE_API_KEY=key)
+            self.assertNotEqual(done.returncode, 0, done.stderr)
+            self.assertIn(message, done.stderr)
+        done = self.run_hx("go", HX_PROVIDER="vertex", HX_VERTEX_TOKEN="token")
+        self.assertIn("HX_VERTEX_PROJECT", done.stderr)
+        self.assertFalse(self.model.requests)
+
+    def test_explicit_provider_overrides_vertex_project(self):
+        done = self.run_hx("go", HX_PROVIDER="gemini", HX_VERTEX_PROJECT="other", HX_VERTEX_TOKEN="other-token",
+                           script=[say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.model.requests[0]["model"], "gemini-4-helium")
+        self.assertEqual(self.model.headers[0]["x-goog-api-key"], KEY)
+        self.assertNotIn("authorization", self.model.headers[0])
+
+    def test_deepseek_session(self):
+        url = self.model.url.removesuffix("/v1/interactions") + "/responses"
+        env = dict(HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="test-deepseek", HX_DEEPSEEK_URL=url,
+                   HX_VERTEX_PROJECT="other", HX_VERTEX_TOKEN="other-token")
+        usage = {"input_tokens": 20, "input_tokens_details": {"cached_tokens": 5},
+                 "output_tokens": 8, "output_tokens_details": {"reasoning_tokens": 6}}
+        thought = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "fixture"}]}
+        code = "assert(not host.env('DEEPSEEK_API_KEY')) return 6 * 7"
+        asked = {"type": "function_call", "name": "lua", "call_id": "first", "arguments": json.dumps({"code": code})}
+        second = dict(asked, call_id="second", arguments=json.dumps({"code": "return 9"}))
+        message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+        self.overlay("M.max_output_tokens = 2048")
+        done = self.run_hx("--workflow", "rpi", "go", script=[
+            (200, {"status": "completed", "output": [thought, asked, second], "usage": usage}),
+            (200, {"status": "completed", "output": [thought, message], "usage": usage})], **env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "done\n")
+        self.assertIn("2 replies, 40 tokens in (10 read from cache), 16 out", done.stderr)
+        self.assertEqual(self.model.paths, ["/responses"] * 2)
+        for body, headers in zip(self.model.requests, self.model.headers):
+            self.assertEqual(headers["authorization"], "Bearer test-deepseek")
+            self.assertNotIn("x-goog-api-key", headers)
+            self.assertEqual(body["model"], "deepseek-flash")
+            self.assertEqual(body["reasoning"], {"effort": "high"})
+            self.assertEqual(body["max_output_tokens"], 2048)
+            self.assertTrue(body["instructions"])
+            self.assertEqual(body["tools"][0]["name"], "lua")
+            self.assertEqual(body["tools"][0]["type"], "function")
+            self.assertEqual(body["tools"][0]["parameters"]["required"], ["code"])
+            self.assertNotIn("previous_response_id", body)
+        history = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+                   thought, asked, second,
+                   {"type": "function_call_output", "call_id": "first", "output": [{"type": "input_text", "text": "42"}]},
+                   {"type": "function_call_output", "call_id": "second", "output": [{"type": "input_text", "text": "9"}]}]
+        self.assertEqual(self.model.requests[1]["input"], history)
+        resumed = self.run_hx("--resume", "last", "--effort", "low", "--model", "deepseek-v4-pro", "again",
+                              script=[(200, {"status": "completed", "output": [message]})], **env)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        last = self.model.requests[-1]
+        self.assertEqual(last["model"], "deepseek-v4-pro")
+        self.assertEqual(last["reasoning"], {"effort": "low"})
+        self.assertEqual(last["input"][:-1], history + [thought, message])
+
+    def test_deepseek_requires_its_own_key(self):
+        done = self.run_hx("go", HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("DEEPSEEK_API_KEY", done.stderr)
+        self.assertFalse(self.model.requests)
+
+    def test_vertex_session(self):
+        signed = {"functionCall": {"name": "lua", "args": {
+            "code": "assert(not host.env('HX_VERTEX_TOKEN')) return 6 * 7"}}, "thoughtSignature": "c2ln"}
+        usage = {"promptTokenCount": 10, "cachedContentTokenCount": 4, "candidatesTokenCount": 3, "thoughtsTokenCount": 2}
+        done = self.run_hx("go", HX_VERTEX_PROJECT="test-project", HX_VERTEX_TOKEN="secret",
+                           HX_VERTEX_BASE_URL=self.model.url.removesuffix("/v1/interactions"), GEMINI_API_KEY="",
+                           script=[
+                               (200, [{"candidates": [{"content": {"parts": [signed]}, "finishReason": "STOP"}],
+                                       "usageMetadata": usage}]),
+                               (200, [{"candidates": [{"content": {"parts": [{"text": "forty-"}]}}]},
+                                      {"candidates": [{"content": {"parts": [{"text": "two"}]}, "finishReason": "STOP"}],
+                                       "usageMetadata": usage}])])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "forty-two\n")
+        self.assertIn("[2 replies, 20 tokens in (8 read from cache), 10 out]", done.stderr)
+        self.assertEqual(self.model.paths, [
+            "/v1/projects/test-project/locations/global/publishers/google/models/gemini-helium:streamGenerateContent"] * 2)
+        for headers in self.model.headers:
+            self.assertEqual(headers["authorization"], "Bearer secret")
+            self.assertNotIn("x-goog-api-key", headers)
+        sent = self.model.requests[1]
+        self.assertEqual(sent["tools"][0]["functionDeclarations"][0]["name"], "lua")
+        self.assertEqual(sent["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+        self.assertEqual(sent["contents"], [
+            {"role": "user", "parts": [{"text": "go"}]},
+            {"role": "model", "parts": [signed]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "lua", "response": {"output": "42"}}}]}])
+
+    def test_vertex_requires_its_own_token(self):
+        done = self.run_hx("go", HX_VERTEX_PROJECT="test-project")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("HX_VERTEX_TOKEN", done.stderr)
+        self.assertFalse(self.model.requests)
 
     def agents_model(self, scripts):
         model = Model()

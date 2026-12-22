@@ -6,6 +6,8 @@ Where each part of hx lives:
 |---|---|
 | `src/main.cpp` | process startup, private `$TMPDIR`, wiring the sandbox and VM together |
 | `src/cli.cpp` | CLI options, `--init`, model/endpoint resolution and scrubbing secrets from the environment |
+| `src/provider.cpp` | provider selection, model aliases, session URL and authentication scheme |
+| `lua/ext/_provider_*.luau` | [provider adapters](providers.md) for model requests and replies |
 | `src/vm.cpp` | Luau VM lifecycle, `/proc/meminfo` memory budgeting, library freezing and chunk execution |
 | `src/sandbox.cpp` | path trust, Landlock rule construction (`WallPolicy`), and `Sandbox` (a `Host` cannot be built without it) |
 | `src/host.cpp` | the `host` table and the VM: stops and time limits at safepoints, `host.try`, `host.timed`, `host.load`, `host.post`, `host.spawn`, `host.wait` and the small primitives |

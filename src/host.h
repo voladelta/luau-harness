@@ -25,12 +25,14 @@ struct Endpoint {
     Auth auth = Auth::ApiKey;
     std::string key;
     std::string key_env;
+    std::string model_suffix{};
 };
 
 inline constexpr std::string_view kSessionEndpoint = "session";
 
 struct HostConfig {
     std::vector<Endpoint> endpoints;
+    std::string provider;
     std::string model;
     std::string effort;
     std::string ca_bundle;

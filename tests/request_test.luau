@@ -215,4 +215,26 @@ check("respects retry_after", slept[1], 3)
 check("caps retry_after at 120", slept[2], 120)
 has("formats retry_after with %g s", logs[1], "retrying in 3 s")
 
+local vertex = assert(host.load(host.extensions._provider_vertex, "=vertex"))()
+check("Vertex describes streamed HTTP errors", vertex.http_error('[{"error":{"message":"busy"}}]'), "busy")
+local image = { type = "image", mime_type = "image/jpeg", uri = "gs://generativeai-downloads/images/scones.jpg" }
+local picture = vertex.request({
+	system = "Describe the picture.",
+	steps = {
+		{ type = "user_input", content = { image, { type = "text", text = "What is this?" } } },
+		{ type = "function_call", name = "lua", arguments = { code = "see('pic.jpg')" } },
+		{ type = "function_result", name = "lua", result = {
+			{ type = "text", text = "pic.jpg" }, { type = "image", mime_type = "image/jpeg", data = "YWJj" },
+		} },
+	},
+	tools = {},
+})
+check("Vertex GCS image", picture.contents[1].parts[1].fileData.fileUri, image.uri)
+check("Vertex image prompt", picture.contents[1].parts[2].text, "What is this?")
+local attachment = picture.contents[3].parts[1].functionResponse.parts[1].inlineData
+check("Vertex result image", attachment.data, "YWJj")
+check("Vertex result media type", attachment.mimeType, "image/jpeg")
+check("Vertex output limit", vertex.reply('[{"candidates":[{"finishReason":"MAX_TOKENS"}]}]').status, "incomplete")
+raises("Vertex blocked prompt", "SAFETY", vertex.reply, '[{"promptFeedback":{"blockReason":"SAFETY"}}]')
+
 T.done("request")

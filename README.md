@@ -16,6 +16,12 @@ hx --workflow review "review the current diff"
 hx --resume last "now add the tests"        # go on from the last conversation saved in .hx/log
 ```
 
+For [DeepSeek Flash](docs/providers.md#deepseek), export `DEEPSEEK_API_KEY` and run
+`HX_PROVIDER=deepseek hx "review the diff"`. The default effort is high.
+
+To use [Vertex AI](docs/usage.md#vertex-ai) with an authenticated Google Cloud CLI account, run
+`HX_VERTEX_PROJECT=my-project HX_VERTEX_TOKEN="$(gcloud auth print-access-token)" hx "review the diff"`.
+
 ## The idea
 
 - **The host is a kernel, not a framework.** It gives Luau a POST to the endpoints it holds the keys for, a
@@ -76,6 +82,7 @@ stderr, so `hx "..." > answer.txt` captures the answer. Every option, variable a
 |---|---|
 | [Usage](docs/usage.md) | options, environment variables, exit status, the prompt |
 | [The wall](docs/wall.md) | what Landlock lets in, how secrets are kept from the model, and what the wall does not do |
+| [Model providers](docs/providers.md) | select Gemini, Vertex AI or DeepSeek, or add a Luau adapter for a bearer-token endpoint |
 | [The loop](docs/loop.md) | the agent's one tool and its functions, `.hx/loop.luau`, Gemini settings, compaction, caching, logs |
 | [Agents](docs/agents.md) | `agents()`, which runs tasks side by side, request handles, and workflows |
 | [Extensions](docs/extensions.md) | `.hx/ext/`, and the built-in `bytes`, `text`, `path`, `csv`, `data`, `search`, `http`, `web` and `exa` |
@@ -85,10 +92,8 @@ stderr, so `hx "..." > answer.txt` captures the answer. Every option, variable a
 
 ## Limits
 
-- hx is written for Gemini. The model endpoint is fixed at start and must speak Gemini's Interactions API, with
-  the key in an `x-goog-api-key` header; `tests/request_test.luau` checks the requests. The model can change for
-  a turn, a sub-agent's say, when its conversation names another: every model is asked through the one endpoint
-  with the one key. `gemini-4-helium` is the default; `tests/live_test.py` runs against the live API.
+- Each session uses one [model provider](docs/providers.md). The lead and its agents can choose different
+  models on the same provider. The default is Gemini Interactions with `gemini-4-helium`.
 - Agents share one project directory unless a task asks for a copy. Nothing keeps two agents in the project from
   writing the same file or from building in the same directory at once but the lead's plan; one given
   `copy = true` works alone and hands back a patch.

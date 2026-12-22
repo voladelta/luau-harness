@@ -108,7 +108,7 @@ foreach(path IN LISTS HX_INIT_FILES)
 endforeach()
 configure_file(src/embedded.h.in embedded.h @ONLY)
 
-add_executable(hx src/main.cpp src/cli.cpp src/config.cpp src/vm.cpp src/host.cpp src/host_files.cpp src/host_sh.cpp src/json.cpp src/sandbox.cpp)
+add_executable(hx src/main.cpp src/cli.cpp src/provider.cpp src/config.cpp src/vm.cpp src/host.cpp src/host_files.cpp src/host_sh.cpp src/json.cpp src/sandbox.cpp)
 target_include_directories(hx PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(hx PRIVATE Luau.Compiler Luau.VM yyjson fmt::fmt-header-only CURL::libcurl)
 target_compile_options(

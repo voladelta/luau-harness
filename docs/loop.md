@@ -1,7 +1,11 @@
 # The loop
 
-`lua/loop.luau` runs the conversation and uses `lua/ext/_agents.luau` for scheduling. It is written for Gemini: it speaks the Interactions API, keeps
-the conversation as that API's steps, and sends thought steps back exactly as they came. Regular turns use `--effort`
+`lua/loop.luau` runs the conversation and uses `lua/ext/_agents.luau` for scheduling. It keeps the conversation as Gemini Interactions steps.
+The [provider adapter](providers.md) translates each request and reply. The default backend sends these steps directly to the Interactions API. For [Vertex AI](usage.md#vertex-ai),
+`lua/ext/_provider_vertex.luau` translates the steps to `streamGenerateContent` turns and converts the buffered
+response back to steps, keeping thought signatures with their parts.
+[DeepSeek](providers.md#deepseek) uses the Responses API and replays reasoning and function calls from the saved steps.
+Regular turns use `--effort`
 (default `high`). Checkpoints use `M.compact_effort` (default `low`). hx gives the model one tool, `lua`, which
 runs the code it is sent in the project directory and returns what the code prints and returns. Globals persist from one
 call to the next. The code acts through these functions:
@@ -156,7 +160,7 @@ way. For notes to the model that need no code, write `.hx/prompt.md`.
 
 ## The request
 
-`M.request` sends one stateless request (`store: false`): the whole conversation as `input` steps, the system prompt
+With the Gemini adapter, `M.request` sends one stateless request (`store: false`): the whole conversation as `input` steps, the system prompt
 as `system_instruction`, the tools as `function` tools, and `M.effort` (`host.effort`, default `high`), when set, as
 `generation_config.thinking_level`. The settings follow Google's guidance for the Gemini 4 models:
 

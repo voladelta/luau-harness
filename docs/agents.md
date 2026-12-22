@@ -128,8 +128,7 @@ return wait.all({ a, b })
 
 ## The rpi workflow
 
-`hx --workflow rpi TASK` selects research, plan and implementation. Its `init.luau` selects Carbon as
-the lead default and Helium for workers. A project can override the worker model with `M.agent_model`.
+`hx --workflow rpi TASK` selects research, plan and implementation. With Gemini and Vertex it defaults to Carbon for the lead and Helium for workers. With DeepSeek both use the session model. Custom providers can supply their own [workflow defaults](providers.md#adapter-contract). A project can override the worker model with `M.agent_model`.
 
 1. **Research.** The lead reads the code the task touches, and runs the project's build and tests once to know
    where it starts. It changes nothing.

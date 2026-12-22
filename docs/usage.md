@@ -21,7 +21,7 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | Option | Meaning |
 |---|---|
 | `--model NAME` | the model to ask (default `gemini-4-helium`); `carbon`, `argon`, `neon` and `helium` are the Gemini 4 models |
-| `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), sent as `generation_config.thinking_level`. Only Neon and Helium have `xhigh`; another model gets `high` for it |
+| `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), translated by the selected provider. The built-in adapters send `high` for `xhigh` on models outside their supported list |
 | `--workflow NAME` | activate a [skill](skills.md) for the lead. `rpi` plans and delegates implementation. `review` looks for regressions. `--no-workflow` clears a saved selection |
 | `--ro PATH` | also allow reading `PATH` |
 | `--rw PATH` | also allow writing `PATH` |
@@ -37,7 +37,14 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 
 | Variable | Meaning | Default |
 |---|---|---|
+| `HX_PROVIDER` | [Provider](providers.md) name. Choose `gemini`, `vertex`, `deepseek` or a custom endpoint name | `vertex` if `HX_VERTEX_PROJECT` is set, otherwise `gemini` |
+| `DEEPSEEK_API_KEY` | Bearer key for [DeepSeek](providers.md#deepseek) | |
+| `HX_DEEPSEEK_URL` | Optional trusted endpoint override that receives the DeepSeek key | `https://api.deepseek.com/responses` |
 | `GEMINI_API_KEY` | API key for Gemini's Interactions API (`https://generativelanguage.googleapis.com/v1/interactions`) | |
+| `HX_VERTEX_PROJECT` | Google Cloud project ID for Vertex AI | |
+| `HX_VERTEX_LOCATION` | Vertex AI location | `global` |
+| `HX_VERTEX_TOKEN` | OAuth bearer token for Vertex AI | |
+| `HX_VERTEX_BASE_URL` | Optional trusted server override that receives the bearer token | Google AI Platform for the selected location |
 | `HX_EXA_URL` | Exa's search endpoint, which the built-in `web` and `exa` extensions search through with `EXA_API_KEY` | `https://api.exa.ai/search` |
 | `HX_EXA_CONTENTS_URL` | Exa's contents endpoint, which the built-in `web` extension reads pages through with `EXA_API_KEY` | `https://api.exa.ai/contents` |
 
@@ -74,3 +81,21 @@ Use `--workflow rpi` in place of the former `--rpi` flag. In older config files 
 `"rpi": true` with `"workflow": "rpi"` and `"rpi": false` with `"workflow": ""` in each affected
 scope. The old key is no longer recognized. The built-in judge and its submission API have been removed.
 Workflow checks run with the agent's permissions. Use a separate evaluator for hidden tests.
+
+## Vertex AI
+
+Run `gcloud auth login` once if needed. From your project directory, try
+
+```sh
+HX_VERTEX_PROJECT=my-project HX_VERTEX_TOKEN="$(gcloud auth print-access-token)" \
+  hx --model gemini-helium "What can you do in two concise sentences?"
+```
+
+The project selects Vertex AI unless `HX_PROVIDER` overrides it. The defaults are `global` and `gemini-helium`.
+Use the full model ID to select another model. Short aliases like `helium` still expand to Gemini 4 names.
+Vertex ignores `GEMINI_API_KEY` and `HX_API_URL`. The host removes the token from the environment
+before running Luau or shell commands. It uses the same token throughout the session. If the token
+expires, start hx again with a new token and use `--resume last` if you have a saved conversation.
+
+The built-in loop buffers the JSON stream until the turn ends. It supports text, tool calls and
+attachments from `see`. Projects with a full copy of the old loop need to update it to use Vertex.

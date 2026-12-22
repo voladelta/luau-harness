@@ -19,6 +19,21 @@ type Usage = {
 	total_thought_tokens: number?,
 }
 type Reply = { steps: { Step }, status: string, usage: Usage?, continuation: string? }
+type Request = {
+	model: string,
+	system: string,
+	steps: { Step },
+	tools: { any },
+	effort: string?,
+	max_output_tokens: number?,
+}
+type Provider = {
+	request: (Request, string?) -> any,
+	reply: (string) -> Reply,
+	http_error: ((string) -> string?)?,
+	xhigh: { [string]: boolean }?,
+	rpi: { lead: string, agent: string }?,
+}
 type Function = { name: string, usage: string, run: (...any) -> ...any, lead: boolean? }
 type Schema = { type: string?, properties: { [string]: any }?, required: { string }? }
 type Tool = {
@@ -1349,7 +1364,16 @@ local function run_tool(call: Step): (string, boolean, { Part }?)
 	return "error: " .. tostring(result), true, nil
 end
 
-M.xhigh = { ["gemini-4-neon"] = true, ["gemini-4-helium"] = true }
+local function load_provider(name: string): Provider
+	local module = "_provider_" .. name
+	local adapter = if host.extensions[module] then builtin(module) else M.ext(module)
+	assert(type(adapter) == "table" and type(adapter.request) == "function" and type(adapter.reply) == "function",
+		module .. " must return a table with request and reply functions")
+	return adapter
+end
+
+M.provider = load_provider(host.provider)
+M.xhigh = M.provider.xhigh
 
 local function count_of(model: string): Count
 	for _, count in live.usage do
@@ -1409,7 +1433,6 @@ local function tool_specs(): { any }
 	local specs = json.array({})
 	for _, tool in M.tools do
 		table.insert(specs, {
-			type = "function",
 			name = tool.name,
 			description = if type(tool.description) == "function" then tool.description() else tool.description,
 			parameters = tool.parameters,
@@ -1418,64 +1441,28 @@ local function tool_specs(): { any }
 	return specs
 end
 
-local function non_empty(value: any): string?
-	if type(value) == "string" then
-		return if value ~= "" then value else nil
-	elseif type(value) == "number" or type(value) == "boolean" then
-		return tostring(value)
-	end
-	return nil
-end
-
-local function detail_of(fault: any): string?
-	if type(fault) == "table" then
-		return non_empty(fault.message) or non_empty(fault.code)
-	end
-	return non_empty(fault)
-end
-
 local function error_message(text: any): string
-	if type(text) == "string" then
-		local decoded = json.decode(text)
-		if type(decoded) == "table" then
-			local first = if type(decoded.errors) == "table" then decoded.errors[1] else nil
-			local detail = detail_of(decoded.error) or detail_of(first) or non_empty(decoded.message)
-			if detail then
-				return detail
-			end
+	local describe = M.provider.http_error
+	if describe and type(text) == "string" then
+		local message = describe(text)
+		if message then
+			return message
 		end
 	end
 	return tostring(text):sub(1, 500)
 end
 
-local function read_reply(text: string): Reply
-	local answer, err = json.decode(text)
-	if type(answer) ~= "table" or type(answer.steps) ~= "table" then
-		error("the model endpoint sent a reply this loop cannot read: " .. (err or text:sub(1, 300)), 0)
-	end
-	local status = if answer.status == "requires_continuation" then "incomplete" else answer.status
-	if status ~= "completed" and status ~= "requires_action" and status ~= "incomplete" then
-		local first = if type(answer.errors) == "table" then answer.errors[1] else nil
-		local detail = detail_of(first) or detail_of(answer.error) or non_empty(answer.message)
-		error(("the model request failed (%s): %s"):format(tostring(status), detail or "unknown error"), 0)
-	end
-	local token = answer.continuation_token
-	return {
-		steps = answer.steps,
-		status = status,
-		usage = type(answer.usage) == "table" and answer.usage or nil,
-		continuation = if answer.status == "requires_continuation" and type(token) == "string" and token ~= ""
-			then token
-			else nil,
-	}
-end
-
-local function post(body: string, model: string): Reply
+local function post(request: Request, continuation: string?): Reply
+	local body = json.encode(M.provider.request(request, continuation))
+	local model = request.model
 	local attempts = 5
 	for attempt = 1, attempts do
-		local status, text, retry_after = host.post("session", body, { timeout = M.request_seconds })
+		local status, text, retry_after = host.post("session", body, { timeout = M.request_seconds, model = model })
 		if status == 200 then
-			local reply = read_reply(text)
+			local reply = M.provider.reply(text)
+			assert(type(reply) == "table" and type(reply.steps) == "table"
+				and (reply.status == "completed" or reply.status == "incomplete" or reply.status == "requires_action"),
+				"invalid reply from provider " .. host.provider)
 			count_usage(reply, model)
 			if reply.continuation or has_content(reply) then
 				return reply
@@ -1529,19 +1516,16 @@ end
 function M.request(system: string, steps: { Step }, model: string?, effort: string?): Reply
 	local name = model or M.model
 	local requested = effort or M.effort
-	local level = if requested == "xhigh" and not M.xhigh[name] then "high" else requested
-	local config = if level or M.max_output_tokens
-		then { thinking_level = level, max_output_tokens = M.max_output_tokens }
-		else nil
-	local request: { [string]: any } = {
+	local xhigh = M.xhigh
+	local request: Request = {
 		model = name,
-		store = false,
-		system_instruction = system,
-		generation_config = config,
-		input = steps,
+		system = system,
+		steps = steps,
 		tools = tool_specs(),
+		effort = if requested == "xhigh" and xhigh and not xhigh[name] then "high" else requested,
+		max_output_tokens = M.max_output_tokens,
 	}
-	local reply = post(json.encode(request), name)
+	local reply = post(request, nil)
 	local usage: Usage = reply.usage or {}
 	usage.initial_input_tokens = usage.initial_input_tokens or usage.total_input_tokens
 	reply.usage = usage
@@ -1550,8 +1534,7 @@ function M.request(system: string, steps: { Step }, model: string?, effort: stri
 		if not token then
 			break
 		end
-		request.continuation_token = token
-		continued(reply, post(json.encode(request), name))
+		continued(reply, post(request, token))
 	end
 	if reply.continuation then
 		reply.status, reply.continuation = "incomplete", nil

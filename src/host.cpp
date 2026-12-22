@@ -524,6 +524,23 @@ int Host::l_post(lua_State* L) {
         return fail(L, fmt::format("no {}: hx was started without one, so host.post cannot reach the {} endpoint",
                                    found->key_env, found->name));
     }
+    std::string url = found->url;
+    if (!found->model_suffix.empty()) {
+        std::string model = host.config_.model;
+        if (!lua_isnoneornil(L, 3)) {
+            lua_getfield(L, 3, "model");
+            if (!lua_isnil(L, -1)) {
+                model = check_cstring(L, -1);
+            }
+            lua_pop(L, 1);
+        }
+        if (model.empty() || model == "." || model == ".." ||
+            model.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@") !=
+                std::string::npos) {
+            luaL_error(L, "invalid model ID for %s", host.config_.provider.c_str());
+        }
+        url += model + found->model_suffix;
+    }
     if (!host.curl_) {
         host.curl_.reset(curl_easy_init());
     }
@@ -543,7 +560,7 @@ int Host::l_post(lua_State* L) {
     add_header(headers, "Content-Type: application/json");
     ResponseBuffer response;
     std::array<char, CURL_ERROR_SIZE> error_buffer{};
-    curl_easy_setopt(curl, CURLOPT_URL, found->url.c_str());
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 #if LIBCURL_VERSION_NUM >= 0x075500
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
 #else
@@ -1017,6 +1034,7 @@ void Host::open(lua_State* L) {
     set_flag(L, "sandboxed", sandboxed_);
     set_text(L, "default_loop", config_.default_loop);
     set_flag(L, "tty", isatty(STDOUT_FILENO) != 0);
+    set_text(L, "provider", config_.provider);
     set_text(L, "model", config_.model);
     set_flag(L, "model_explicit", config_.model_explicit);
     set_text(L, "effort", config_.effort);
