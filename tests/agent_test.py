@@ -3279,6 +3279,13 @@ end
     def test_a_broken_project_loop_stops_hx(self):
         self.broken_loop_stops("local M = {\n", "does not compile")
 
+    def test_unreadable_project_loop_does_not_fall_back(self):
+        os.makedirs(os.path.join(self.project, ".hx", "loop.luau"))
+        done = self.run_hx("go")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn(".hx/loop.luau cannot be read", done.stderr)
+        self.assertEqual(self.model.requests, [])
+
     def test_a_project_loop_that_raises_while_loading_stops_hx(self):
         self.broken_loop_stops("local M = host.load(host.default_loop)()\nM.tools.nope.run = nil\nreturn M\n",
                                "raised an error while loading (.hx/loop.luau:2:")
@@ -3416,6 +3423,16 @@ end
         done = self.run_hx("--run", "s.luau", "a", "--b")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, '["a","--b"]\thi\n\n')
+
+    def test_run_distinguishes_empty_and_missing_scripts(self):
+        with open(os.path.join(self.project, "empty.luau"), "w"):
+            pass
+        empty = self.run_hx("--run", "empty.luau")
+        self.assertEqual((empty.returncode, empty.stdout), (0, ""), empty.stderr)
+        missing = self.run_hx("--run", "missing.luau")
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertIn("cannot read missing.luau:", missing.stderr)
+        self.assertEqual(self.model.requests, [])
 
     def test_a_script_that_returns_main_exits_with_what_main_returns(self):
         done = self.run_hx("--run", "-", "a", stdin="return { main = function() print('ran', host.args[1]) return 3 end }")

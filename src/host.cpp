@@ -20,19 +20,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <expected>
 #include <filesystem>
+#include <format>
 #include <iostream>
 #include <memory>
 #include <new>
 #include <optional>
+#include <print>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include <fmt/format.h>
 
 #include "host_internal.h"
 #include "lua.h"
@@ -49,7 +50,7 @@ int fail(lua_State* L, std::string_view message) {
 }
 
 int fail_errno(lua_State* L, std::string_view path) {
-    return fail(L, fmt::format("{}: {}", path, error_text()));
+    return fail(L, std::format("{}: {}", path, error_text()));
 }
 
 const char* check_cstring(lua_State* L, int idx) {
@@ -310,7 +311,7 @@ int l_load(lua_State* L) {
 
 int l_input(lua_State* L) {
     raise_if_signaled(L);
-    fmt::print(stderr, "{}", luaL_optstring(L, 1, ""));
+    std::print(stderr, "{}", luaL_optstring(L, 1, ""));
     static_cast<void>(std::fflush(stderr));
     std::string line;
     if (!std::getline(std::cin, line)) {
@@ -374,7 +375,7 @@ int l_printable(lua_State* L) {
 int l_log(lua_State* L) {
     std::size_t length = 0;
     const char* text = luaL_checklstring(L, 1, &length);
-    fmt::print(stderr, "{}\n", std::string_view(text, length));
+    std::println(stderr, "{}", std::string_view(text, length));
     return 0;
 }
 
@@ -422,7 +423,7 @@ int l_cpus(lua_State* L) {
         lua_pop(L, 1);
         const bool whole = is_number && value >= 0 && value < CPU_SETSIZE && value == std::floor(value);
         const int cpu = whole ? static_cast<int>(value) : -1;
-        if (std::ranges::find(usable, cpu) == usable.end()) {
+        if (!std::ranges::contains(usable, cpu)) {
             luaL_error(L, "host.cpus: cpus[%d] is not a CPU this process may run on", i);
         }
         cpus.push_back(cpu);
@@ -521,7 +522,7 @@ int Host::l_post(lua_State* L) {
     const double timeout = within_limit(host.deadline_, option(L, 3, "timeout", 600));
     raise_if_signaled(L);
     if (found->key.empty() && !found->key_env.empty()) {
-        return fail(L, fmt::format("no {}: hx was started without one, so host.post cannot reach the {} endpoint",
+        return fail(L, std::format("no {}: hx was started without one, so host.post cannot reach the {} endpoint",
                                    found->key_env, found->name));
     }
     std::string url = found->url;
@@ -555,7 +556,7 @@ int Host::l_post(lua_State* L) {
 
     std::unique_ptr<curl_slist, SlistDeleter> headers;
     if (!found->key.empty()) {
-        add_header(headers, fmt::format("{}{}", key_header(found->auth), found->key));
+        add_header(headers, std::format("{}{}", key_header(found->auth), found->key));
     }
     std::string content_type = "application/json";
     if (!lua_isnoneornil(L, 3)) {
@@ -567,7 +568,7 @@ int Host::l_post(lua_State* L) {
                     std::string_view::npos) {
                 luaL_error(L, "host.post: invalid multipart boundary");
             }
-            content_type = fmt::format("multipart/form-data; boundary={}", boundary);
+            content_type = std::format("multipart/form-data; boundary={}", boundary);
         }
         lua_pop(L, 1);
     }
@@ -637,8 +638,8 @@ int Host::l_write(lua_State* L) {
 
 namespace {
 
-std::optional<std::string> denial_target(const std::vector<Rule>& grants, std::string_view path, Access access,
-                                         std::string* why = nullptr) {
+std::expected<std::string, std::string> denial_target(const std::vector<Rule>& grants, std::string_view path,
+                                                      Access access) {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::path target = fs::absolute(path, ec);
@@ -646,23 +647,14 @@ std::optional<std::string> denial_target(const std::vector<Rule>& grants, std::s
         target = fs::weakly_canonical(target, ec);
     }
     if (ec) {
-        if (why != nullptr) {
-            *why = ec.message();
-        }
-        return std::nullopt;
+        return std::unexpected(ec.message());
     }
     if (allows_file(grants, target, access)) {
-        if (why != nullptr) {
-            *why = "already granted";
-        }
-        return std::nullopt;
+        return std::unexpected("already granted");
     }
     while (!fs::exists(target, ec)) {
         if (access == Access::Read || ec || target == target.root_path() || target.empty()) {
-            if (why != nullptr) {
-                *why = ec ? ec.message() : "no such file or directory";
-            }
-            return std::nullopt;
+            return std::unexpected(ec ? ec.message() : "no such file or directory");
         }
         target = target.parent_path();
     }
@@ -676,7 +668,7 @@ bool Host::file_denied(lua_State* L, std::string_view path, Access access, int e
     if (!host.watch_denials_ || host.is_child_ || !host.file_denial_.empty() || (error != EACCES && error != EPERM)) {
         return false;
     }
-    const std::optional<std::string> target = denial_target(host.config_.file_grants, path, access);
+    const auto target = denial_target(host.config_.file_grants, path, access);
     if (!target) {
         return false;
     }
@@ -712,9 +704,9 @@ int Host::l_file_permission(lua_State* L) {
             lua_pushliteral(L, "a permission request is already pending for this reply");
             return 2;
         }
-        std::string why;
-        const std::optional<std::string> target = denial_target(host.config_.file_grants, path, access, &why);
+        const auto target = denial_target(host.config_.file_grants, path, access);
         if (!target) {
+            const auto& why = target.error();
             lua_pushboolean(L, 0);
             lua_pushlstring(L, why.data(), why.size());
             return 2;

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <span>
 #include <string>
@@ -23,8 +24,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include <fmt/format.h>
 
 #include "host.h"
 #include "host_internal.h"
@@ -199,7 +198,7 @@ class OutputPipe {
         const std::string_view tail = cut_tail(std::string_view(tail_).substr(tail_.size() - kCaptureHalf));
         const std::size_t omitted = dropped_ + head_.size() + tail_.size() - head.size() - tail.size();
         return {
-            .text = fmt::format("{}{}[... {} bytes of output omitted ...]\n{}", head, head.ends_with('\n') ? "" : "\n",
+            .text = std::format("{}{}[... {} bytes of output omitted ...]\n{}", head, head.ends_with('\n') ? "" : "\n",
                                 omitted, tail),
             .omitted = omitted,
         };
@@ -326,7 +325,8 @@ std::vector<std::string> environment_of(lua_State* L, int idx) {
     if (!lua_istable(L, -1)) {
         luaL_error(L, "host.sh: env is a table of names and values");
     }
-    std::vector<std::pair<std::string, std::optional<std::string>>> changes;
+    using Change = std::pair<std::string, std::optional<std::string>>;
+    std::vector<Change> changes;
     lua_pushnil(L);
     while (lua_next(L, -2) != 0) {
         const char* name = cstring_at(L, -2);
@@ -351,7 +351,7 @@ std::vector<std::string> environment_of(lua_State* L, int idx) {
     for (char* const* each = environ; *each != nullptr; ++each) {
         const std::string_view entry(*each);
         const std::string_view name = entry.substr(0, entry.find('='));
-        if (std::none_of(changes.begin(), changes.end(), [&](const auto& change) { return change.first == name; })) {
+        if (!std::ranges::contains(changes, name, &Change::first)) {
             entries.emplace_back(entry);
         }
     }
@@ -494,10 +494,7 @@ void kill_descendants(std::span<const pid_t> spared) noexcept {
     const pid_t self = getpid();
     std::array<pid_t, kMaxKilled> killed{};
     std::size_t count = 0;
-    const auto was_killed = [&](pid_t pid) {
-        return std::find(killed.begin(), killed.begin() + static_cast<std::ptrdiff_t>(count), pid) !=
-               killed.begin() + static_cast<std::ptrdiff_t>(count);
-    };
+    const auto was_killed = [&](pid_t pid) { return std::ranges::contains(std::span(killed).first(count), pid); };
     for (int round = 0; round < kKillRounds; ++round) {
         bool found = false;
         const bool listed = for_each_process([&](int proc, std::string_view name, pid_t pid) {
@@ -521,8 +518,8 @@ void kill_descendants(std::span<const pid_t> spared) noexcept {
     const double deadline = now() + kReapSeconds;
     for (;;) {
         reap_exited();
-        const bool left = std::any_of(killed.begin(), killed.begin() + static_cast<std::ptrdiff_t>(count),
-                                      [](pid_t pid) { return kill(pid, 0) == 0; });
+        const bool left =
+            std::ranges::any_of(std::span(killed).first(count), [](pid_t pid) { return kill(pid, 0) == 0; });
         if (!left || now() >= deadline) {
             return;
         }

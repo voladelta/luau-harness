@@ -8,11 +8,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <optional>
+#include <print>
 #include <ranges>
 #include <span>
 #include <string>
@@ -20,8 +23,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include <fmt/format.h>
 
 #include "embedded.h"
 #include "provider.h"
@@ -228,9 +229,7 @@ constexpr std::string_view kConfigOptionNames[] = {
 
 std::size_t distance(std::string_view a, std::string_view b) {
     std::vector<std::size_t> row(b.size() + 1);
-    for (std::size_t j = 0; j <= b.size(); ++j) {
-        row[j] = j;
-    }
+    std::ranges::iota(row, std::size_t{0});
     for (std::size_t i = 1; i <= a.size(); ++i) {
         std::size_t diagonal = row[0];
         row[0] = i;
@@ -253,9 +252,9 @@ UsageError unknown_option_from(std::string_view arg, std::span<const std::string
             best_distance = d;
         }
     }
-    std::string message = fmt::format("unknown option {}", arg);
+    std::string message = std::format("unknown option {}", arg);
     if (!best.empty()) {
-        message += fmt::format("; did you mean {}?", best);
+        message += std::format("; did you mean {}?", best);
     }
     message += help_hint;
     return UsageError{message};
@@ -286,14 +285,14 @@ class OptionWord {
 
     std::string value(std::string_view metavar) {
         if (inline_value_ ? inline_value_->empty() : at_ + 1 >= argv_.size()) {
-            throw UsageError(fmt::format("{} needs a value: {} {}", name_, name_, metavar));
+            throw UsageError(std::format("{} needs a value: {} {}", name_, name_, metavar));
         }
         return std::string(inline_value_ ? *inline_value_ : argv_[++at_]);
     }
 
     void flag() const {
         if (inline_value_) {
-            throw UsageError(fmt::format("{} takes no value", name_));
+            throw UsageError(std::format("{} takes no value", name_));
         }
     }
 
@@ -305,7 +304,7 @@ class OptionWord {
 };
 
 bool is_built_in_endpoint(std::string_view name) {
-    return name == kSessionEndpoint || std::ranges::find(kServices, name, &Service::name) != std::end(kServices);
+    return name == kSessionEndpoint || std::ranges::contains(kServices, name, &Service::name);
 }
 
 Endpoint named_endpoint(std::string_view pair, const std::vector<Endpoint>& taken) {
@@ -319,15 +318,15 @@ Endpoint named_endpoint(std::string_view pair, const std::vector<Endpoint>& take
                             });
     if (!well_named) {
         throw UsageError(
-            fmt::format("--endpoint {}: it takes NAME=URL, and a name is up to 40 lower-case letters, digits, _ and -, "
+            std::format("--endpoint {}: it takes NAME=URL, and a name is up to 40 lower-case letters, digits, _ and -, "
                         "starting with a letter",
                         pair));
     }
     if (!url.starts_with("https://") && !url.starts_with("http://")) {
-        throw UsageError(fmt::format("--endpoint {}: the URL starts with https:// or http://", pair));
+        throw UsageError(std::format("--endpoint {}: the URL starts with https:// or http://", pair));
     }
-    if (is_built_in_endpoint(name) || std::ranges::find(taken, name, &Endpoint::name) != taken.end()) {
-        throw UsageError(fmt::format("--endpoint {}: there is an endpoint named {} already", pair, name));
+    if (is_built_in_endpoint(name) || std::ranges::contains(taken, name, &Endpoint::name)) {
+        throw UsageError(std::format("--endpoint {}: there is an endpoint named {} already", pair, name));
     }
     std::string key_env(name);
     std::ranges::transform(key_env, key_env.begin(),
@@ -384,11 +383,11 @@ Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector
             continue;
         }
         const std::string name(text.substr(0, equals));
-        const bool is_key = std::ranges::find(key_envs, name) != key_envs.end();
+        const bool is_key = std::ranges::contains(key_envs, name);
         if (is_key) {
             secrets[name] = text.substr(equals + 1);
         }
-        const bool kept = std::ranges::find(keep, name) != keep.end();
+        const bool kept = std::ranges::contains(keep, name);
         if (is_key || (looks_secret(name) && !kept)) {
             doomed.emplace_back(name, *entry);
         }
@@ -401,15 +400,15 @@ Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector
 }
 
 void check_effort(std::string_view effort, std::string_view provider = {}) {
-    if (std::ranges::find(kEfforts, effort) != std::end(kEfforts)) {
+    if (std::ranges::contains(kEfforts, effort)) {
         return;
     }
     const bool deepseek = provider.empty() || provider == "deepseek";
     if (deepseek && (effort == "minimal" || effort == "max" || effort == "ultra")) {
         return;
     }
-    const auto suffix = deepseek ? ", plus minimal, max and ultra for DeepSeek" : fmt::format(" for {}", provider);
-    throw UsageError(fmt::format("--effort {}: the efforts are low, medium, high and xhigh{}", effort, suffix));
+    const auto suffix = deepseek ? ", plus minimal, max and ultra for DeepSeek" : std::format(" for {}", provider);
+    throw UsageError(std::format("--effort {}: the efforts are low, medium, high and xhigh{}", effort, suffix));
 }
 
 std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
@@ -433,7 +432,7 @@ std::vector<Endpoint> resolve_endpoints(const Options& options, const Secrets& s
     if (provider.key_optional) {
         session.key_env.clear();
     } else if (options.mode == Mode::Agent && session.key.empty()) {
-        throw UsageError(fmt::format("the selected provider needs {}", session.key_env));
+        throw UsageError(std::format("the selected provider needs {}", session.key_env));
     }
     std::vector<Endpoint> list;
     list.push_back(std::move(session));
@@ -470,7 +469,7 @@ std::string canonical_grant(std::string_view flag, std::string_view path) {
     std::error_code ec;
     const fs::path resolved = fs::canonical(path, ec);
     if (ec) {
-        throw UsageError(fmt::format("{} {}: {}", flag, path, ec.message()));
+        throw UsageError(std::format("{} {}: {}", flag, path, ec.message()));
     }
     return resolved.string();
 }
@@ -482,7 +481,7 @@ std::vector<std::string> trusted_saved_grants(std::string_view flag, const std::
     for (const std::string& path : paths) {
         const std::optional<fs::path> trusted = path.starts_with('/') ? resolve_trusted(path, writable) : std::nullopt;
         if (!trusted) {
-            throw UsageError(fmt::format(
+            throw UsageError(std::format(
                 "saved {} {:?} must be an absolute path that does not traverse a writable directory", flag, path));
         }
         resolved.push_back(trusted->string());
@@ -498,7 +497,7 @@ Options parse_config_args(const std::vector<std::string_view>& argv) {
     for (std::size_t i = 1; i < argv.size(); ++i) {
         const std::string_view word = argv[i];
         if (word.size() < 2 || !word.starts_with('-')) {
-            throw UsageError(fmt::format("hx config takes options, not {:?}", word));
+            throw UsageError(std::format("hx config takes options, not {:?}", word));
         }
         OptionWord option(argv, i);
         const std::string_view arg = option.name();
@@ -587,7 +586,7 @@ Options parse_config_args(const std::vector<std::string_view>& argv) {
             }
             action.set.endpoints->push_back(std::move(pair));
         } else if (arg == "--run" || arg == "--init" || arg == "--full" || arg == "--resume" || arg == "--version") {
-            throw UsageError(fmt::format("{} cannot be saved in config", arg));
+            throw UsageError(std::format("{} cannot be saved in config", arg));
         } else {
             throw unknown_config_option(arg);
         }
@@ -601,7 +600,7 @@ Options parse_config_args(const std::vector<std::string_view>& argv) {
 
 void merge_unique(std::vector<std::string>& dest, const std::vector<std::string>& src) {
     for (const std::string& item : src) {
-        if (std::ranges::find(dest, item) == dest.end()) {
+        if (!std::ranges::contains(dest, item)) {
             dest.push_back(item);
         }
     }
@@ -749,48 +748,26 @@ void apply_config(Options& options, const ConfigStore& store, const fs::path& pr
         return;
     }
 
-    const auto pick_string = [&](const std::optional<std::string>& cli, const std::optional<std::string>& local,
-                                 const std::optional<std::string>& global) -> std::optional<std::string> {
-        if (cli) {
-            return cli;
-        }
-        if (local) {
-            return local;
-        }
-        return global;
-    };
-    const auto pick_bool = [&](const std::optional<bool>& cli, const std::optional<bool>& local,
-                               const std::optional<bool>& global, bool fallback) -> bool {
-        if (cli) {
-            return *cli;
-        }
-        if (local) {
-            return *local;
-        }
-        if (global) {
-            return *global;
-        }
-        return fallback;
-    };
-
     const ConfigLayer empty_layer;
     const ConfigLayer& local = store.local ? *store.local : empty_layer;
     const ConfigLayer& global = store.global;
+    const auto pick = [&](auto field) {
+        return (options.cli_set.*field).or_else([&] { return local.*field; }).or_else([&] { return global.*field; });
+    };
 
-    if (const std::optional<std::string> model = pick_string(options.cli_set.model, local.model, global.model)) {
-        options.model = *model;
+    if (auto model = pick(&ConfigLayer::model)) {
+        options.model = std::move(model);
     }
-    if (const std::optional<std::string> effort = pick_string(options.cli_set.effort, local.effort, global.effort)) {
-        options.effort = *effort;
+    if (auto effort = pick(&ConfigLayer::effort)) {
+        options.effort = std::move(*effort);
     }
-    options.sandbox = !pick_bool(options.cli_set.no_sandbox, local.no_sandbox, global.no_sandbox, false);
-    options.quiet = pick_bool(options.cli_set.quiet, local.quiet, global.quiet, false);
-    options.no_input = pick_bool(options.cli_set.no_input, local.no_input, global.no_input, false);
-    options.unix_sockets = pick_bool(options.cli_set.unix_sockets, local.unix_sockets, global.unix_sockets, false);
+    options.sandbox = !pick(&ConfigLayer::no_sandbox).value_or(false);
+    options.quiet = pick(&ConfigLayer::quiet).value_or(false);
+    options.no_input = pick(&ConfigLayer::no_input).value_or(false);
+    options.unix_sockets = pick(&ConfigLayer::unix_sockets).value_or(false);
     if (options.mode == Mode::Agent) {
-        options.workflow = pick_string(options.cli_set.workflow, local.workflow, global.workflow);
-        options.built_in_loop =
-            pick_bool(options.cli_set.built_in_loop, local.built_in_loop, global.built_in_loop, false);
+        options.workflow = pick(&ConfigLayer::workflow);
+        options.built_in_loop = pick(&ConfigLayer::built_in_loop).value_or(false);
     }
 
     const auto merge_list = [&](const std::optional<std::vector<std::string>>& global_list,
@@ -814,30 +791,18 @@ void apply_config(Options& options, const ConfigStore& store, const fs::path& pr
             writable.push_back(std::move(whole));
         }
     }
-    std::optional<std::vector<std::string>> global_rw;
-    if (global.write_paths) {
-        global_rw = trusted_saved_grants("--rw", *global.write_paths, writable);
-        for (const std::string& path : *global_rw) {
-            writable.emplace_back(path);
-        }
-    }
-    std::optional<std::vector<std::string>> local_rw;
-    if (local.write_paths) {
-        local_rw = trusted_saved_grants("--rw", *local.write_paths, writable);
-        for (const std::string& path : *local_rw) {
-            writable.emplace_back(path);
-        }
-    }
+    const auto trust_write_paths = [&](const auto& paths) {
+        auto grants = trusted_saved_grants("--rw", paths, writable);
+        writable.append_range(grants);
+        return grants;
+    };
+    const auto global_rw = global.write_paths.transform(trust_write_paths);
+    const auto local_rw = local.write_paths.transform(trust_write_paths);
     merge_list(global_rw, local_rw, options.write_paths);
 
-    std::optional<std::vector<std::string>> global_ro;
-    if (global.read_paths) {
-        global_ro = trusted_saved_grants("--ro", *global.read_paths, writable);
-    }
-    std::optional<std::vector<std::string>> local_ro;
-    if (local.read_paths) {
-        local_ro = trusted_saved_grants("--ro", *local.read_paths, writable);
-    }
+    const auto trust_read_paths = [&](const auto& paths) { return trusted_saved_grants("--ro", paths, writable); };
+    const auto global_ro = global.read_paths.transform(trust_read_paths);
+    const auto local_ro = local.read_paths.transform(trust_read_paths);
     merge_list(global_ro, local_ro, options.read_paths);
     merge_list(global.keep_env, local.keep_env, options.keep_env);
 
@@ -856,23 +821,23 @@ void apply_config(Options& options, const ConfigStore& store, const fs::path& pr
 
 int init_project(bool full) {
     if (fs::exists(kProjectLoop)) {
-        throw UsageError(fmt::format("{} already exists; it is yours, so it stays", kProjectLoop));
+        throw UsageError(std::format("{} already exists; it is yours, so it stays", kProjectLoop));
     }
     std::error_code ec;
     fs::create_directories(".hx/ext", ec);
     if (ec) {
-        throw UsageError(fmt::format(".hx/ext: {}", ec.message()));
+        throw UsageError(std::format(".hx/ext: {}", ec.message()));
     }
     std::ofstream out(kProjectLoop, std::ios::binary);
     out << (full ? kDefaultLoop : kLoopOverlay);
     out.close();
     if (!out) {
-        throw UsageError(fmt::format("cannot write {}", kProjectLoop));
+        throw UsageError(std::format("cannot write {}", kProjectLoop));
     }
     if (full) {
-        fmt::print("wrote {}: a copy of the whole built-in loop, which is this project's harness now\n", kProjectLoop);
+        std::println("wrote {}: a copy of the whole built-in loop, which is this project's harness now", kProjectLoop);
     } else {
-        fmt::print("wrote {}: it starts from the built-in loop; change there what this project needs\n", kProjectLoop);
+        std::println("wrote {}: it starts from the built-in loop; change there what this project needs", kProjectLoop);
     }
     return 0;
 }
@@ -899,7 +864,7 @@ HostConfig build_host_config(const Options& options) {
     for (const auto& [name, source] : kExtensions) {
         const auto* service = std::ranges::find(kServices, name, &Service::name);
         if (service != std::end(kServices) && service->requires_key &&
-            std::ranges::find(config.endpoints, name, &Endpoint::name) == config.endpoints.end()) {
+            !std::ranges::contains(config.endpoints, name, &Endpoint::name)) {
             continue;
         }
         config.extensions.emplace_back(name, source);
@@ -926,12 +891,11 @@ std::optional<std::string> read_script(const Options& options) {
         }
         return std::string(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
     }
-    std::error_code ec;
-    std::string script = read_file(options.script, ec);
-    if (ec) {
-        throw UsageError(fmt::format("cannot read {}: {}", options.script, ec.message()));
+    auto script = read_file(options.script);
+    if (!script) {
+        throw UsageError(std::format("cannot read {}: {}", options.script, script.error().message()));
     }
-    return script;
+    return std::move(*script);
 }
 
 }  // namespace hx

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <iterator>
 #include <ranges>
 #include <string>
@@ -19,8 +20,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include <fmt/format.h>
 
 #include "host.h"
 #include "host_internal.h"
@@ -95,7 +94,7 @@ void block(int fd) {
 }
 
 int fail_wait(lua_State* L, std::string_view path) {
-    return errno == ETIMEDOUT ? fail(L, fmt::format("{}: timed out", path)) : fail_errno(L, path);
+    return errno == ETIMEDOUT ? fail(L, std::format("{}: timed out", path)) : fail_errno(L, path);
 }
 
 int fail_file(lua_State* L, std::string_view path, Access access) {
@@ -130,7 +129,7 @@ mode_t new_file_mode() {
 }
 
 bool replace_file(const std::filesystem::path& target, mode_t mode, std::string_view data, bool& unable) {
-    std::string temp = (target.parent_path() / fmt::format(".{}.hx-XXXXXX", target.filename().string())).string();
+    std::string temp = (target.parent_path() / std::format(".{}.hx-XXXXXX", target.filename().string())).string();
     const UniqueFd file(mkostemp(temp.data(), O_CLOEXEC));
     unable = !file.valid() || fchmod(file.get(), mode) != 0;
     if (unable || !write_all(file.get(), data) || rename(temp.c_str(), target.c_str()) != 0) {
@@ -212,7 +211,7 @@ int read_file_lua(lua_State* L, double deadline) {
         return fail_errno(L, path);
     }
     if (S_ISDIR(st.st_mode)) {
-        return fail(L, fmt::format("{}: is a directory", path));
+        return fail(L, std::format("{}: is a directory", path));
     }
     std::string data;
     ReadAll read = ReadAll::Done;
@@ -228,7 +227,7 @@ int read_file_lua(lua_State* L, double deadline) {
         case ReadAll::Failed:
             return fail_wait(L, path);
         case ReadAll::TooLarge:
-            return fail(L, fmt::format("{}: larger than 64 MiB", path));
+            return fail(L, std::format("{}: larger than 64 MiB", path));
     }
     lua_pushlstring(L, data.data(), data.size());
     return 1;
@@ -247,7 +246,7 @@ int write_file_lua(lua_State* L, double deadline) {
         std::filesystem::create_directories(parent, ec);
         if (ec) {
             Host::file_denied(L, path, Access::Write, ec.value());
-            return fail(L, fmt::format("{}: {}", parent.string(), ec.message()));
+            return fail(L, std::format("{}: {}", parent.string(), ec.message()));
         }
     }
 
@@ -300,7 +299,7 @@ int l_list(lua_State* L) {
     }
     if (ec) {
         Host::file_denied(L, path, Access::Read, ec.value());
-        return fail(L, fmt::format("{}: {}", path, ec.message()));
+        return fail(L, std::format("{}: {}", path, ec.message()));
     }
     std::sort(names.begin(), names.end());
     push_strings(L, names);
@@ -318,9 +317,9 @@ int l_stat(lua_State* L) {
     set_number(L, "size", static_cast<double>(st.st_size));
     set_number(L, "mtime", static_cast<double>(st.st_mtim.tv_sec) + (static_cast<double>(st.st_mtim.tv_nsec) * 1e-9));
     set_text(L, "revision",
-             fmt::format("{}:{}:{}:{}:{}:{}:{}", st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
+             std::format("{}:{}:{}:{}:{}:{}:{}", st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
                          st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec));
-    set_text(L, "mode", fmt::format("{:o}", st.st_mode & 07777));
+    set_text(L, "mode", std::format("{:o}", st.st_mode & 07777));
     if (S_ISLNK(st.st_mode)) {
         std::error_code ec;
         const std::string target = std::filesystem::read_symlink(path, ec).string();
@@ -345,7 +344,7 @@ int l_walk(lua_State* L) {
         }
         lua_pop(L, 1);
     }
-    const bool by_name = glob.find('/') == std::string::npos;
+    const bool by_name = !glob.contains('/');
     PathGlob pattern(glob);
 
     std::error_code ec;
@@ -358,7 +357,7 @@ int l_walk(lua_State* L) {
         std::error_code root_error;
         const std::filesystem::directory_iterator root_check(base, root_error);
         if (Host::file_denied(L, root, Access::Read, root_error.value())) {
-            return fail(L, fmt::format("{}: {}", root, root_error.message()));
+            return fail(L, std::format("{}: {}", root, root_error.message()));
         }
     }
     for (; !ec && it != end; it.increment(ec)) {
@@ -381,7 +380,7 @@ int l_walk(lua_State* L) {
             continue;
         }
         if (paths.size() == kMaxWalk) {
-            return fail(L, fmt::format("{}: more than {} entries; narrow it with depth or glob", root, kMaxWalk));
+            return fail(L, std::format("{}: more than {} entries; narrow it with depth or glob", root, kMaxWalk));
         }
         std::string relative = path.lexically_relative(base).generic_string();
         if (dir) {
@@ -390,7 +389,7 @@ int l_walk(lua_State* L) {
         paths.push_back(std::move(relative));
     }
     if (ec) {
-        return fail(L, fmt::format("{}: {}", root, ec.message()));
+        return fail(L, std::format("{}: {}", root, ec.message()));
     }
     std::sort(paths.begin(), paths.end());
     push_strings(L, paths);

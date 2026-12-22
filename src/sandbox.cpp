@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -27,8 +28,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include <fmt/format.h>
 
 #include "sys.h"
 
@@ -117,7 +116,7 @@ uint64_t rights_of(Access access) {
 }
 
 [[noreturn]] void fail(std::string_view what) {
-    throw SandboxError(fmt::format("{}: {}", what, error_text()));
+    throw SandboxError(std::format("{}: {}", what, error_text()));
 }
 
 #if (defined(__x86_64__) || defined(__aarch64__)) && !defined(__ILP32__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -255,7 +254,7 @@ std::pair<UniqueFd, int> make_ruleset(const std::vector<Rule>& rules) {
 
         const PathBeneathAttr beneath{.allowed_access = rights, .parent_fd = target.get()};
         if (syscall(kAddRule, ruleset.get(), kRulePathBeneath, &beneath, 0) != 0) {
-            fail(fmt::format("landlock_add_rule {}", rule.path));
+            fail(std::format("landlock_add_rule {}", rule.path));
         }
     }
     return {std::move(ruleset), abi};
@@ -308,7 +307,7 @@ void pin_cpus(const std::vector<int>& cpus) {
     CPU_ZERO(&set);
     for (const int cpu : cpus) {
         if (cpu < 0 || cpu >= CPU_SETSIZE) {
-            throw SandboxError(fmt::format("{} is not a CPU number", cpu));
+            throw SandboxError(std::format("{} is not a CPU number", cpu));
         }
         CPU_SET(static_cast<std::size_t>(cpu), &set);
     }
@@ -320,7 +319,7 @@ void pin_cpus(const std::vector<int>& cpus) {
         }
     }
     if (ec) {
-        throw SandboxError(fmt::format("/proc/self/task: {}", ec.message()));
+        throw SandboxError(std::format("/proc/self/task: {}", ec.message()));
     }
     if (!ignore_affinity_changes()) {
         throw SandboxError("CPUs cannot be held fixed on this architecture");
@@ -360,7 +359,7 @@ void add_path_rules(std::vector<Rule>& rules, const std::vector<fs::path>& writa
     };
     std::set<fs::path> listed;
     for (const auto part : std::views::split(env_or("PATH", ""), ':')) {
-        if (const std::string_view entry(part.begin(), part.end()); entry.starts_with('/')) {
+        if (const std::string_view entry(part); entry.starts_with('/')) {
             if (const std::optional<fs::path> whole = trusted_dir(entry); whole && !within(*whole, writable)) {
                 listed.insert(*whole);
                 if (!within(*whole, readable)) {
@@ -427,7 +426,7 @@ bool holds_home(const fs::path& project) {
 
 std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<fs::path>& writable) {
     constexpr int kMaxLinks = 40;
-    std::deque<fs::path> pending(path.begin(), path.end());
+    std::deque<fs::path> pending(std::from_range, path);
     fs::path resolved = "/";
     int links = 0;
     while (!pending.empty()) {
@@ -457,7 +456,7 @@ std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<
         if (target.is_absolute()) {
             resolved = "/";
         }
-        pending.insert(pending.begin(), target.begin(), target.end());
+        pending.prepend_range(target);
     }
     return resolved;
 }
@@ -483,7 +482,7 @@ std::vector<fs::path> WallPolicy::writable_roots() const {
 void WallPolicy::check() const {
     if (project_ == "/" || holds_home(project_)) {
         throw UsageError(
-            fmt::format("refusing to treat {} as a project: the sandbox would leave your home directory open. "
+            std::format("refusing to treat {} as a project: the sandbox would leave your home directory open. "
                         "Run hx inside a project directory.",
                         project_.string()));
     }
@@ -491,12 +490,12 @@ void WallPolicy::check() const {
         for (const std::string& path : *paths) {
             std::error_code ec;
             if (!fs::exists(path, ec)) {
-                throw UsageError(fmt::format("{} {}: {}", flag, path, ec ? ec.message() : "no such file or directory"));
+                throw UsageError(std::format("{} {}: {}", flag, path, ec ? ec.message() : "no such file or directory"));
             }
             const fs::path whole = fs::canonical(path, ec);
             if (!ec && (whole == "/" || holds_home(whole))) {
                 throw UsageError(
-                    fmt::format("refusing {} {}: it would open your whole home directory. Name the "
+                    std::format("refusing {} {}: it would open your whole home directory. Name the "
                                 "directories inside it that the task needs, or pass --no-sandbox.",
                                 flag, path));
             }
@@ -537,7 +536,7 @@ std::vector<Rule> WallPolicy::system_rules() const {
     if (config.starts_with('/')) {
         for (const char* name : {"config", "ignore", "attributes"}) {
             rules.push_back(
-                {.path = fmt::format("{}/git/{}", config, name), .access = Access::Read, .required = false});
+                {.path = std::format("{}/git/{}", config, name), .access = Access::Read, .required = false});
         }
     }
     for (const char* name : {
@@ -585,14 +584,13 @@ std::vector<Rule> WallPolicy::agent_rules(const fs::path& tmp) const {
     std::vector<Rule> rules = system_rules();
     rules.push_back({.path = project_.string(), .access = Access::Write, .required = true});
     rules.push_back({.path = tmp.string(), .access = Access::Write, .required = true});
-    const std::vector<Rule> user = user_rules();
-    rules.insert(rules.end(), user.begin(), user.end());
+    rules.append_range(user_rules() | std::views::as_rvalue);
     return rules;
 }
 
 std::vector<Rule> WallPolicy::confined_rules() const {
     std::vector<Rule> rules;
-    for (std::vector<Rule> given : {system_rules(), user_rules()}) {
+    for (auto& given : std::array{system_rules(), user_rules()}) {
         for (Rule& rule : given) {
             keep_off(rules, std::move(rule), project_);
         }
@@ -605,7 +603,7 @@ Sandbox WallPolicy::confine(const fs::path& tmp, const fs::path& copies, const f
     try {
         return Sandbox::confine(agent_rules(tmp, copies, copies_read), unix_sockets_);
     } catch (const SandboxError& error) {
-        throw UsageError(fmt::format("no sandbox: {}. Pass --no-sandbox to run without one.", error.what()));
+        throw UsageError(std::format("no sandbox: {}. Pass --no-sandbox to run without one.", error.what()));
     }
 }
 

@@ -48,8 +48,8 @@ To use [Vertex AI](docs/usage.md#vertex-ai) with an authenticated Google Cloud C
 
 ## Build
 
-Needs Linux 5.13 or later (Landlock), a C++20 compiler, CMake 3.28, Ninja, libcurl headers, and `bash` at run
-time.
+Needs Linux 5.13 or later (Landlock), a C++23 compiler and standard library (tested with GCC 15 and libstdc++ 15),
+CMake 3.28, Ninja, libcurl headers, and `bash` at run time.
 
 ```
 cmake --preset release
@@ -58,8 +58,8 @@ ctest --preset release            # needs python3 and a kernel with Landlock
 cmake --install build             # optional
 ```
 
-The first configure downloads three pinned dependencies: [Luau](https://github.com/luau-lang/luau) (the VM and
-compiler), [yyjson](https://github.com/ibireme/yyjson) and [{fmt}](https://github.com/fmtlib/fmt) (header-only).
+The first configure downloads two pinned dependencies: [Luau](https://github.com/luau-lang/luau) (the VM and
+compiler) and [yyjson](https://github.com/ibireme/yyjson).
 
 ## Use
 

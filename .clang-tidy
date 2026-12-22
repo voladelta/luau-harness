@@ -7,7 +7,7 @@
 #   *-magic-numbers, identifier-length, function-cognitive-complexity
 #       style preferences this code does not follow
 #   easily-swappable-parameters, use-trailing-return-type, use-ranges
-#       noise, or not available with the C++20 standard library in use
+#       noise
 #   misc-include-cleaner
 #       does not understand the Luau umbrella headers
 #   misc-no-recursion

@@ -7,10 +7,12 @@
 #include <cerrno>
 #include <cstddef>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <print>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -18,7 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include <fmt/format.h>
 #include <yyjson.h>
 
 #include "sandbox.h"
@@ -85,21 +86,21 @@ struct ConfigFile {
 
 std::string expect_string(const yyjson_val* value, std::string_view key, const fs::path& path) {
     if (!yyjson_is_str(value)) {
-        throw UsageError(fmt::format("{}: {:?} must be a string", path.string(), key));
+        throw UsageError(std::format("{}: {:?} must be a string", path.string(), key));
     }
     return {yyjson_get_str(value), yyjson_get_len(value)};
 }
 
 bool expect_bool(const yyjson_val* value, std::string_view key, const fs::path& path) {
     if (!yyjson_is_bool(value)) {
-        throw UsageError(fmt::format("{}: {:?} must be a boolean", path.string(), key));
+        throw UsageError(std::format("{}: {:?} must be a boolean", path.string(), key));
     }
     return yyjson_get_bool(value);
 }
 
 std::vector<std::string> expect_string_list(const yyjson_val* value, std::string_view key, const fs::path& path) {
     if (!yyjson_is_arr(value)) {
-        throw UsageError(fmt::format("{}: {:?} must be an array of strings", path.string(), key));
+        throw UsageError(std::format("{}: {:?} must be an array of strings", path.string(), key));
     }
     std::vector<std::string> list;
     list.reserve(yyjson_arr_size(value));
@@ -108,7 +109,7 @@ std::vector<std::string> expect_string_list(const yyjson_val* value, std::string
     const yyjson_val* item = nullptr;
     yyjson_arr_foreach(value, idx, max, item) {
         if (!yyjson_is_str(item)) {
-            throw UsageError(fmt::format("{}: {:?} entries must be strings", path.string(), key));
+            throw UsageError(std::format("{}: {:?} entries must be strings", path.string(), key));
         }
         list.emplace_back(yyjson_get_str(item), yyjson_get_len(item));
     }
@@ -141,13 +142,13 @@ void parse_layer_field(ConfigLayer& layer, std::string_view key, const yyjson_va
     } else if (key == "endpoint") {
         layer.endpoints = expect_string_list(value, key, path);
     } else {
-        throw UsageError(fmt::format("{}: unknown config key {:?}", path.string(), key));
+        throw UsageError(std::format("{}: unknown config key {:?}", path.string(), key));
     }
 }
 
 ConfigLayer parse_layer(const yyjson_val* object, const fs::path& path, std::string_view context) {
     if (!yyjson_is_obj(object)) {
-        throw UsageError(fmt::format("{}: {:?} must be a JSON object", path.string(), context));
+        throw UsageError(std::format("{}: {:?} must be a JSON object", path.string(), context));
     }
     ConfigLayer layer;
     std::size_t idx = 0;
@@ -161,23 +162,23 @@ ConfigLayer parse_layer(const yyjson_val* object, const fs::path& path, std::str
 }
 
 ConfigFile read_config_file(const fs::path& path, bool ignore_denied = false) {
-    std::error_code ec;
-    std::string text = read_file(path, ec);
-    if (ec == std::errc::no_such_file_or_directory || (ignore_denied && ec == std::errc::permission_denied)) {
-        return {};
-    }
-    if (ec) {
-        throw UsageError(fmt::format("cannot read {}: {}", path.string(), ec.message()));
+    auto text = read_file(path);
+    if (!text) {
+        const auto ec = text.error();
+        if (ec == std::errc::no_such_file_or_directory || (ignore_denied && ec == std::errc::permission_denied)) {
+            return {};
+        }
+        throw UsageError(std::format("cannot read {}: {}", path.string(), ec.message()));
     }
     yyjson_read_err err{};
-    const Doc doc(yyjson_read_opts(text.data(), text.size(), 0, nullptr, &err));
+    const Doc doc(yyjson_read_opts(text->data(), text->size(), 0, nullptr, &err));
     if (!doc) {
         throw UsageError(
-            fmt::format("{}: invalid JSON: {}", path.string(), err.msg != nullptr ? err.msg : "parse error"));
+            std::format("{}: invalid JSON: {}", path.string(), err.msg != nullptr ? err.msg : "parse error"));
     }
     const yyjson_val* root = yyjson_doc_get_root(doc.get());
     if (!yyjson_is_obj(root)) {
-        throw UsageError(fmt::format("{}: top-level value must be a JSON object", path.string()));
+        throw UsageError(std::format("{}: top-level value must be a JSON object", path.string()));
     }
     ConfigFile file;
     std::size_t idx = 0;
@@ -188,7 +189,7 @@ ConfigFile read_config_file(const fs::path& path, bool ignore_denied = false) {
         const std::string_view name(yyjson_get_str(key), yyjson_get_len(key));
         if (name == "projects") {
             if (!yyjson_is_obj(val)) {
-                throw UsageError(fmt::format("{}: \"projects\" must be a JSON object", path.string()));
+                throw UsageError(std::format("{}: \"projects\" must be a JSON object", path.string()));
             }
             std::size_t p_idx = 0;
             std::size_t p_max = 0;
@@ -274,7 +275,7 @@ void write_config_file(const fs::path& path, const ConfigFile& file) {
     const JsonBuf raw(yyjson_mut_write_opts(doc.get(), YYJSON_WRITE_PRETTY_TWO_SPACES, nullptr, &length, &err));
     if (!raw) {
         throw UsageError(
-            fmt::format("cannot serialize {}: {}", path.string(), err.msg != nullptr ? err.msg : "write error"));
+            std::format("cannot serialize {}: {}", path.string(), err.msg != nullptr ? err.msg : "write error"));
     }
     std::string data(raw.get(), length);
     data.push_back('\n');
@@ -282,16 +283,16 @@ void write_config_file(const fs::path& path, const ConfigFile& file) {
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     if (ec) {
-        throw UsageError(fmt::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
+        throw UsageError(std::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
     }
 
-    const fs::path tmp = path.parent_path() / fmt::format(".config.{}.tmp", getpid());
+    const fs::path tmp = path.parent_path() / std::format(".config.{}.tmp", getpid());
     {
         const UniqueFd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
         if (!fd.valid() || !write_all(fd.get(), data)) {
             const std::string why = error_text();
             fs::remove(tmp, ec);
-            throw UsageError(fmt::format("cannot write {}: {}", path.string(), why));
+            throw UsageError(std::format("cannot write {}: {}", path.string(), why));
         }
     }
     fs::rename(tmp, path, ec);
@@ -299,7 +300,7 @@ void write_config_file(const fs::path& path, const ConfigFile& file) {
         const std::string why = ec.message();
         std::error_code rm_ec;
         fs::remove(tmp, rm_ec);
-        throw UsageError(fmt::format("cannot replace {}: {}", path.string(), why));
+        throw UsageError(std::format("cannot replace {}: {}", path.string(), why));
     }
 }
 
@@ -372,51 +373,51 @@ void merge_layer(ConfigLayer& target, const ConfigLayer& update) {
 
 void print_layer(const ConfigLayer& layer) {
     if (is_empty(layer)) {
-        fmt::print("  (none)\n");
+        std::println("  (none)");
         return;
     }
     if (layer.model) {
-        fmt::print("  model = {}\n", *layer.model);
+        std::println("  model = {}", *layer.model);
     }
     if (layer.effort) {
-        fmt::print("  effort = {}\n", *layer.effort);
+        std::println("  effort = {}", *layer.effort);
     }
     if (layer.no_sandbox) {
-        fmt::print("  no-sandbox = {}\n", *layer.no_sandbox);
+        std::println("  no-sandbox = {}", *layer.no_sandbox);
     }
     if (layer.quiet) {
-        fmt::print("  quiet = {}\n", *layer.quiet);
+        std::println("  quiet = {}", *layer.quiet);
     }
     if (layer.no_input) {
-        fmt::print("  no-input = {}\n", *layer.no_input);
+        std::println("  no-input = {}", *layer.no_input);
     }
     if (layer.workflow) {
-        fmt::print("  workflow = {}\n", *layer.workflow);
+        std::println("  workflow = {}", *layer.workflow);
     }
     if (layer.built_in_loop) {
-        fmt::print("  built-in-loop = {}\n", *layer.built_in_loop);
+        std::println("  built-in-loop = {}", *layer.built_in_loop);
     }
     if (layer.unix_sockets) {
-        fmt::print("  unix-sockets = {}\n", *layer.unix_sockets);
+        std::println("  unix-sockets = {}", *layer.unix_sockets);
     }
     if (layer.read_paths) {
         for (const std::string& p : *layer.read_paths) {
-            fmt::print("  ro = {}\n", p);
+            std::println("  ro = {}", p);
         }
     }
     if (layer.write_paths) {
         for (const std::string& p : *layer.write_paths) {
-            fmt::print("  rw = {}\n", p);
+            std::println("  rw = {}", p);
         }
     }
     if (layer.keep_env) {
         for (const std::string& name : *layer.keep_env) {
-            fmt::print("  keep-env = {}\n", name);
+            std::println("  keep-env = {}", name);
         }
     }
     if (layer.endpoints) {
         for (const std::string& ep : *layer.endpoints) {
-            fmt::print("  endpoint = {}\n", ep);
+            std::println("  endpoint = {}", ep);
         }
     }
 }
@@ -487,33 +488,21 @@ std::string canonical_config_key(std::string_view key) {
     if (key == "input") {
         return "no-input";
     }
-    for (const std::string_view valid : {
-             "model",
-             "effort",
-             "no-sandbox",
-             "quiet",
-             "no-input",
-             "workflow",
-             "built-in-loop",
-             "unix-sockets",
-             "ro",
-             "rw",
-             "keep-env",
-             "endpoint",
-         }) {
-        if (key == valid) {
-            return std::string(valid);
-        }
+    constexpr std::string_view keys[] = {"model",    "effort",   "no-sandbox",    "quiet",
+                                         "no-input", "workflow", "built-in-loop", "unix-sockets",
+                                         "ro",       "rw",       "keep-env",      "endpoint"};
+    if (std::ranges::contains(keys, key)) {
+        return std::string(key);
     }
     throw UsageError(
-        fmt::format("--unset {}: unknown config key (valid keys: model, effort, no-sandbox, quiet, no-input, workflow, "
+        std::format("--unset {}: unknown config key (valid keys: model, effort, no-sandbox, quiet, no-input, workflow, "
                     "built-in-loop, unix-sockets, ro, rw, keep-env, endpoint)",
                     key));
 }
 
 int run_config(const ConfigAction& action, const std::optional<fs::path>& project) {
     if (action.help) {
-        fmt::print("{}", kConfigUsage);
+        std::print("{}", kConfigUsage);
         return 0;
     }
 
@@ -534,12 +523,12 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
     if (!mutating) {
         const std::string path_label = path ? path->string() : "none";
         if (action.scope == ConfigScope::Global || action.scope == ConfigScope::All) {
-            fmt::print("global ({}):\n", path_label);
+            std::println("global ({}):", path_label);
             print_layer(file.global);
         }
         if (action.scope == ConfigScope::Local || action.scope == ConfigScope::All) {
             const std::string proj = project ? project->string() : "";
-            fmt::print("local ({}):\n", proj);
+            std::println("local ({}):", proj);
             const auto found = file.projects.find(proj);
             if (found != file.projects.end()) {
                 print_layer(found->second);
@@ -559,7 +548,7 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
         }
         merge_layer(file.global, action.set);
         write_config_file(*path, file);
-        fmt::print("saved global config ({}):\n", path->string());
+        std::println("saved global config ({}):", path->string());
         print_layer(file.global);
         return 0;
     }
@@ -581,7 +570,7 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
         file.projects.erase(proj);
     }
     write_config_file(*path, file);
-    fmt::print("saved local config for {} ({}):\n", proj, path->string());
+    std::println("saved local config for {} ({}):", proj, path->string());
     print_layer(saved);
     return 0;
 }

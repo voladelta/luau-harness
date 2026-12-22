@@ -10,15 +10,15 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <format>
 #include <memory>
 #include <optional>
+#include <print>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
-
-#include <fmt/format.h>
 
 #include "embedded.h"
 #include "lua.h"
@@ -144,7 +144,7 @@ int failure(lua_State* L) {
     if (const int sig = stop_signal(message); sig != 0) {
         return sig == SIGINT ? kExitInterrupted : kExitTerminated;
     }
-    fmt::print(stderr, "hx: {}\n", message);
+    std::println(stderr, "hx: {}", message);
     return kExitFailure;
 }
 
@@ -174,31 +174,31 @@ int execute_module(lua_State* L, std::string_view source, const std::string& nam
 }
 
 int execute_loop(lua_State* L, bool built_in) {
-    std::error_code ec;
     if (built_in) {
         return execute_module(L, kDefaultLoop, "=loop");
     }
-    if (const std::string project = read_file(kProjectLoop, ec); ec != std::errc::no_such_file_or_directory) {
-        std::string why;
-        if (ec) {
-            why = fmt::format("cannot be read ({})", ec.message());
-        } else if (!load_chunk(L, project, fmt::format("={}", kProjectLoop))) {
-            why = fmt::format("does not compile ({})", pop_message(L));
-        } else if (lua_pcall(L, 0, 1, 0) != 0) {
-            if (is_stop(L)) {
-                return failure(L);
-            }
-            why = fmt::format("raised an error while loading ({})", pop_message(L));
-        } else if (!is_module(L)) {
-            lua_pop(L, 1);
-            why = "does not return a table with a main function";
-        } else {
-            return run_main(L);
-        }
-        fmt::print(stderr, "hx: {} {}. Fix it, or pass --built-in-loop to run without it.\n", kProjectLoop, why);
-        return kExitUsage;
+    const auto project = read_file(kProjectLoop);
+    if (!project && project.error() == std::errc::no_such_file_or_directory) {
+        return execute_module(L, kDefaultLoop, "=loop");
     }
-    return execute_module(L, kDefaultLoop, "=loop");
+    std::string why;
+    if (!project) {
+        why = std::format("cannot be read ({})", project.error().message());
+    } else if (!load_chunk(L, *project, std::format("={}", kProjectLoop))) {
+        why = std::format("does not compile ({})", pop_message(L));
+    } else if (lua_pcall(L, 0, 1, 0) != 0) {
+        if (is_stop(L)) {
+            return failure(L);
+        }
+        why = std::format("raised an error while loading ({})", pop_message(L));
+    } else if (!is_module(L)) {
+        lua_pop(L, 1);
+        why = "does not return a table with a main function";
+    } else {
+        return run_main(L);
+    }
+    std::println(stderr, "hx: {} {}. Fix it, or pass --built-in-loop to run without it.", kProjectLoop, why);
+    return kExitUsage;
 }
 
 void freeze_libraries(lua_State* L) {

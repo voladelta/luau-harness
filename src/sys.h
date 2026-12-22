@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <expected>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -106,13 +107,11 @@ enum class ReadAll : std::uint8_t {
     }
 }
 
-[[nodiscard]] inline std::string read_file(const std::filesystem::path& path, std::error_code& ec) {
-    ec.clear();
+[[nodiscard]] inline std::expected<std::string, std::error_code> read_file(const std::filesystem::path& path) {
     const UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
     std::string text;
     if (!fd.valid() || read_all(fd.get(), text) != ReadAll::Done) {
-        ec.assign(errno, std::generic_category());
-        return {};
+        return std::unexpected(std::error_code(errno, std::generic_category()));
     }
     return text;
 }

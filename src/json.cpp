@@ -5,14 +5,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <memory_resource>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <fmt/format.h>
 #include <yyjson.h>
 
 #include "lua.h"
@@ -87,7 +88,7 @@ int l_decode(lua_State* L) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
         const_cast<char*>(text), length, YYJSON_READ_ALLOW_BOM | YYJSON_READ_ALLOW_INVALID_UNICODE, nullptr, &error));
     if (doc == nullptr) {
-        const std::string message = fmt::format("{} (at byte {})", error.msg, error.pos + 1);
+        const std::string message = std::format("{} (at byte {})", error.msg, error.pos + 1);
         lua_pushnil(L);
         lua_pushlstring(L, message.data(), message.size());
         return 2;
@@ -386,8 +387,7 @@ class Encoder {
         if (members_.size() - base != count) {
             luaL_error(L_, "json.encode: a table is neither an array (keys 1..n) nor an object (string keys)");
         }
-        const auto first = members_.begin() + static_cast<std::ptrdiff_t>(base);
-        std::sort(first, members_.end(), [](const Member& a, const Member& b) { return a.key < b.key; });
+        std::ranges::sort(std::span(members_).subspan(base), {}, &Member::key);
         out_ += '{';
         for (std::size_t i = base; i < members_.size(); ++i) {
             const Member member = members_[i];

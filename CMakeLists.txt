@@ -12,7 +12,7 @@ endif()
 option(HX_WERROR "Treat compiler warnings as errors" OFF)
 set(HX_SANITIZE "" CACHE STRING "Sanitizers to build with, for example: address,undefined")
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
@@ -51,13 +51,7 @@ FetchContent_Declare(
   GIT_TAG 6447536015f3d600f3d65323b10976103b337ca7
   EXCLUDE_FROM_ALL SYSTEM)
 
-FetchContent_Declare(
-  fmt
-  GIT_REPOSITORY https://github.com/fmtlib/fmt.git
-  GIT_TAG 208219daff58f2a7438f6931cc2ddc358acf33ef
-  EXCLUDE_FROM_ALL SYSTEM)
-
-FetchContent_MakeAvailable(luau yyjson fmt)
+FetchContent_MakeAvailable(luau yyjson)
 
 find_package(CURL REQUIRED)
 
@@ -110,7 +104,7 @@ configure_file(src/embedded.h.in embedded.h @ONLY)
 
 add_executable(hx src/main.cpp src/cli.cpp src/provider.cpp src/config.cpp src/vm.cpp src/host.cpp src/host_files.cpp src/host_sh.cpp src/json.cpp src/sandbox.cpp)
 target_include_directories(hx PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(hx PRIVATE Luau.Compiler Luau.VM yyjson fmt::fmt-header-only CURL::libcurl)
+target_link_libraries(hx PRIVATE Luau.Compiler Luau.VM yyjson CURL::libcurl)
 target_compile_options(
   hx
   PRIVATE -Wall

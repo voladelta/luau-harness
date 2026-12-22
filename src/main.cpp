@@ -16,15 +16,16 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <optional>
+#include <print>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
-
-#include <fmt/format.h>
 
 #include "cli.h"
 #include "embedded.h"
@@ -72,15 +73,15 @@ void sweep_unheld(const fs::path& base) noexcept {
 fs::path make_dir(const fs::path& base, std::string_view prefix) {
     std::error_code ec;
     fs::create_directories(base, ec);
-    std::string pattern = (base / fmt::format("{}-XXXXXX", prefix)).string();
+    std::string pattern = (base / std::format("{}-XXXXXX", prefix)).string();
     if (mkdtemp(pattern.data()) == nullptr) {
-        throw UsageError(fmt::format("cannot create a directory in {}: {}", base.string(), hx::error_text()));
+        throw UsageError(std::format("cannot create a directory in {}: {}", base.string(), hx::error_text()));
     }
     fs::path resolved = fs::canonical(pattern, ec);
     if (ec) {
         const std::string why = ec.message();
         fs::remove_all(pattern, ec);
-        throw UsageError(fmt::format("cannot resolve {}: {}", pattern, why));
+        throw UsageError(std::format("cannot resolve {}: {}", pattern, why));
     }
     return resolved;
 }
@@ -89,7 +90,7 @@ fs::path temp_base() {
     std::error_code ec;
     fs::path base = fs::temp_directory_path(ec);
     if (ec) {
-        throw UsageError(fmt::format("cannot find a temporary directory: {}", ec.message()));
+        throw UsageError(std::format("cannot find a temporary directory: {}", ec.message()));
     }
     return base;
 }
@@ -111,7 +112,7 @@ hx::UniqueFd hold_dir(const fs::path& dir) {
     if (!fd.valid() || flock(fd.get(), LOCK_EX | LOCK_NB) != 0) {
         const std::string why = hx::error_text();
         remove_tree(dir);
-        throw UsageError(fmt::format("cannot hold {}: {}", dir.string(), why));
+        throw UsageError(std::format("cannot hold {}: {}", dir.string(), why));
     }
     return fd;
 }
@@ -132,9 +133,9 @@ class SessionDirs {
                 } catch (const UsageError& error) {
                     copies_.clear();
                     if (!quiet) {
-                        fmt::print(stderr,
-                                   "hx: note: agents' copies of the project go in the temporary directory, since {}\n",
-                                   error.what());
+                        std::println(stderr,
+                                     "hx: note: agents' copies of the project go in the temporary directory, since {}",
+                                     error.what());
                     }
                 }
             }
@@ -232,7 +233,7 @@ void close_inherited_fds() {
     while (true) {
         const int fd = ::open("/dev/null", O_RDWR);
         if (fd < 0) {
-            throw std::runtime_error(fmt::format("/dev/null: {}", hx::error_text()));
+            throw std::runtime_error(std::format("/dev/null: {}", hx::error_text()));
         }
         if (fd > STDERR_FILENO) {
             ::close(fd);
@@ -240,7 +241,7 @@ void close_inherited_fds() {
         }
     }
     if (hx::cloexec_above_stderr() != 0) {
-        throw std::runtime_error(fmt::format("cannot mark inherited descriptors close-on-exec: {}", hx::error_text()));
+        throw std::runtime_error(std::format("cannot mark inherited descriptors close-on-exec: {}", hx::error_text()));
     }
 }
 
@@ -248,7 +249,7 @@ fs::path project_path() {
     std::error_code ec;
     fs::path project = fs::canonical(fs::current_path(ec), ec);
     if (ec) {
-        throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
+        throw UsageError(std::format("cannot resolve the current directory: {}", ec.message()));
     }
     return project;
 }
@@ -278,11 +279,11 @@ void sweep_worker_copies(const fs::path& dir) noexcept {
 int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, const fs::path& worker_copies = {},
                hx::UniqueFd permission_channel = {}, std::string permission_resume = {}) {
     if (options.mode == hx::Mode::Help) {
-        fmt::print("{}", hx::usage());
+        std::print("{}", hx::usage());
         return 0;
     }
     if (options.mode == hx::Mode::Version) {
-        fmt::print("hx {}\n", hx::kVersion);
+        std::println("hx {}", hx::kVersion);
         return 0;
     }
     if (options.mode == hx::Mode::Init) {
@@ -318,10 +319,10 @@ int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, 
     const CurlGlobal curl;
     const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), copies, copies_read) : hx::Sandbox::none();
     if (sandbox.confined() && !sandbox.blocks_unix_sockets()) {
-        fmt::print(stderr,
-                   "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from connecting to unix sockets "
-                   "such as the D-Bus session bus or ssh-agent; ABI {} can. See docs/wall.md.\n",
-                   sandbox.abi(), hx::Sandbox::kUnixSocketAbi);
+        std::println(stderr,
+                     "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from connecting to unix sockets "
+                     "such as the D-Bus session bus or ssh-agent; ABI {} can. See docs/wall.md.",
+                     sandbox.abi(), hx::Sandbox::kUnixSocketAbi);
     }
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     config.system_rules = policy.system_rules();
@@ -329,7 +330,7 @@ int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, 
     config.project = project;
     config.copies = copies;
     if (script) {
-        return hx::run_module(std::move(config), sandbox, *script, fmt::format("={}", options.script));
+        return hx::run_module(std::move(config), sandbox, *script, std::format("={}", options.script));
     }
     return hx::run_loop(std::move(config), sandbox, options.built_in_loop);
 }
@@ -398,7 +399,7 @@ std::optional<PermissionRequest> permission_request(std::string_view message, co
 }
 
 bool confirm_permission(const PermissionRequest& request) {
-    fmt::print(stderr, "hx: grant {} {:?} and resume? [y/N] ", request.write ? "--rw" : "--ro", request.path);
+    std::print(stderr, "hx: grant {} {:?} and resume? [y/N] ", request.write ? "--rw" : "--ro", request.path);
     static_cast<void>(std::fflush(stderr));
     char first = 0;
     if (read(STDIN_FILENO, &first, 1) != 1 || first == '\n') {
@@ -429,8 +430,8 @@ int supervise_permissions(hx::Options options) {
     relay.sa_flags = SA_SIGINFO;
     sigemptyset(&relay.sa_mask);
     std::array<struct sigaction, kSignals.size()> original{};
-    for (std::size_t i = 0; i < kSignals.size(); ++i) {
-        sigaction(kSignals.at(i), &relay, &original.at(i));
+    for (auto [signal, action] : std::views::zip(kSignals, original)) {
+        sigaction(signal, &relay, &action);
     }
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     const pid_t supervisor = getpid();
@@ -439,18 +440,18 @@ int supervise_permissions(hx::Options options) {
         const fs::path worker_copies = make_dir(dirs.copies(), "worker");
         std::array<int, 2> ends{};
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends.data()) != 0) {
-            throw std::runtime_error(fmt::format("socketpair: {}", hx::error_text()));
+            throw std::runtime_error(std::format("socketpair: {}", hx::error_text()));
         }
         hx::UniqueFd parent(ends[0]);
         hx::UniqueFd child(ends[1]);
         const pid_t pid = fork();
         if (pid < 0) {
-            throw std::runtime_error(fmt::format("fork: {}", hx::error_text()));
+            throw std::runtime_error(std::format("fork: {}", hx::error_text()));
         }
         if (pid == 0) {
             parent.reset();
-            for (std::size_t i = 0; i < kSignals.size(); ++i) {
-                sigaction(kSignals.at(i), &original.at(i), nullptr);
+            for (auto [signal, action] : std::views::zip(kSignals, original)) {
+                sigaction(signal, &action, nullptr);
             }
             pthread_sigmask(SIG_SETMASK, &before, nullptr);
             if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor) {
@@ -508,13 +509,13 @@ int supervise_permissions(hx::Options options) {
         } while (waited < 0 && errno == EINTR);
         permission_worker = 0;
         if (waited < 0) {
-            throw std::runtime_error(fmt::format("waitpid: {}", hx::error_text()));
+            throw std::runtime_error(std::format("waitpid: {}", hx::error_text()));
         }
         if (!restart || !approved || status != 0) {
             return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         }
         sweep_worker_copies(worker_copies);
-        resume = fmt::format("{} {:?}", approved->write ? "--rw" : "--ro", approved->path);
+        resume = std::format("{} {:?}", approved->write ? "--rw" : "--ro", approved->path);
         (approved->write ? options.write_paths : options.read_paths).push_back(std::move(approved->path));
         options.resume = std::move(approved->log);
     }
@@ -530,7 +531,7 @@ int run(const std::vector<std::string_view>& argv) {
             if (fs::path cwd = fs::canonical(fs::current_path(ec), ec); !ec) {
                 project = std::move(cwd);
             } else if (options.config.scope != hx::ConfigScope::Global) {
-                throw UsageError(fmt::format("cannot resolve the current directory: {}", ec.message()));
+                throw UsageError(std::format("cannot resolve the current directory: {}", ec.message()));
             }
         }
         return hx::run_config(options.config, project);

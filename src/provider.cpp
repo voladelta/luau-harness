@@ -2,11 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <format>
 #include <string>
 #include <string_view>
 #include <utility>
-
-#include <fmt/format.h>
 
 #include "sys.h"
 
@@ -40,7 +39,7 @@ std::string vertex_url(const std::string& project) {
     }
     const auto prefix = location == "global" ? std::string() : location + "-";
     const auto base = env_or("HX_VERTEX_BASE_URL", "https://" + prefix + "aiplatform.googleapis.com");
-    return fmt::format("{}/v1/projects/{}/locations/{}/publishers/google/models/", base, project, location);
+    return std::format("{}/v1/projects/{}/locations/{}/publishers/google/models/", base, project, location);
 }
 
 }  // namespace
@@ -70,11 +69,11 @@ Provider resolve_provider(const Options& options) {
     } else {
         const auto endpoint = std::ranges::find(options.endpoints, provider.name, &Endpoint::name);
         if (endpoint == options.endpoints.end()) {
-            throw UsageError(fmt::format("HX_PROVIDER={0}: configure --endpoint {0}=URL and .hx/ext/_provider_{0}.luau",
+            throw UsageError(std::format("HX_PROVIDER={0}: configure --endpoint {0}=URL and .hx/ext/_provider_{0}.luau",
                                          provider.name));
         }
         if (!options.model || options.model->empty()) {
-            throw UsageError(fmt::format("HX_PROVIDER={} requires --model NAME", provider.name));
+            throw UsageError(std::format("HX_PROVIDER={} requires --model NAME", provider.name));
         }
         provider.model = *options.model;
         session = *endpoint;
