@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <memory_resource>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -219,6 +221,32 @@ std::string_view escape(unsigned char c, std::array<char, 6>& buffer) {
 constexpr int kValues = 2;
 constexpr int kMaxIndent = 16;
 
+class VmResource final : public std::pmr::memory_resource {
+  public:
+    explicit VmResource(lua_State* L) : alloc_(lua_getallocf(L, &user_)) {}
+
+  private:
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+        if (alignment > alignof(std::max_align_t)) {
+            throw std::bad_alloc();
+        }
+        void* block = alloc_(user_, nullptr, 0, bytes);
+        if (block == nullptr) {
+            throw std::bad_alloc();
+        }
+        return block;
+    }
+
+    void do_deallocate(void* block, std::size_t bytes, std::size_t /*alignment*/) override {
+        alloc_(user_, block, bytes, 0);
+    }
+
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+
+    void* user_ = nullptr;
+    lua_Alloc alloc_;
+};
+
 class Encoder {
   public:
     Encoder(lua_State* L, std::size_t indent) : L_(L), indent_(indent) {}
@@ -254,7 +282,7 @@ class Encoder {
         }
     }
 
-    [[nodiscard]] const std::string& text() const { return out_; }
+    [[nodiscard]] std::string_view text() const { return out_; }
 
   private:
     void number(double n) {
@@ -392,8 +420,9 @@ class Encoder {
 
     lua_State* L_;
     std::size_t indent_;
-    std::string out_;
-    std::vector<Member> members_;
+    VmResource memory_{L_};
+    std::pmr::string out_{&memory_};
+    std::pmr::vector<Member> members_{&memory_};
 };
 
 double indent_option(lua_State* L, int idx) {
@@ -415,9 +444,14 @@ int l_encode(lua_State* L) {
     }
     lua_settop(L, 1);
     lua_newtable(L);
-    Encoder encoder(L, static_cast<std::size_t>(indent));
-    encoder.value(1, 0);
-    lua_pushlstring(L, encoder.text().data(), encoder.text().size());
+    try {
+        Encoder encoder(L, static_cast<std::size_t>(indent));
+        encoder.value(1, 0);
+        const auto text = encoder.text();
+        lua_pushlstring(L, text.data(), text.size());
+    } catch (const std::bad_alloc&) {
+        luaL_error(L, "json.encode: not enough memory");
+    }
     return 1;
 }
 

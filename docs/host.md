@@ -51,3 +51,5 @@ Two rules hold across all of them:
 
 `json.encode` writes object keys in sorted order, so equal values always produce the same bytes. With `indent`,
 from 1 to 16 spaces, it writes one member per line, as Python's `json.dumps(value, indent=N, sort_keys=True)` does.
+The encoder's output buffer and key-sorting storage count toward the [VM memory ceiling](wall.md)
+alongside the input and returned string. If they do not fit, `json.encode` raises a memory error.

@@ -46,6 +46,12 @@ local cycle = {}
 cycle.self = cycle
 fails("cycle", cycle, "too deep")
 
+local chunk = string.rep("x", 3 * 1024 * 1024)
+local half_budget = 512 * 1024 * 1024
+fails("encoder buffer and result share the VM memory ceiling",
+	table.create(math.ceil(half_budget / #chunk), chunk), "not enough memory")
+check("encoding recovers after a refused allocation", json.encode({ ok = true }), '{"ok":true}')
+
 local big = {}
 for i = 1, 20000 do
 	big[i] = { id = i, name = "item " .. i .. " é", score = i / 7, tags = { "a", "b" } }
