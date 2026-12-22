@@ -686,7 +686,7 @@ bool Host::file_denied(lua_State* L, std::string_view path, Access access, int e
 
 int Host::l_file_permission(lua_State* L) {
     Host& host = of(L);
-    const std::string_view action = luaL_checkstring(L, 1);
+    const std::string_view action = check_cstring(L, 1);
     if (!host.config_.permission_channel.valid() || host.is_child_) {
         return 0;
     }
@@ -696,8 +696,8 @@ int Host::l_file_permission(lua_State* L) {
         return 0;
     }
     if (action == "request") {
-        const std::string_view path = luaL_checkstring(L, 2);
-        const std::string_view mode = luaL_checkstring(L, 3);
+        const std::string_view path = check_cstring(L, 2);
+        const std::string_view mode = check_cstring(L, 3);
         const Access access = mode == "rw" ? Access::Write : Access::Read;
         if (mode != "ro" && mode != "rw") {
             luaL_error(L, "mode must be ro or rw");
@@ -761,9 +761,10 @@ int Host::l_spawn(lua_State* L) {
             luaL_error(L, "host.spawn: the options are { cwd = DIR }");
         }
         std::error_code ec;
-        const std::filesystem::path dir = std::filesystem::canonical(lua_tostring(L, -1), ec);
+        const char* requested = check_cstring(L, -1);
+        const auto dir = std::filesystem::canonical(requested, ec);
         if (ec || !std::filesystem::is_directory(dir, ec)) {
-            luaL_error(L, "host.spawn: cwd %s is not a directory", lua_tostring(L, -1));
+            luaL_error(L, "host.spawn: cwd %s is not a directory", requested);
         }
         if (beneath(dir, host.config_.project) || beneath(host.config_.project, dir)) {
             luaL_error(L, "host.spawn: cwd must be outside the project, which a child given one cannot write");
@@ -879,7 +880,7 @@ int Host::l_wait(lua_State* L) {
     if (filter) {
         luaL_checktype(L, 2, LUA_TTABLE);
     }
-    std::array<pollfd, kMaxSpawned> waiters;
+    std::array<pollfd, kMaxSpawned> waiters{};
     for (;;) {
         raise_if_signaled(L);
         std::size_t pending = 0;
@@ -894,7 +895,7 @@ int Host::l_wait(lua_State* L) {
             }
             drain_spawned(done->result, done->data, done->ended);
             if (!done->ended) {
-                waiters[pending++] = {.fd = done->result.get(), .events = POLLIN, .revents = 0};
+                waiters.at(pending++) = {.fd = done->result.get(), .events = POLLIN, .revents = 0};
                 continue;
             }
             const Spawned child = std::move(*done);
@@ -1067,9 +1068,11 @@ void Host::open(lua_State* L) {
     if (!config_.resume.empty()) {
         set_text(L, "resume", config_.resume);
     }
-    for (const auto& [field, texts] :
-         {std::pair{"extensions", &config_.extensions}, std::pair{"skills", &config_.skills},
-          std::pair{"initializers", &config_.initializers}}) {
+    for (const auto& [field, texts] : {
+             std::pair{"extensions", &config_.extensions},
+             std::pair{"skills", &config_.skills},
+             std::pair{"initializers", &config_.initializers},
+         }) {
         lua_createtable(L, 0, static_cast<int>(texts->size()));
         for (const auto& [name, text] : *texts) {
             set_text(L, name.c_str(), text);

@@ -161,12 +161,12 @@ class PathGlob {
         for (const auto& segment : std::views::reverse(pattern_)) {
             if (segment == "**") {
                 for (std::size_t j = count; j-- > 0;) {
-                    row_[j] = row_[j] || row_[j + 1];
+                    row_[j] |= row_[j + 1];
                 }
             } else {
                 auto part = first;
                 for (std::size_t j = 0; j < count; ++j, ++part) {
-                    row_[j] = row_[j + 1] && fnmatch(segment.c_str(), part->c_str(), 0) == 0;
+                    row_[j] = row_[j + 1] != 0 && fnmatch(segment.c_str(), part->c_str(), 0) == 0 ? 1 : 0;
                 }
             }
             row_.back() = 0;
@@ -334,14 +334,14 @@ int l_stat(lua_State* L) {
 int l_walk(lua_State* L) {
     const char* root = check_cstring(L, 1);
     const double depth = option(L, 2, "depth", kLongest);
-    if (depth < 1 || std::floor(depth) != depth) {
+    if (!std::isfinite(depth) || depth < 1 || std::floor(depth) != depth) {
         luaL_error(L, "host.walk: depth is a whole number, 1 or more");
     }
     std::string glob;
     if (lua_istable(L, 2)) {
         lua_getfield(L, 2, "glob");
         if (!lua_isnil(L, -1)) {
-            glob = luaL_checkstring(L, -1);
+            glob = check_cstring(L, -1);
         }
         lua_pop(L, 1);
     }

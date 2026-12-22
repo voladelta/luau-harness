@@ -1965,7 +1965,10 @@ end
         cmd = f'cat "{state}"'
         self.model.script = [
             call("lua", {"code": f"return bash({json.dumps(cmd)})"}, "bash-denied"),
-            call("lua", {"code": f'return ask_access({json.dumps(outside)}, "ro")'}, "ask"),
+            call("lua", {"code": f'local path = {json.dumps(outside)}\n'
+                                 'local ok, err = pcall(ask_access, path .. "\\0extra", "ro")\n'
+                                 'assert(not ok and tostring(err):find("contains a NUL byte", 1, true))\n'
+                                 'return ask_access(path, "ro")'}, "ask"),
             call("lua", {"code": f"return bash({json.dumps(cmd)})"}, "bash-retry"),
             say("done"),
         ]

@@ -33,6 +33,8 @@ local glob_start = os.clock()
 check("a glob of many ** matches nothing", #host.walk(deep, { glob = string.rep("**/", 10) .. "nope.txt" }), 0)
 check("and takes time in step with the path, not every way to split it", os.clock() - glob_start < 5, true)
 check("a missing directory", select(2, host.walk(dir .. "nope")), dir .. "nope: No such file or directory")
+raises("a glob cannot be truncated at a NUL", "contains a NUL byte", host.walk, dir, { glob = "*\0.lua" })
+raises("infinite depth", "depth is a whole number", host.walk, dir, { depth = math.huge })
 raises("depth 0", "host.walk: depth is a whole number, 1 or more", host.walk, dir, { depth = 0 })
 
 local file = host.stat(dir .. "top.luau")

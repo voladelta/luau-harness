@@ -225,6 +225,7 @@ end)
 done = wait_all(10)
 check("a child given a cwd has a TMPDIR of its own, inside its parent's, which it writes, and not the rest",
 	done[own_tmp].text, "true|true|true|nil")
+raises("a cwd containing a NUL", "contains a NUL byte", host.spawn, { cwd = ".\0extra" }, function() end)
 raises("a cwd inside the project", "cwd must be outside the project", host.spawn, { cwd = "." }, function() end)
 raises("a cwd that contains the project", "cwd must be outside the project", host.spawn, { cwd = ".." },
 	function() end)
