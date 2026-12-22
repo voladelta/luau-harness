@@ -154,6 +154,9 @@ return {
 - A name that starts with `_` is a helper for other extensions and is not listed. `bytes`, `text`, `path`, `csv`,
   `data`, `search`, `http`, `web`, `exa` and `_http` are built in; a project's file of the same name takes the
   place of one.
+- With `DEEPSEEK_API_KEY`, any provider can use `ext("ds_search").search(query, count?, need_content?)`
+  and `ext("ds_fetch").fetch(url)`. `ext("ds_ocr").recognize(path, purpose?)` uploads a document or image
+  for page text. `ext("ds_vision").describe(path, question?)` uploads an image to Flash for analysis.
 - Keep it as small as the chore. Try it before you report: from inside, call it; from outside,
 
 ```
@@ -261,7 +264,7 @@ with a `main` function is a module: `main()` runs, and the number it returns is 
 
 | Primitive | Returns |
 |---|---|
-| `host.post(endpoint, body, {timeout=600})` | `status, text[, retry_after]`, or `nil, error`: POST JSON (string `body`) to `session`, `exa`, `contents` or a `--endpoint NAME=URL`. Returns `nil, error` for `exa`, `contents` or `--endpoint` without its key; `--run` needs no `GEMINI_API_KEY`, so `session` sends no key unless one was in the environment |
+| `host.post(endpoint, body, {timeout=600})` | `status, text[, retry_after]`, or `nil, error`: POST JSON (string `body`) to `session`, `exa`, `contents`, a keyed DeepSeek tool endpoint or a `--endpoint NAME=URL`. Returns `nil, error` for `exa`, `contents` or `--endpoint` without its key; `--run` needs no `GEMINI_API_KEY`, so `session` sends no key unless one was in the environment |
 | `host.sh(command, {timeout=120, input=, cwd=, env=, read=, write=, inert=, hangup=, split=})` | `{out, err, code, signal, timed_out, seconds, omitted, err_omitted}`: `out` whole up to 16 MiB, clipped past that (`omitted` counts lost bytes); with `split = true` it is stdout alone and `err` is stderr (`err_omitted` counts what `err` lost). `command` is a bash string, or `{program, arg, ...}` with no quoting needed; `input` goes to stdin; `cwd` is where it runs; `env` sets variables, `false` takes one away; `read`, `write` and `inert` list paths for a narrower wall; `hangup = true` ends it when stdin's writer hangs up |
 | `host.read(path)`, `host.write(path, data)`, `host.list(dir)` | the value, or `nil, error`: they do not raise. `write` makes missing directories |
 | `host.walk(dir, {glob=, depth=})`, `host.stat(path)` | every path under `dir`, sorted, `.git` left out, `"**/*.luau"`; `{type, size, mtime, mode, target, revision}` of a path, a link not followed (`revision` tracks file identity, size and timestamps). Or `nil, error` |

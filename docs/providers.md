@@ -34,6 +34,14 @@ Saved session logs retain those items for `--resume`. Only the answer is printed
 Flash accepts inline images from `see`. hx reports unsupported document attachments to the model
 so it can extract text locally. It does not upload documents to the Files API.
 
+DeepSeek model calls always use thinking mode. The [DeepSeek extensions](extensions.md#deepseek-tools)
+run through the existing Luau tool. To encourage [prefix cache hits](https://api-docs.deepseek.com/guides/kv_cache/),
+hx places the working directory and date after reusable instructions and keeps the tool schema stable.
+On resume, hx keeps the saved start date and rebuilds the prompt with current project notes,
+skills and extensions. Logs without a start date use the resume date.
+It replays reasoning and original function arguments in order. The final usage line reports cached
+input tokens. DeepSeek controls cache persistence. Compaction or changes to the prompt can reduce reuse.
+
 ## Add a provider to a project
 
 For a JSON endpoint that accepts a bearer token, add one Luau file and configure the URL.

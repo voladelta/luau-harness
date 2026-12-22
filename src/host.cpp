@@ -557,7 +557,21 @@ int Host::l_post(lua_State* L) {
     if (!found->key.empty()) {
         add_header(headers, fmt::format("{}{}", key_header(found->auth), found->key));
     }
-    add_header(headers, "Content-Type: application/json");
+    std::string content_type = "application/json";
+    if (!lua_isnoneornil(L, 3)) {
+        lua_getfield(L, 3, "boundary");
+        if (!lua_isnil(L, -1)) {
+            const std::string_view boundary = check_cstring(L, -1);
+            if (boundary.empty() || boundary.size() > 70 ||
+                boundary.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") !=
+                    std::string_view::npos) {
+                luaL_error(L, "host.post: invalid multipart boundary");
+            }
+            content_type = fmt::format("multipart/form-data; boundary={}", boundary);
+        }
+        lua_pop(L, 1);
+    }
+    add_header(headers, "Content-Type: " + content_type);
     ResponseBuffer response;
     std::array<char, CURL_ERROR_SIZE> error_buffer{};
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());

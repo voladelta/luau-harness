@@ -28,6 +28,7 @@ type Request = {
 	max_output_tokens: number?,
 }
 type Provider = {
+	stable_prefix: boolean?,
 	request: (Request, string?) -> any,
 	reply: (string) -> Reply,
 	http_error: ((string) -> string?)?,
@@ -1620,6 +1621,10 @@ function M.system_prompt(): string
 	if skills then
 		table.insert(parts, skills)
 	end
+	if M.provider.stable_prefix then
+		local role = table.remove(parts, 1)
+		table.insert(parts, role)
+	end
 	local layout = M.layout()
 	if layout then
 		table.insert(parts, layout)
@@ -2104,6 +2109,7 @@ local function save(system: string, steps: { Step }, path: string, force: boolea
 		end
 		return host.write(path, json.encode({
 			system = system,
+			started_on = if M.provider.stable_prefix then started_on else nil,
 			steps = steps,
 			seen = if force then live.seen else nil,
 			replies = if force then replies else nil,
@@ -2825,6 +2831,10 @@ function M.resumed(talk: Conversation, named: string): string?
 	if not ok or type(saved) ~= "table" or type(saved.steps) ~= "table" then
 		error(("--resume: %s is not a conversation hx saved"):format(path), 0)
 	end
+	local date = saved.started_on
+	if M.provider.stable_prefix and type(date) == "string" and string.match(date, "^%d%d%d%d%-%d%d%-%d%d$") then
+		started_on = date
+	end
 	talk.steps = saved.steps
 	if host.permission_resume and type(saved.seen) == "table" then
 		for file, revision in saved.seen do
@@ -2869,6 +2879,8 @@ function M.main(): number
 	if not host.model_explicit and M.model == host.model and M.default_model then
 		M.model = M.default_model
 	end
+	local talk = Conversation.new()
+	local saved_system = if host.resume then M.resumed(talk, host.resume) else nil
 	local base = M.system_prompt()
 	fleet.base = base
 	local system = base
@@ -2876,17 +2888,13 @@ function M.main(): number
 	if lead then
 		system ..= "\n\n" .. lead
 	end
-	local talk = Conversation.new()
+	if host.permission_resume and saved_system then
+		system = saved_system
+	end
 	talk.on_answer = function()
 		save(system, talk.steps, log_path)
 	end
 	local task = table.concat(host.args, " ")
-	if host.resume then
-		local saved_system = M.resumed(talk, host.resume)
-		if host.permission_resume and saved_system then
-			system = saved_system
-		end
-	end
 
 	local restarting = false
 	if host.file_permission then

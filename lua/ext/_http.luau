@@ -96,6 +96,7 @@ end
 type Request = {
 	endpoint: string,
 	body: string,
+	boundary: string?,
 	attempts: number,
 	timeout: number,
 	label: string,
@@ -105,7 +106,10 @@ type Request = {
 
 function M.call(request: Request): { [string]: any }
 	for attempt = 1, request.attempts do
-		local status, text = host.post(request.endpoint, request.body, { timeout = request.timeout })
+		local status, text, retry_after = host.post(request.endpoint, request.body, {
+			timeout = request.timeout,
+			boundary = request.boundary,
+		})
 		if status == 200 then
 			local ok, value = pcall(json.decode, text)
 			if not ok or type(value) ~= "table" then
@@ -124,7 +128,7 @@ function M.call(request: Request): { [string]: any }
 		if not retry or attempt == request.attempts then
 			error(("%s failed (%s): %s"):format(request.what, tostring(status or "no answer"), M.message(text)), 0)
 		end
-		local wait = 2 ^ attempt
+		local wait = math.min(120, math.max(2 ^ attempt, retry_after or 0))
 		M.note(("  %s failed (%s), retrying in %d s"):format(request.label, tostring(status or text), wait))
 		host.sleep(wait)
 	end

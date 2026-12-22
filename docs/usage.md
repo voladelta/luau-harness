@@ -38,8 +38,9 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | Variable | Meaning | Default |
 |---|---|---|
 | `HX_PROVIDER` | [Provider](providers.md) name. Choose `gemini`, `vertex`, `deepseek` or a custom endpoint name | `vertex` if `HX_VERTEX_PROJECT` is set, otherwise `gemini` |
-| `DEEPSEEK_API_KEY` | Bearer key for [DeepSeek](providers.md#deepseek) | |
-| `HX_DEEPSEEK_URL` | Optional trusted endpoint override that receives the DeepSeek key | `https://api.deepseek.com/responses` |
+| `DEEPSEEK_API_KEY` | Bearer key for [DeepSeek](providers.md#deepseek) and its [tools](extensions.md#deepseek-tools) | |
+| `HX_DEEPSEEK_URL` | Trusted override for sessions and vision | `https://api.deepseek.com/responses` |
+| `HX_DEEPSEEK_SEARCH_URL`, `HX_DEEPSEEK_FETCH_URL`, `HX_DEEPSEEK_OCR_URL` | Trusted tool overrides. Each receives the DeepSeek key | `https://api.deepseek.com/v1/tools/` followed by `search`, `fetch` or `ocr` |
 | `GEMINI_API_KEY` | API key for Gemini's Interactions API (`https://generativelanguage.googleapis.com/v1/interactions`) | |
 | `HX_VERTEX_PROJECT` | Google Cloud project ID for Vertex AI | |
 | `HX_VERTEX_LOCATION` | Vertex AI location | `global` |

@@ -27,9 +27,29 @@ never reaches Luau: `hx --endpoint tickets=https://tickets.example/api/search` w
 `.hx/ext/tickets.luau` call `host.post("tickets", json.encode({ query = q }))`. The built-in `web` and
 `exa` extensions are written the same way, over endpoints hx has from the start.
 
-## Built in: bytes, text, path, csv, data, search, http, web and exa
+## DeepSeek tools
 
-`lua/ext/` contains nine public extensions and four private helpers.
+Export `DEEPSEEK_API_KEY` before starting hx. The four built-ins and their endpoints are available
+with any session provider, including in scripts. Without a key hx omits them from the extension
+catalog, `host.extensions` and `host.endpoints`. Calls send the query, URL or file to DeepSeek.
+
+| Call | Result |
+|---|---|
+| `ext("ds_search").search("Luau site:luau.org", 3, false)` | Array of results with title, URL, snippet and summary. Count is optional (1–50). Set the third argument to true to request page content. |
+| `ext("ds_fetch").fetch("https://luau.org")` | A table with `title` and Markdown `content` |
+| `ext("ds_ocr").recognize("report.pdf")` | OCR response including `pages`. Each page has `index`, `text` and `finish_reason`. Pass `"rich_layout_recognition"` as the second argument for layout. The default is `"text_recognition"`. |
+| `ext("ds_vision").describe("chart.png", "Which line rose fastest?")` | Flash's answer as text. The question is optional. |
+
+[Search and fetch](https://api-docs.deepseek.com/guides/search/) use the web APIs.
+They make up to three attempts on transient failures, with delays of 2 and 4 seconds.
+A longer server `Retry-After` increases the delay up to 120 seconds. OCR and vision send files once.
+[OCR](https://api-docs.deepseek.com/guides/ocr/) accepts images, PDFs, Word and PowerPoint files
+up to the 64 MiB hx read limit. [Vision](https://api-docs.deepseek.com/guides/vision/) accepts
+local JPEG, PNG, GIF and WebP files up to 32 MiB. It uses Flash with high thinking effort.
+When the session already uses Flash, `see(path)` can show it an image directly.
+
+## Other built-ins
+
 `bytes`, `text`, `path`, `csv`, `data`, `search` and `http` need no key and are
 always listed. `bytes` does in Luau what a model would otherwise reach for Python's standard library to do with binary
 data:

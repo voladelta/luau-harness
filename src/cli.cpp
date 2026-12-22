@@ -88,8 +88,10 @@ options:
 
 environment:
   HX_PROVIDER       gemini, vertex, deepseek, or a custom --endpoint name with .hx/ext/_provider_NAME.luau
-  DEEPSEEK_API_KEY  bearer key for DeepSeek Responses (default deepseek-flash, high effort)
+  DEEPSEEK_API_KEY  bearer key for DeepSeek Responses and ds_search, ds_fetch, ds_ocr and ds_vision
   HX_DEEPSEEK_URL   trusted DeepSeek endpoint override (default https://api.deepseek.com/responses)
+  HX_DEEPSEEK_SEARCH_URL, HX_DEEPSEEK_FETCH_URL, HX_DEEPSEEK_OCR_URL
+                    trusted overrides for DeepSeek tool endpoints (vision uses HX_DEEPSEEK_URL)
   GEMINI_API_KEY    API key for Gemini's Interactions API
                     (https://generativelanguage.googleapis.com/v1/interactions)
   HX_VERTEX_PROJECT Google Cloud project ID to use Vertex AI instead (default model gemini-helium)
@@ -117,6 +119,7 @@ struct Service {
     const char* url_env;
     const char* key_env;
     Auth auth;
+    bool requires_key = false;
 };
 
 constexpr Service kServices[] = {
@@ -133,6 +136,38 @@ constexpr Service kServices[] = {
         .url_env = "HX_EXA_CONTENTS_URL",
         .key_env = "EXA_API_KEY",
         .auth = Auth::ApiKey,
+    },
+    {
+        .name = "ds_search",
+        .url = "https://api.deepseek.com/v1/tools/search",
+        .url_env = "HX_DEEPSEEK_SEARCH_URL",
+        .key_env = kDeepSeekKey,
+        .auth = Auth::Bearer,
+        .requires_key = true,
+    },
+    {
+        .name = "ds_fetch",
+        .url = "https://api.deepseek.com/v1/tools/fetch",
+        .url_env = "HX_DEEPSEEK_FETCH_URL",
+        .key_env = kDeepSeekKey,
+        .auth = Auth::Bearer,
+        .requires_key = true,
+    },
+    {
+        .name = "ds_ocr",
+        .url = "https://api.deepseek.com/v1/tools/ocr",
+        .url_env = "HX_DEEPSEEK_OCR_URL",
+        .key_env = kDeepSeekKey,
+        .auth = Auth::Bearer,
+        .requires_key = true,
+    },
+    {
+        .name = "ds_vision",
+        .url = "https://api.deepseek.com/responses",
+        .url_env = "HX_DEEPSEEK_URL",
+        .key_env = kDeepSeekKey,
+        .auth = Auth::Bearer,
+        .requires_key = true,
     },
 };
 
@@ -396,6 +431,9 @@ std::vector<Endpoint> resolve_endpoints(const Options& options, const Secrets& s
     std::vector<Endpoint> list;
     list.push_back(std::move(session));
     for (const Service& service : kServices) {
+        if (service.requires_key && key(service.key_env).empty()) {
+            continue;
+        }
         list.push_back({
             .name = service.name,
             .url = env_or(service.url_env, service.url),
@@ -852,6 +890,11 @@ HostConfig build_host_config(const Options& options) {
     config.quiet = options.quiet;
     config.default_loop = kDefaultLoop;
     for (const auto& [name, source] : kExtensions) {
+        const auto service = std::ranges::find(kServices, name, &Service::name);
+        if (service != std::end(kServices) && service->requires_key &&
+            std::ranges::find(config.endpoints, name, &Endpoint::name) == config.endpoints.end()) {
+            continue;
+        }
         config.extensions.emplace_back(name, source);
     }
     for (const auto& [name, text] : kSkills) {

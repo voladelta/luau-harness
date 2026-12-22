@@ -105,6 +105,16 @@ class ToolsHandler(http.server.BaseHTTPRequestHandler):
         {"id": "https://gone.example", "status": "error", "error": {"tag": "CRAWL_NOT_FOUND", "httpStatusCode": 404}}]}
 
     def answer(self, body):
+        if self.path == "/search":
+            return {"results": [{"title": "Luau"}]}
+        if self.path == "/fetch":
+            return {"content": "# Luau"}
+        if self.path == "/ocr":
+            return {"pages": [{"text": "recognized"}]}
+        if self.path == "/responses":
+            return {"status": "completed", "output": [
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "internal"}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "answer"}]}]}
         if self.path == "/exa/search":
             return self.SEARCH
         if self.path == "/exa/contents":
@@ -713,6 +723,91 @@ end
         self.assertEqual(self.model.headers[0]["x-goog-api-key"], KEY)
         self.assertNotIn("authorization", self.model.headers[0])
 
+    def test_deepseek_tools_absent_without_key(self):
+        code = """for _, name in {'ds_search', 'ds_fetch', 'ds_ocr', 'ds_vision'} do
+            assert(not host.extensions[name] and not host.endpoints[name])
+            assert(not pcall(ext, name) and not pcall(host.post, name, '{}'))
+        end return 'absent'"""
+        done = self.run_hx("go", DEEPSEEK_API_KEY="", script=[call("lua", {"code": code}, "c1"), say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("- ds_", self.model.requests[0]["system_instruction"])
+        self.assertEqual(self.tool_results(), ["absent"])
+
+    def test_deepseek_tools_with_gemini(self):
+        tools = Tools()
+        self.addCleanup(tools.server_close)
+        self.addCleanup(tools.shutdown)
+        url = tools.url.removesuffix("/exa")
+        key = "only-for-deepseek"
+        data = b"GIF89a\x00hx-deepseek\xff"
+        with open(os.path.join(self.project, "sample.gif"), "wb") as f:
+            f.write(data)
+        code = r"""assert(not host.env('DEEPSEEK_API_KEY'))
+            assert(not pcall(host.post, 'ds_ocr', '', {boundary='bad\r\nX-Test: header'}))
+            assert(not pcall(ext('ds_fetch').fetch, 'https://user:secret@site.com'))
+            assert(not pcall(ext('ds_search').search, 'q', 51))
+            print(ext('ds_search').search('Luau', 1, true)[1].title)
+            print(ext('ds_fetch').fetch('https://luau.org').content)
+            print(ext('ds_ocr').recognize('sample.gif', 'rich_layout_recognition').pages[1].text)
+            return ext('ds_vision').describe('sample.gif', 'Read it')"""
+        done = self.run_hx("go", DEEPSEEK_API_KEY=key, HX_DEEPSEEK_URL=url + "/responses",
+                           HX_DEEPSEEK_SEARCH_URL=url + "/search", HX_DEEPSEEK_FETCH_URL=url + "/fetch",
+                           HX_DEEPSEEK_OCR_URL=url + "/ocr", script=[call("lua", {"code": code}, "c1"), say("ok")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.tool_results(), ["Luau\n# Luau\nrecognized\nanswer"])
+        system = self.model.requests[0]["system_instruction"]
+        for name in ("ds_search", "ds_fetch", "ds_ocr", "ds_vision"):
+            self.assertIn("- " + name + " (built in)", system)
+        self.assertNotIn(key, json.dumps(self.model.requests) + done.stderr)
+        self.assertEqual([r["path"] for r in tools.requests], ["/search", "/fetch", "/ocr", "/responses"])
+        for request in tools.requests:
+            self.assertEqual(request["headers"]["authorization"], "Bearer " + key)
+            self.assertNotIn("x-goog-api-key", request["headers"])
+        search, fetch, ocr, vision = tools.requests
+        self.assertEqual(json.loads(search["body"]), {"query": "Luau", "count": 1, "need_content": True})
+        self.assertEqual(json.loads(fetch["body"]), {"url": "https://luau.org"})
+        mime, boundary = ocr["headers"]["content-type"].split("; boundary=")
+        self.assertEqual(mime, "multipart/form-data")
+        self.assertNotIn(boundary.encode(), data)
+        self.assertEqual(ocr["body"].count(b"--" + boundary.encode()), 3)
+        self.assertIn(b'name="purpose"\r\n\r\nrich_layout_recognition\r\n', ocr["body"])
+        self.assertIn(b'name="file"; filename="upload.gif"', ocr["body"])
+        self.assertIn(b"\r\n\r\n" + data + b"\r\n", ocr["body"])
+        self.assertEqual(vision["headers"]["content-type"], "application/json")
+        body = json.loads(vision["body"])
+        self.assertEqual(body["model"], "deepseek-flash")
+        self.assertEqual(body["reasoning"], {"effort": "high"})
+        image, question = body["input"][0]["content"]
+        self.assertTrue(image["image_url"].startswith("data:image/gif;base64,"))
+        self.assertEqual(question["text"], "Read it")
+
+    def test_deepseek_resume_keeps_start_date_and_refreshes_project_notes(self):
+        env = dict(HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="test-deepseek", HX_DEEPSEEK_URL=self.model.url)
+        message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+        reply = (200, {"status": "completed", "output": [message]})
+        self.overlay("")
+        done = self.run_hx("go", script=[reply], **env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        logs = os.path.join(self.project, ".hx", "log")
+        name, = [name for name in os.listdir(logs) if name.endswith(".json")]
+        saved = json.loads(read(logs, name))
+        self.assertIn("This session started on " + saved["started_on"], saved["system"])
+        saved["system"] = saved["system"].replace("This session started on " + saved["started_on"],
+                                                  "This session started on 2001-02-03")
+        saved["started_on"] = "2001-02-03"
+        with open(os.path.join(logs, name), "w") as f:
+            json.dump(saved, f)
+        resumed = self.run_hx("--resume", name, "again", script=[reply], **env)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.model.requests[-1]["instructions"], saved["system"])
+        with open(os.path.join(self.project, ".hx", "prompt.md"), "w") as f:
+            f.write("Use the new build command.")
+        updated = self.run_hx("--resume", "last", "again", script=[reply], **env)
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        prompt = self.model.requests[-1]["instructions"]
+        self.assertIn("This session started on 2001-02-03", prompt)
+        self.assertIn("Use the new build command.", prompt)
+
     def test_deepseek_session(self):
         url = self.model.url.removesuffix("/v1/interactions") + "/responses"
         env = dict(HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="test-deepseek", HX_DEEPSEEK_URL=url,
@@ -732,6 +827,11 @@ end
         self.assertEqual(done.stdout, "done\n")
         self.assertIn("2 replies, 40 tokens in (10 read from cache), 16 out", done.stderr)
         self.assertEqual(self.model.paths, ["/responses"] * 2)
+        first, followup = self.model.requests
+        self.assertEqual(first["instructions"], followup["instructions"])
+        self.assertLess(first["instructions"].index("# Extensions"), first["instructions"].index("This session started"))
+        self.assertEqual(first["tools"], followup["tools"])
+        self.assertEqual(first["input"], followup["input"][:len(first["input"])])
         for body, headers in zip(self.model.requests, self.model.headers):
             self.assertEqual(headers["authorization"], "Bearer test-deepseek")
             self.assertNotIn("x-goog-api-key", headers)

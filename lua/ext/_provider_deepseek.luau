@@ -1,7 +1,7 @@
 -- DeepSeek Responses API requests and replies
 --!strict
 
-local deepseek = {}
+local deepseek = { stable_prefix = true }
 
 local function parts(content: { any }, assistant: boolean): { any }
 	local result = json.array({})
@@ -88,6 +88,10 @@ function deepseek.reply(text: string): any
 	if type(answer) ~= "table" then
 		error("invalid DeepSeek response: " .. (err or "expected an object"), 0)
 	end
+	return deepseek.parse(answer)
+end
+
+function deepseek.parse(answer: any): any
 	local status = answer.status
 	if status ~= "completed" and status ~= "incomplete" then
 		error("DeepSeek: " .. (failure(answer) or "unexpected response status " .. tostring(status)), 0)

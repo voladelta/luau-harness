@@ -10,7 +10,7 @@ local calls, answers, waits = {}, {}, {}
 host.post = function(name, request, options)
 	table.insert(calls, { name = name, request = request, options = options })
 	local answer = table.remove(answers, 1) or { 500, "script ran out" }
-	return answer[1], answer[2]
+	return answer[1], answer[2], answer[3]
 end
 host.sleep = function(seconds)
 	table.insert(waits, seconds)
@@ -40,6 +40,22 @@ raises("fetch without a key", "without EXA_API_KEY", loop.ext("web").fetch, "htt
 raises("exa without a key", "without EXA_API_KEY", loop.ext("exa").deep, "luau", "why")
 check("no request without a key", #calls, 0)
 host.endpoints = { exa = true, contents = true }
+
+local ds = loop.ext("_deepseek")
+for _, name in { "ds_search", "ds_fetch" } do
+	script({ 429, "slow down", 30 }, { 503, "busy", 1 }, { 200, '{"ok":true}' })
+	check(name .. " recovers from transient failures", ds.post(name, "{}").ok, true)
+	check(name .. " respects Retry-After and backoff", table.concat(waits, ","), "30,4")
+	script({ 429, "slow down", 900 }, { nil, "timeout" }, { 503, "busy" })
+	raises(name .. " gives up", "busy", ds.post, name, "{}")
+	check(name .. " caps server delay", table.concat(waits, ","), "120,4")
+	check(name .. " limits attempts", #calls, 3)
+end
+for _, name in { "ds_ocr", "ds_vision" } do
+	script({ 503, "busy" })
+	raises(name .. " reports failure", "busy", ds.post, name, "{}")
+	check(name .. " never resends files", #calls, 1)
+end
 
 local web = loop.ext("web")
 check("it is loaded once", loop.ext("web"), web)
