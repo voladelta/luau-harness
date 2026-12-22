@@ -36,6 +36,13 @@ local function without_path(err: string?, path: string): string
 	return if text:sub(1, #path + 2) == path .. ": " then text:sub(#path + 3) else text
 end
 
+local function read_response(path: string, skip: boolean?): (string?, string?)
+	if skip or not host.stat(path) then
+		return "", nil
+	end
+	return host.read(path)
+end
+
 local function last_block(text: string): (number, { [string]: string })
 	local status: number, headers: { [string]: string } = 0, {}
 	for line in (text .. "\n"):gmatch("([^\n]*)\n") do
@@ -151,22 +158,12 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 
 	local ok, result, head, head_err, data, data_err = pcall(function()
 		local ran = host.sh(command, { input = body, timeout = timeout + 10 })
-		if ran.code ~= 0 then
-			return ran, nil, nil, nil, nil
+		if ran.code == 0 then
+			local h, herr = read_response(head_file)
+			local d, derr = read_response(body_file, method == "HEAD")
+			return ran, h, herr, d, derr
 		end
-		local h: string?, herr: string? = nil, nil
-		if host.stat(head_file) then
-			h, herr = host.read(head_file)
-		else
-			h = ""
-		end
-		local d: string?, derr: string? = nil, nil
-		if method == "HEAD" or not host.stat(body_file) then
-			d = ""
-		else
-			d, derr = host.read(body_file)
-		end
-		return ran, h, herr, d, derr
+		return ran, nil, nil, nil, nil
 	end)
 	local rm_cmd: { string | number } = { "rm", "-f", "--", table.unpack(stale) }
 	local rm_ok, rm_result = pcall(host.sh, rm_cmd)
