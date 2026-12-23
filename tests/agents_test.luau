@@ -239,6 +239,7 @@ local queued = loop.agent("queued"):send("count")
 local after = loop.agent("after"):send("say: after")
 check("queued cancellation", queued:cancel(), true)
 check("queued requests cancel immediately", queued:wait(0).kind, "cancelled")
+check("queued request spent nothing", queued:wait(0).usage.complete, true)
 hold:cancel()
 check("collection fills a slot past a cancelled entry", after:wait(5).text, "after")
 check("a queued cancellation never reached the conversation", loop.agent("queued"):send("count"):wait().text, "1 steps")
@@ -266,6 +267,7 @@ holding:cancel()
 loop.agent_wait = patience
 has("the text interface still collects the active handle", agents(), "stopped as you asked")
 check("the handle retains its cancellation result", holding:wait().kind, "cancelled")
+check("interrupted worker has no final usage", holding:wait().usage.complete, false)
 check("lookup preserves worker identity", loop.agent("block"), worker)
 
 local stolen = worker:send("say: lost")
@@ -301,7 +303,8 @@ local function start(name)
 	return #starts
 end
 local function finish(name)
-	return { kind = "completed", text = name, report = name }
+	return { kind = "completed", text = name, report = name,
+		usage = { requests = 1, input = 10, cached = 0, output = 1, complete = true } }
 end
 local function ready_child(seconds, children)
 	for id in children do

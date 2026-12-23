@@ -746,8 +746,18 @@ int Host::l_spawn(lua_State* L) {
     Host& host = of(L);
     std::string cwd;
     std::string tmp;
+    bool inherit_grants = true;
     std::optional<Wall> wall;
     if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "inherit_grants");
+        if (!lua_isnil(L, -1)) {
+            luaL_checktype(L, -1, LUA_TBOOLEAN);
+            inherit_grants = lua_toboolean(L, -1) != 0;
+            if (!inherit_grants && !host.sandboxed_) {
+                luaL_error(L, "host.spawn: dropping grants requires the sandbox");
+            }
+        }
+        lua_pop(L, 1);
         lua_getfield(L, 1, "cwd");
         if (lua_type(L, -1) != LUA_TSTRING) {
             luaL_error(L, "host.spawn: the options are { cwd = DIR }");
@@ -782,7 +792,10 @@ int Host::l_spawn(lua_State* L) {
             luaL_error(L, "host.spawn: cannot make the child's TMPDIR: %s", error_text().c_str());
         }
         if (host.sandboxed_) {
-            std::vector<Rule> rules = host.config_.confined_rules;
+            std::vector<Rule> rules = host.config_.confined_rules.system;
+            if (inherit_grants) {
+                rules.append_range(host.config_.confined_rules.grants);
+            }
             rules.push_back({.path = cwd, .access = Access::Write, .required = true});
             rules.push_back({.path = tmp, .access = Access::Write, .required = true});
             try {

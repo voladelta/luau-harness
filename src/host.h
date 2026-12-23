@@ -44,7 +44,7 @@ struct HostConfig {
     std::vector<std::pair<std::string, std::string>> skills;
     std::vector<std::pair<std::string, std::string>> initializers;
     std::vector<Rule> system_rules;
-    std::vector<Rule> confined_rules;
+    ConfinedRules confined_rules;
     std::filesystem::path project;
     std::filesystem::path copies;
     bool model_explicit = false;

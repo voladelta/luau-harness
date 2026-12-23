@@ -1,10 +1,13 @@
 -- FIFO scheduling and reusable request handles
 --!strict
 
+type Usage = { requests: number, input: number, cached: number, output: number, complete: boolean }
 type Outcome =
-	{ read kind: "completed", read report: string, read text: string, read patch: string? }
-	| { read kind: "failed", read report: string, read error: string, read text: string?, read patch: string? }
-	| { read kind: "cancelled", read report: string, read patch: string? }
+	{ read kind: "completed", read usage: Usage, read report: string, read text: string, read patch: string?,
+		read artifacts: { [string]: string }? }
+	| { read kind: "failed", read usage: Usage, read report: string, read error: string, read text: string?,
+		read patch: string?, read reason: string? }
+	| { read kind: "cancelled", read usage: Usage, read report: string, read patch: string? }
 type Result = Outcome & { read id: number, read name: string }
 type Handle = {
 	read id: number,
@@ -25,16 +28,25 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 	setmetatable(results, { __mode = "k" })
 	local count = 0
 
+	local function empty(job: Job): Usage
+		return { requests = 0, input = 0, cached = 0, output = 0, complete = job.child == nil }
+	end
+
 	local function settle(job: Job, outcome: Outcome)
 		local handle = job.handle
 		active[handle.name] = nil
 		local result = outcome :: Outcome & { id: number, name: string }
+		table.freeze(result.usage)
+		if result.kind == "completed" and result.artifacts then
+			table.freeze(result.artifacts)
+		end
 		result.id, result.name = handle.id, handle.name
 		results[handle] = table.freeze(result)
 	end
 
 	local function failed(job: Job, reason: string)
-		settle(job, { kind = "failed", error = reason, report = ("[agent %s: %s]"):format(job.handle.name, reason) })
+		settle(job, { kind = "failed", usage = empty(job), error = reason,
+			report = ("[agent %s: %s]"):format(job.handle.name, reason) })
 	end
 
 	local function dispatch(): boolean
@@ -144,7 +156,8 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 			return job.stopping
 		end
 		queue[handle.id] = nil
-		settle(job, { kind = "cancelled", report = ("[agent %s: stopped as you asked, before it began]"):format(handle.name) })
+		settle(job, { kind = "cancelled", usage = empty(job),
+			report = ("[agent %s: stopped as you asked, before it began]"):format(handle.name) })
 		return true
 	end
 

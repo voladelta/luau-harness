@@ -1,7 +1,9 @@
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <linux/openat2.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -202,13 +204,41 @@ const char* kind_of(mode_t mode) {
 int read_file_lua(lua_State* L, double deadline) {
     const char* path = check_cstring(L, 1);
     const double until = now() + within_limit(deadline, kLongest);
-    const UniqueFd file(::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    constexpr int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+    bool beneath = false;
+    std::size_t limit = kMaxFile;
+    if (!lua_isnoneornil(L, 2)) {
+        luaL_checktype(L, 2, LUA_TTABLE);
+        lua_getfield(L, 2, "beneath");
+        luaL_checktype(L, -1, LUA_TBOOLEAN);
+        beneath = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "max_bytes");
+        if (!lua_isnil(L, -1)) {
+            if (!beneath) {
+                luaL_error(L, "host.read: max_bytes requires beneath");
+            }
+            const double bytes = luaL_checknumber(L, -1);
+            if (!(bytes >= 0 && bytes <= static_cast<double>(kMaxFile) && bytes == std::floor(bytes))) {
+                luaL_error(L, "host.read: max_bytes must be a byte limit from 0 to 64 MiB");
+            }
+            limit = static_cast<std::size_t>(bytes);
+        }
+        lua_pop(L, 1);
+    }
+    const open_how how{.flags = static_cast<std::uint64_t>(flags), .mode = 0,
+                       .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+    const UniqueFd file(beneath ? static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)))
+                                : ::open(path, flags));
     if (!file.valid()) {
         return fail_file(L, path, Access::Read);
     }
     struct stat st{};
     if (fstat(file.get(), &st) != 0) {
         return fail_errno(L, path);
+    }
+    if (beneath && !S_ISREG(st.st_mode)) {
+        return fail(L, std::format("{}: expected a regular file", path));
     }
     if (S_ISDIR(st.st_mode)) {
         return fail(L, std::format("{}: is a directory", path));
@@ -217,7 +247,7 @@ int read_file_lua(lua_State* L, double deadline) {
     ReadAll read = ReadAll::Done;
     if (S_ISREG(st.st_mode)) {
         block(file.get());
-        read = read_all(file.get(), data, kMaxFile);
+        read = read_all(file.get(), data, limit);
     } else {
         read = read_waiting(L, file.get(), data, until);
     }
@@ -227,6 +257,9 @@ int read_file_lua(lua_State* L, double deadline) {
         case ReadAll::Failed:
             return fail_wait(L, path);
         case ReadAll::TooLarge:
+            if (beneath) {
+                return fail(L, std::format("{}: larger than {} bytes", path, limit));
+            }
             return fail(L, std::format("{}: larger than 64 MiB", path));
     }
     lua_pushlstring(L, data.data(), data.size());

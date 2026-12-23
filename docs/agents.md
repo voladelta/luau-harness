@@ -69,9 +69,9 @@ the agents' steps, which is what keeps a long job inside its context.
   what it learned and hash only what changed. The copies go when `hx` ends, killed or not, and a later session
   clears any that a machine that went down left.
 - **The report.** Under its `[agent NAME: done in N s]` line a report names the files the agent wrote with
-  `write` and `edit`, up to `M.agent_wrote_listed` (20), and, when the project has `.hx/`, the file its whole
-  conversation is saved in. The lead reads that file when a report leaves out what it needs, rather than
-  sending the agent back to say it again.
+  `write` and `edit`, up to `M.agent_wrote_listed` (20), and, when the project has `.hx/` and the agent is
+  not staged, the file its whole conversation is saved in. The lead reads that file when a report leaves
+  out what it needs, rather than sending the agent back to say it again.
 - **Delegation and output.** Only the lead has `agent`, `wait` and `agents`. Each worker writes progress
   to stderr with its name, as in `[parser] bash make test-parse`. The lead writes the answer to stdout.
 - **Stopping.** `agents({ { name = "parser", stop = true } })` stops one agent's run (`host.stop`): what it
@@ -97,9 +97,10 @@ return wait.any({ a, b })
 return wait.all({ a, b })
 ```
 
-- `agent(name, options?)` names a conversation. Set `copy`, `model` (a full model ID) or `effort` on
-  first use. The same options work in a task passed to `agents`. Reusing a name with conflicting
-  options fails. A worker takes one request at a time.
+- `agent(name, options?)` names a conversation. Set `copy`, `fresh`, `workspace`, `artifacts`,
+  `allowance`, `model` (a full model ID) or `effort` on first use. The same options work in a task
+  passed to `agents`. Reusing a name with conflicting or changed options fails. A worker takes one
+  request at a time.
 - `worker:send(task)` starts work or queues it in order of submission. Its handle has `name` and a
   session-local `id`. Sending fills available slots in FIFO order, up to `M.agent_limit`. Running children
   continue while the lead asks the model. Queued work starts on a send or a positive wait that still
@@ -111,8 +112,9 @@ return wait.all({ a, b })
   (default `M.agent_wait`) covers the whole wait. The scheduler checks the deadline between operations.
   Preparing a copy or finishing a report, including collecting a patch during a poll, can take longer.
 - A result has `id`, `name`, `kind` (`completed`, `failed` or `cancelled`) and a printable `report`.
-  `text` holds the worker's answer, `error` a failure reason and `patch` a patch path when available.
-  A completed turn still needs verification by the lead.
+  `text` holds the worker's answer, `error` a failure reason, `patch` a patch path, `artifacts` the
+  staged worker's required files, `reason` a limit or timeout cause, and `usage` the immutable
+  per-send counts. A completed turn still needs verification by the lead.
 - `r:cancel()` returns true if it removed a queued request or signalled a running child. Wait for the
   result before reusing the worker. A child that finished before the signal took effect keeps its result.
 - `agents(tasks)` validates the whole list before sending. It reports each submitted request and any
@@ -142,3 +144,57 @@ return wait.all({ a, b })
 
 The [skill](../lua/skills/rpi/SKILL.md) gives the lead this procedure. The runtime tracks requests
 and results. It has no fixed phases. See [Skills](skills.md) to write another workflow or override one.
+
+## Fresh workers and staged inputs
+
+Set options when naming a worker. Each send gets its own allowance. Reuse the worker for independent
+tasks with the same inputs and limits.
+
+```lua
+local worker = agent("check", {
+    workspace = { files = { "src", "fixtures/small.csv" } },
+    artifacts = { "out/report.json" },
+    allowance = { requests = 8, output_tokens = 4000, seconds = 120 },
+})
+local request = worker:send("Check the fixture against src and write out/report.json.")
+local result = assert(request:wait(150), "still running")
+assert(result.kind == "completed", result.report)
+return result.artifacts["out/report.json"], result.usage
+```
+
+- `fresh=true` starts a conversation on every send and clears inherited tool globals and extension
+  caches. Used alone it shares the project. Combine it with `copy=true` to get a full copy and a patch.
+- `workspace={files={...}}` implies fresh execution. It requires the sandbox and excludes `copy`.
+  Use paths relative to the project, without trailing slashes, dot components or symlinks. Directories
+  include all descendants, including hidden and ignored files. The total input limit is 64 MiB.
+  An empty list starts in an empty directory. The worker builds its prompt inside that directory using
+  the staged layout, local skills and project notes. Built-ins and the trusted loop still apply.
+- The staged child drops extra `--ro` and `--rw` grants. Normal system access, PATH, environment and
+  network policies still apply. See [the wall](wall.md). Keep private data out of the task, project
+  hooks, environment and readable system locations.
+- For staged workers, list required UTF-8 outputs in `artifacts` (8 MiB combined). The child reads them
+  before it exits. Missing files, links and nonregular files fail the request. On success the result
+  contains the text keyed by relative path. The lead removes the workspace on collection and receives
+  no patch. Staged workers do not write a conversation log into the project. Use request handles to
+  retrieve files. The `agents` convenience call returns text.
+
+### Limits and accounting
+
+`requests` counts attempts by the built-in model loop including retries, continuations and compaction.
+`seconds` limits child work from prompt preparation through artifact capture, capped by `M.agent_seconds`.
+Queueing, staging in the parent and cleanup are separate. A wait timeout leaves the request running.
+
+`output_tokens` includes reported reasoning tokens. Each provider request asks for at most the remaining
+allowance. Providers may count or enforce this differently. A reported overrun fails the request and
+retains the actual count. If a call has unknown output usage, a worker with an output limit stops
+before retrying. Direct session posts from tool code are disabled under request or output limits.
+These limits cover the built-in request path. Custom request functions and external services need
+their own accounting.
+
+Every result has immutable `usage` with `requests`, `input`, `cached`, `output` and `complete`.
+The counts are per send. Reserve allowances before parallel dispatch. Reclaim unused output only
+when `complete` is true, meaning the child returned and every attempted model call reported output.
+A lost child result or an unreported attempt leaves consumption uncertain. Cancellation before
+dispatch has complete zero usage. A failed result can carry `reason` of `requests`, `output_tokens`,
+`unknown usage` or `timeout`. Check `kind` before accepting results, and propagate required failures
+from scripts with `assert` or `error`.

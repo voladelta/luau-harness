@@ -136,14 +136,20 @@ function deepseek.parse(answer: any): any
 	local usage = if type(answer.usage) == "table" then answer.usage else {}
 	local cached = usage.input_tokens_details
 	local generated = usage.output_tokens_details
-	local thoughts = if type(generated) == "table" then generated.reasoning_tokens or 0 else 0
+	local raw_output = usage.output_tokens
+	local raw_thought = if type(generated) == "table" then generated.reasoning_tokens else nil
+	local function whole(value: any): boolean
+		return type(value) == "number" and value >= 0 and value % 1 == 0
+	end
+	local known = whole(raw_output) and (raw_thought == nil or whole(raw_thought))
+	local thoughts = if known then raw_thought or 0 else raw_thought
 	return {
 		status = status,
 		steps = steps,
 		usage = {
 			total_input_tokens = usage.input_tokens,
 			total_cached_tokens = if type(cached) == "table" then cached.cached_tokens else nil,
-			total_output_tokens = math.max(0, (usage.output_tokens or 0) - thoughts),
+			total_output_tokens = if known then math.max(0, (raw_output :: number) - (thoughts :: number)) else nil,
 			total_thought_tokens = thoughts,
 		},
 	}

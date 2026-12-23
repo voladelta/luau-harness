@@ -588,12 +588,13 @@ std::vector<Rule> WallPolicy::agent_rules(const fs::path& tmp) const {
     return rules;
 }
 
-std::vector<Rule> WallPolicy::confined_rules() const {
-    std::vector<Rule> rules;
-    for (auto& given : std::array{system_rules(), user_rules()}) {
-        for (Rule& rule : given) {
-            keep_off(rules, std::move(rule), project_);
-        }
+ConfinedRules WallPolicy::confined_rules() const {
+    ConfinedRules rules;
+    for (Rule& rule : system_rules()) {
+        keep_off(rules.system, std::move(rule), project_);
+    }
+    for (Rule& rule : user_rules()) {
+        keep_off(rules.grants, std::move(rule), project_);
     }
     return rules;
 }

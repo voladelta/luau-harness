@@ -22,6 +22,11 @@ struct Rule {
     bool inert = false;
 };
 
+struct ConfinedRules {
+    std::vector<Rule> system;
+    std::vector<Rule> grants;
+};
+
 class SandboxError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -67,7 +72,7 @@ class WallPolicy {
                                                 const std::filesystem::path& copies_read = {}) const;
     [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp, const std::filesystem::path& copies,
                                   const std::filesystem::path& copies_read = {}) const;
-    [[nodiscard]] std::vector<Rule> confined_rules() const;
+    [[nodiscard]] ConfinedRules confined_rules() const;
 
   private:
     [[nodiscard]] std::vector<std::filesystem::path> writable_roots() const;

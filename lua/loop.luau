@@ -75,7 +75,10 @@ M.max_output_tokens = nil :: number?
 M.effort = host.effort :: string?
 
 type Count = { model: string, replies: number, input: number, cached: number, output: number }
+type Allowance = { requests: number?, output_tokens: number?, seconds: number? }
+type Meter = { limit: Allowance, requests: number, output: number, known: number, reason: string? }
 local live: {
+	meter: Meter?,
 	usage: { Count },
 	spills: number,
 	subs: number,
@@ -88,6 +91,7 @@ local live: {
 	shared_since: number?,
 	images: { Part }?,
 } = {
+	meter = nil,
 	usage = {},
 	spills = 0,
 	subs = 0,
@@ -295,6 +299,13 @@ end
 
 local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, trace: boolean): { [string]: any }
 	local parts: { [string]: any } = {
+		post = function(endpoint: any, ...: any)
+			local meter = live.meter
+			if endpoint == "session" and meter and (meter.limit.requests or meter.limit.output_tokens) then
+				error("a metered worker cannot call the session endpoint directly", 0)
+			end
+			return real.post(endpoint, ...)
+		end,
 		log = function(text: any, ...: any)
 			if not trace and type(text) == "string" and live.agent then
 				local head = ("[%s] "):format(live.agent.name)
@@ -1387,13 +1398,62 @@ local function count_of(model: string): Count
 	return count
 end
 
+local function exhausted(meter: Meter, reason: string): never
+	meter.reason = reason
+	error("agent allowance: " .. reason, 0)
+end
+
+local function available(meter: Meter): number?
+	local limit = meter.limit
+	if limit.requests and meter.requests >= limit.requests then
+		exhausted(meter, "requests")
+	end
+	if limit.output_tokens then
+		if meter.known ~= meter.requests then
+			exhausted(meter, "unknown usage")
+		end
+		if meter.output >= limit.output_tokens then
+			exhausted(meter, "output_tokens")
+		end
+		return limit.output_tokens - meter.output
+	end
+	return nil
+end
+
+local function valid_tokens(value: any): boolean
+	return type(value) == "number" and value >= 0 and value % 1 == 0
+end
+
+local function token(value: any): number
+	return if valid_tokens(value) then value else 0
+end
+
 local function count_usage(reply: Reply, model: string)
 	local counts: Usage = reply.usage or {}
 	local usage = count_of(model)
 	usage.replies += 1
-	usage.input += counts.total_input_tokens or 0
-	usage.cached += counts.total_cached_tokens or 0
-	usage.output += (counts.total_output_tokens or 0) + (counts.total_thought_tokens or 0)
+	usage.input += token(counts.total_input_tokens)
+	usage.cached += token(counts.total_cached_tokens)
+	local raw_output = counts.total_output_tokens
+	local raw_thought = counts.total_thought_tokens
+	local output_ok = valid_tokens(raw_output)
+	local thought_ok = valid_tokens(if raw_thought == nil then 0 else raw_thought)
+	local output = token(raw_output)
+	local thought = if thought_ok then token(raw_thought) else 0
+	usage.output += output + thought
+	local meter = live.meter
+	if meter then
+		local limit = meter.limit.output_tokens
+		if output_ok and thought_ok then
+			meter.known += 1
+			meter.output += output + thought
+		elseif limit then
+			exhausted(meter, "unknown usage")
+		end
+		if limit and meter.output > limit then
+			exhausted(meter, "output_tokens")
+		end
+	end
 end
 
 local carries_on: { [Step]: boolean } = setmetatable({}, { __mode = "k" }) :: any
@@ -1454,17 +1514,30 @@ local function error_message(text: any): string
 end
 
 local function post(request: Request, continuation: string?): Reply
-	local body = json.encode(M.provider.request(request, continuation))
+	local meter = live.meter
+	local body: string? = nil
 	local model = request.model
 	local attempts = 5
 	for attempt = 1, attempts do
+		local left = if meter then available(meter) else nil
+		if not body or left then
+			if left then
+				request.max_output_tokens = math.min(request.max_output_tokens or left, left)
+			end
+			body = json.encode(M.provider.request(request, continuation))
+		end
+		if meter then
+			meter.requests += 1
+		end
 		local status, text, retry_after = host.post("session", body, { timeout = M.request_seconds, model = model })
 		if status == 200 then
 			local reply = M.provider.reply(text)
+			if type(reply) == "table" then
+				count_usage(reply, model)
+			end
 			assert(type(reply) == "table" and type(reply.steps) == "table"
 				and (reply.status == "completed" or reply.status == "incomplete" or reply.status == "requires_action"),
 				"invalid reply from provider " .. host.provider)
-			count_usage(reply, model)
 			if reply.continuation or has_content(reply) then
 				return reply
 			end
@@ -1473,6 +1546,9 @@ local function post(request: Request, continuation: string?): Reply
 		local transient = type(status) ~= "number" or status == 408 or status == 409 or status == 429 or status >= 500
 		if not transient or attempt == attempts then
 			error(("the model request failed (%s): %s"):format(tostring(status or "no response"), error_message(text)), 0)
+		end
+		if meter then
+			available(meter)
 		end
 		local backoff = math.floor((2 ^ (attempt - 1)) * (1 + math.random()) * 10 + 0.5) / 10
 		local wait = math.min(math.max(backoff, retry_after or 0), 120)
@@ -1506,10 +1582,10 @@ local function continued(reply: Reply, segment: Reply)
 	local sum: Usage, more: Usage = reply.usage or {}, segment.usage or {}
 	reply.usage = {
 		initial_input_tokens = sum.initial_input_tokens,
-		total_input_tokens = (sum.total_input_tokens or 0) + (more.total_input_tokens or 0),
-		total_cached_tokens = (sum.total_cached_tokens or 0) + (more.total_cached_tokens or 0),
-		total_output_tokens = (sum.total_output_tokens or 0) + (more.total_output_tokens or 0),
-		total_thought_tokens = (sum.total_thought_tokens or 0) + (more.total_thought_tokens or 0),
+		total_input_tokens = token(sum.total_input_tokens) + token(more.total_input_tokens),
+		total_cached_tokens = token(sum.total_cached_tokens) + token(more.total_cached_tokens),
+		total_output_tokens = token(sum.total_output_tokens) + token(more.total_output_tokens),
+		total_thought_tokens = token(sum.total_thought_tokens) + token(more.total_thought_tokens),
 	}
 	reply.status, reply.continuation = segment.status, segment.continuation
 end
@@ -1993,6 +2069,9 @@ function M.compact(system: string, talk: Conversation)
 	asking:say(M.compact_prompt)
 	local ok, reply = pcall(ask, system, asking, M.compact_effort)
 	if not ok then
+		if live.meter and live.meter.reason then
+			error(reply, 0)
+		end
 		progress("  compaction failed, the conversation stays as it is: " .. tostring(reply))
 		return
 	end
@@ -2189,6 +2268,7 @@ M.agent_copy_prompt = "# Working in a copy\n\nYou are one of several agents, eac
 	.. "Finish with the report: what you changed, file by file, what you ran to check it and what that showed, and "
 	.. "what is left."
 
+local workspace: typeof(require("./ext/_workspace")) = builtin("_workspace")
 type Agent = {
 	worker: Worker,
 	name: string,
@@ -2196,6 +2276,10 @@ type Agent = {
 	model: string?,
 	effort: string?,
 	copy: boolean,
+	fresh: boolean,
+	files: { string }?,
+	artifacts: { string }?,
+	allowance: Allowance?,
 	dir: string?,
 	base: string?,
 	forced: { string }?,
@@ -2406,7 +2490,29 @@ local function work(agent: Agent, system: string, task: string): string
 	agent.talk.model = agent.model or M.agent_model or M.model
 	M.effort = agent.effort or M.effort
 	agent.talk:say(task)
-	local ok, err = host.timed(M.agent_seconds, M.turn, system, agent.talk)
+	local limit: Allowance = agent.allowance or {}
+	local meter: Meter = { limit = limit, requests = 0, output = 0, known = 0 }
+	live.meter = meter
+	local artifacts: { [string]: string }? = nil
+	local seconds = agent.allowance and agent.allowance.seconds or M.agent_seconds
+	local ok, err = host.timed(math.min(seconds, M.agent_seconds), function()
+		if agent.fresh then
+			table.clear(scratch)
+			table.clear(host_views)
+			live.ext_cache = {}
+		end
+		if agent.files then
+			M.skill_dirs = { ".hx/skills/", ".agents/skills/", ".claude/skills/" }
+			system = M.system_prompt() .. "\n\nWork only in this temporary workspace. Return your results to the lead."
+			if agent.artifacts then
+				system ..= " Write these UTF-8 files before finishing: " .. table.concat(agent.artifacts, ", ")
+			end
+		end
+		M.turn(system, agent.talk)
+		if agent.artifacts then
+			artifacts = workspace.collect(agent.artifacts)
+		end
+	end)
 	if not ok then
 		local was_owing = agent.talk:state() == "owing"
 		agent.talk:abandon("the turn ended: " .. tostring(err))
@@ -2414,9 +2520,19 @@ local function work(agent: Agent, system: string, task: string): string
 			save(system, agent.talk.steps, sub_log(agent.talk))
 		end
 	end
+	local said = #agent.talk.steps
+	while said > 0 and agent.talk.steps[said].type ~= "user_input" and agent.talk.steps[said].type ~= "function_result" do
+		said -= 1
+	end
+	local words = text_of(table.move(agent.talk.steps, said + 1, #agent.talk.steps, 1, {}))
 	return json.encode({
 		steps = agent.talk.steps,
+		words = words,
 		usage = live.usage,
+		requests = meter.requests,
+		complete = meter.known == meter.requests,
+		reason = if err == "timeout" then "timeout" else meter.reason,
+		artifacts = artifacts,
 		wrote = live.wrote,
 		seen = live.seen,
 		seconds = os.clock() - began,
@@ -2427,8 +2543,16 @@ end
 local function start(name: string, task: string): number
 	local agent = fleet.agents[name]
 	live.shared_since = live.shared_since or file_clock()
+	if agent.fresh and agent.runs > 0 then
+		agent.talk, agent.seen = Conversation.new(), {}
+		sub_log(agent.talk)
+	end
 	agent.runs += 1
 	progress(("  agent %s: %s"):format(agent.name, headline(task)))
+	if agent.files then
+		agent.dir = ("%s/%s-%d"):format(host.copies, agent.name, agent.runs)
+		return workspace.spawn(agent.dir :: string, agent.files, work, agent, "", task)
+	end
 	if agent.copy then
 		make_copy(agent)
 		fleet.copy_system = fleet.copy_system or agent_system(true)
@@ -2456,16 +2580,27 @@ local function trail(agent: Agent, files: { string }, change: string?): string
 	return if #lines > 0 then table.concat(lines, "\n") .. "\n" else ""
 end
 
+type AgentUsage = { requests: number, input: number, cached: number, output: number, complete: boolean }
 type Report =
-	{ kind: "completed", report: string, text: string, patch: string? }
-	| { kind: "failed", report: string, error: string, text: string?, patch: string? }
-	| { kind: "cancelled", report: string, patch: string? }
+	{ kind: "completed", usage: AgentUsage, report: string, text: string, patch: string?,
+		artifacts: { [string]: string }? }
+	| { kind: "failed", usage: AgentUsage, report: string, error: string, text: string?, patch: string?,
+		reason: string? }
+	| { kind: "cancelled", usage: AgentUsage, report: string, patch: string? }
 
 local function finish(name: string, returned: boolean, text: string, started: number, stopping: boolean): Report
 	local agent = fleet.agents[name]
 	local copied = agent.dir
 	local change, patch, patch_error = nil :: string?, nil :: string?, nil :: string?
-	if agent.copy then
+	local cleanup_error: string? = nil
+	if agent.files then
+		local removed, why = workspace.remove(copied :: string)
+		if not removed then
+			cleanup_error = ("its workspace could not be removed: %s; it is still in %s"):format(
+				tostring(why), tostring(copied))
+		end
+		agent.dir, agent.base, agent.forced = nil, nil, nil
+	elseif agent.copy then
 		local taken, description, path = pcall(take_patch, agent)
 		if taken then
 			change, patch = description, path
@@ -2477,7 +2612,12 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 	local touched = if agent.copy then "" else ", and may have changed files"
 	local done: {
 		steps: { Step },
+		words: string?,
 		usage: { Count },
+		requests: number,
+		complete: boolean,
+		reason: string?,
+		artifacts: { [string]: string }?,
 		wrote: { string }?,
 		seen: { [string]: string }?,
 		seconds: number,
@@ -2489,47 +2629,68 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 			done = decoded
 		end
 	end
+	local usage: AgentUsage = { requests = 0, input = 0, cached = 0, output = 0, complete = false }
 	if not done then
 		local cancelled = stopping and text == "terminated"
 		local reason = if cancelled then "as you asked, " else ""
 		local detail = if cancelled then "" else " (" .. (if returned then "its result could not be read" else text) .. ")"
 		local report = ("[agent %s: stopped %safter %.0f s%s. It has the conversation it had before this task%s.]\n%s")
 			:format(name, reason, os.clock() - started, detail, touched, trail(agent, {}, change)):gsub("\n$", "")
-		if cancelled then
-			return { kind = "cancelled", report = report, patch = patch }
+		if cleanup_error then
+			report ..= "\n[" .. cleanup_error .. "]"
 		end
-		return { kind = "failed", error = report, report = report, patch = patch }
+		if cancelled then
+			return { kind = "cancelled", usage = usage, report = report, patch = patch }
+		end
+		return { kind = "failed", usage = usage, error = report, report = report, patch = patch }
 	end
-	if agent.copy and fleet.copy_system then
+	usage.requests, usage.complete = done.requests, done.complete
+	if agent.copy and not agent.files and fleet.copy_system then
 		save(fleet.copy_system, done.steps, sub_log(agent.talk))
 	end
-	agent.talk.steps = done.steps
-	local seen = if type(done.seen) == "table" then done.seen else {}
-	agent.seen = if copied then moved(seen, copied, "") else seen
+	if not agent.fresh then
+		agent.talk.steps = done.steps
+		local seen = if type(done.seen) == "table" then done.seen else {}
+		agent.seen = if copied then moved(seen, copied, "") else seen
+	end
 	for _, count in done.usage do
+		usage.input += count.input
+		usage.cached += count.cached
+		usage.output += count.output
 		local mine = count_of(count.model)
 		mine.replies += count.replies
 		mine.input += count.input
 		mine.cached += count.cached
 		mine.output += count.output
 	end
-	local said = #done.steps
-	while said > 0 and done.steps[said].type ~= "user_input" and done.steps[said].type ~= "function_result" do
-		said -= 1
+	local words: string
+	if type(done.words) == "string" then
+		words = done.words
+	else
+		local said = #done.steps
+		while said > 0 and done.steps[said].type ~= "user_input" and done.steps[said].type ~= "function_result" do
+			said -= 1
+		end
+		words = text_of(table.move(done.steps, said + 1, #done.steps, 1, {}))
 	end
-	local words = text_of(table.move(done.steps, said + 1, #done.steps, 1, {}))
-	local how, failure = ("done in %.0f s"):format(done.seconds), done.error or patch_error
+	local how, failure = ("done in %.0f s"):format(done.seconds), done.error or patch_error or cleanup_error
 	if failure == "timeout" then
-		how = ("stopped at the %.0f s one run may take"):format(M.agent_seconds)
+		local seconds = agent.allowance and agent.allowance.seconds or M.agent_seconds
+		how = ("stopped at the %g s one run may take"):format(math.min(seconds, M.agent_seconds))
 	elseif failure then
 		how = ("failed after %.0f s: %s"):format(done.seconds, failure)
 	end
 	local report = ("[agent %s: %s]\n%s%s"):format(agent.name, how, trail(agent, done.wrote or {}, change),
 		if words ~= "" then words else "(it said nothing)")
-	if failure then
-		return { kind = "failed", text = words, error = failure, report = report, patch = patch }
+	if cleanup_error and cleanup_error ~= failure then
+		report ..= "\n[" .. cleanup_error .. "]"
 	end
-	return { kind = "completed", text = words, report = report, patch = patch }
+	if failure then
+		return { kind = "failed", usage = usage, text = words, error = failure, report = report, patch = patch,
+			reason = done.reason }
+	end
+	return { kind = "completed", usage = usage, text = words, report = report, patch = patch,
+		artifacts = done.artifacts }
 end
 
 local function lead_only()
@@ -2553,14 +2714,46 @@ function at_work(): { string }
 	return names
 end
 
-type AgentOptions = { copy: boolean?, model: string?, effort: string? }
+type AgentOptions = {
+	copy: boolean?, model: string?, effort: string?, fresh: boolean?,
+	workspace: { files: { string } }?, artifacts: { string }?, allowance: Allowance?,
+}
 local function validate_agent(name: string, options: AgentOptions)
 	local agent = fleet.agents[name]
-	if agent and options.copy ~= nil and options.copy ~= agent.copy then
-		error(("agents: %s works %s, as its first task set; an agent keeps that, so give the other way of "
-			.. "working to a new name"):format(name, if agent.copy then "in a copy" else "in the project"), 0)
-	end
 	assert(options.copy == nil or type(options.copy) == "boolean", "copy must be a boolean")
+	if agent and options.copy ~= nil and (agent.files or options.copy ~= agent.copy) then
+		local mode = if agent.files then "in a workspace" elseif agent.copy then "in a copy" else "in the project"
+		error(("agents: %s works %s, as its first task set; an agent keeps that, so give the other way of "
+			.. "working to a new name"):format(name, mode), 0)
+	end
+	assert(options.fresh == nil or type(options.fresh) == "boolean", "fresh must be a boolean")
+	if agent and options.fresh ~= nil then
+		assert(agent.fresh == options.fresh, "agent fresh mode already set")
+	end
+	if options.workspace ~= nil then
+		assert(type(options.workspace) == "table" and options.copy == nil and options.fresh ~= false,
+			"workspace requires fresh execution and cannot be combined with copy")
+		assert(not agent or agent.files, "agent workspace already set")
+		workspace.validate(options.workspace.files, if agent then agent.files else nil)
+	end
+	if options.artifacts ~= nil then
+		assert(options.workspace ~= nil, "artifacts require a workspace")
+		assert(not agent or agent.artifacts, "agent artifacts already set")
+		workspace.validate(options.artifacts, if agent then agent.artifacts else nil)
+	end
+	if options.allowance ~= nil then
+		assert(type(options.allowance) == "table", "expected an allowance")
+		for key, value in options.allowance :: any do
+			assert(key == "seconds" or key == "requests" or key == "output_tokens", "unknown allowance")
+			assert(type(value) == "number" and value > 0 and value < math.huge
+				and (key == "seconds" or value % 1 == 0), "invalid allowance: " .. key)
+		end
+	end
+	if agent then
+		local limit, fixed = options.allowance, agent.allowance
+		assert(not limit or fixed and limit.seconds == fixed.seconds and limit.requests == fixed.requests
+			and limit.output_tokens == fixed.output_tokens, "agent allowance already set")
+	end
 	assert(options.model == nil or type(options.model) == "string" and options.model:find("%S"), "invalid agent model")
 	local effort = options.effort
 	assert(effort == nil or effort == "low" or effort == "medium" or effort == "high" or effort == "xhigh"
@@ -2585,7 +2778,11 @@ local function named_agent(name: string, config: AgentOptions): Worker
 	})
 	fleet.agents[name] = {
 		name = name, worker = worker, talk = talk, model = config.model, effort = config.effort,
-		copy = config.copy == true, runs = 0, seen = {},
+		copy = config.copy == true or config.workspace ~= nil, runs = 0, seen = {},
+		fresh = config.fresh == true or config.workspace ~= nil,
+		files = if config.workspace then table.clone(config.workspace.files) else nil,
+		artifacts = if config.artifacts then table.clone(config.artifacts) else nil,
+		allowance = if config.allowance then table.clone(config.allowance) else nil,
 	}
 	table.insert(fleet.names, name)
 	return worker
@@ -2603,10 +2800,12 @@ end
 table.insert(M.functions, {
 	name = "agent",
 	lead = true,
-	usage = 'agent(name, {copy=true, model="full-name", effort="high"}?) -> named worker. For separate waits use '
+	usage = 'agent(name, {copy?, model?, effort?, fresh?, workspace={files}, artifacts?, allowance={requests?, output_tokens?, seconds?}}?) -> named worker. For separate waits use '
 		.. 'r = agent("parser"):send(task), then r:wait(seconds?), wait.any({r, s}, seconds?) or wait.all({r, s}, seconds?). '
 		.. 'Keep handles in globals across calls. Results have id, name, kind (completed, failed, cancelled), report, '
-		.. 'and optional text, error, patch. all returns results in input order. Timeout returns nil. Zero polls without starting queued work. Waits are repeatable. '
+		.. 'usage (requests, input, cached, output, complete) and optional text, error, patch, artifacts, reason. '
+		.. 'fresh resets history each send. workspace stages only the listed files, implies fresh and requires artifacts as UTF-8 text. '
+		.. 'all returns results in input order. Timeout returns nil. Zero polls without starting queued work. Waits are repeatable. '
 		.. 'r:cancel() asks to stop. Wait before reusing a worker.',
 	run = M.agent,
 })

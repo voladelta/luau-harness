@@ -126,6 +126,12 @@ return agents({
   returns nil. Pass seconds last. Zero polls without starting queued work. Results have `id`, `name`, `kind`, `report`, and optional
   `text`, `error`, `patch`. Waits are repeatable. `a:cancel()` requests cancellation. Wait before reusing the
   worker. Set `model` (full name) and `effort` on first use. In an overlay use `M.agent` and `M.wait`.
+- Set `fresh=true` for independent sends. For selected inputs use
+  `agent("check", {workspace={files={"src"}}, artifacts={"report.txt"}, allowance={requests=8, output_tokens=4000, seconds=120}})`.
+  A workspace implies fresh, requires the sandbox, drops extra grants and excludes `copy`. List relative paths
+  without links or trailing slashes. Directories include hidden files. On success read `result.artifacts["report.txt"]`.
+  Inputs total at most 64 MiB and required UTF-8 outputs at most 8 MiB. Check `result.kind` and retain the full
+  reservation if `result.usage.complete` is false. Limits apply per send. See `docs/agents.md`.
 - In `.hx/loop.luau` set `M.agent_model`, `M.agent_limit` (8), `M.agent_wait`, `M.agent_seconds` (1800),
   `M.agent_prompt` and `M.agent_copy_prompt`. `M.workflow = "NAME"` selects a skill as `--workflow NAME` does.
   An optional `init.luau` beside the selected SKILL.md returns a function of M, run before prompts are built.

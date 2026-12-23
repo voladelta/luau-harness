@@ -48,6 +48,22 @@ check("stat does not follow a link", link.type, "link")
 check("and says where it points", link.target, "src")
 check("stat of nothing", select(2, host.stat(dir .. "nope")), dir .. "nope: No such file or directory")
 
+host.write("beneath.txt", "abc")
+host.sh({ "ln", "-s", "beneath.txt", "beneath-link" })
+check("bounded read under cwd", host.read("beneath.txt", { beneath = true }), "abc")
+check("bounded read rejects links", host.read("beneath-link", { beneath = true }), nil)
+check("plain read follows links", host.read("beneath-link"), "abc")
+check("bounded read rejects absolute paths", host.read(host.cwd .. "/beneath.txt", { beneath = true }), nil)
+check("bounded read rejects traversal", host.read("../beneath.txt", { beneath = true }), nil)
+check("bounded read rejects oversize",
+	select(2, host.read("beneath.txt", { beneath = true, max_bytes = 2 })), "beneath.txt: larger than 2 bytes")
+raises("max_bytes must be a whole byte limit", "max_bytes must be", host.read, "beneath.txt",
+	{ beneath = true, max_bytes = 1.5 })
+raises("read options must be a table", "table expected", host.read, "beneath.txt", true)
+raises("max_bytes requires beneath", "max_bytes requires beneath", host.read, "beneath.txt",
+	{ beneath = false, max_bytes = 1 })
+host.sh({ "rm", "-f", "beneath.txt", "beneath-link" })
+
 check("sh in another directory", host.sh("pwd", { cwd = dir .. "src" }).out, dir .. "src\n")
 check("sh with a variable", host.sh("printf %s \"$HX_TEST\"", { env = { HX_TEST = "a b" } }).out, "a b")
 check("a number is its text", host.sh("printf %s $HX_TEST", { env = { HX_TEST = 3 } }).out, "3")
