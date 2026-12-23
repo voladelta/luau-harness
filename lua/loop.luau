@@ -1613,6 +1613,11 @@ function M.system_prompt(): string
 			.. "the call does not, unless a skill or workflow you follow asks for more, such as a plan. When the task is done, finish with a short report: what you changed, what you "
 			.. "checked, what is left.",
 	}
+	if host.provider == "deepseek" or M.model:lower():find("deepseek", 1, true) then
+		table.insert(parts, 2, "Minimize thinking tokens. Reason only as much as necessary. Do not loop, "
+			.. "re-evaluate correct ideas, or generate long theoretical discussions. Prefer action and verification "
+			.. "over endless deliberation. Be concise in both thinking and final response.")
+	end
 	local extensions = extension_index()
 	if #extensions > 0 then
 		table.insert(parts, "# Extensions\n\n" .. table.concat(extensions, "\n"))

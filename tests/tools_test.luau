@@ -479,6 +479,15 @@ check("with rg, the prompt prefers it to grep",
 	with_rg(true):find("use rg through bash rather than plain grep", 1, true) ~= nil, true)
 check("without rg, the prompt does not name it", with_rg(false):find("ripgrep", 1, true), nil)
 
+local saved_model = loop.model
+loop.model = "deepseek-flash"
+has("a deepseek model is asked to keep its thinking short", loop.system_prompt(), "Minimize thinking tokens")
+if host.provider ~= "deepseek" then
+	loop.model = "gemini-4-helium"
+	lacks("other models are not", loop.system_prompt(), "Minimize thinking tokens")
+end
+loop.model = saved_model
+
 table.insert(loop.functions, { name = "nested", usage = "nested(code, seconds?) -> text", run = function(code, seconds)
 	local outer = loop.call_seconds
 	loop.call_seconds = seconds or outer
