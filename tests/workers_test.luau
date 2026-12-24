@@ -133,6 +133,58 @@ check("compaction honors terminal allowance", compacted.reason, "unknown usage")
 check("compaction request counted", compacted.usage.requests, 2)
 check("compaction leaves reservation uncertain", compacted.usage.complete, false)
 
+local original_tools, original_post = loop.tools, host.post
+loop.tools = {{
+	name = "submit",
+	description = "Submit one result",
+	finish_worker = true,
+	parameters = { type = "object", properties = { value = { type = "string" } }, required = { "value" } },
+	run = function(args)
+		return "receipt " .. args.value, args.value == "reject"
+	end,
+}}
+host.post = function(_, body)
+	local request = json.decode(body)
+	local input = request.input
+	local last = input[#input]
+	if last.type == "function_result" then
+		return answer("continued", 3, 0)
+	end
+	local task = last.content[1].text
+	if task == "follow" then
+		assert(#input == 4 and input[3].type == "function_result")
+		return answer(input[3].result[1].text, 3, 0)
+	end
+	local steps = {{ type = "function_call", id = "s1", name = "submit", arguments = { value = task } }}
+	if task == "multiple" then
+		table.insert(steps, { type = "function_call", id = "s2", name = "submit", arguments = { value = task } })
+	end
+	return 200, json.encode({
+		status = if task == "truncated" then "incomplete" else "requires_action",
+		steps = steps,
+		usage = { total_input_tokens = 20, total_cached_tokens = 0, total_output_tokens = 7, total_thought_tokens = 3 },
+	})
+end
+local submitter = loop.agent("submitter", { allowance = { requests = 1, output_tokens = 10 } })
+local submitted = submitter:send("accepted"):wait()
+check("submit completes without another request", submitted.kind, "completed")
+check("tool text is the report", submitted.text, "receipt accepted")
+check("submission charge", submitted.usage.output, 10)
+check("submission requests", submitted.usage.requests, 1)
+check("submission metered", submitted.usage.complete, true)
+check("retained transcript ends in real tool result", submitter:send("follow"):wait().text, "receipt accepted")
+local retrying = loop.agent("retrying", { fresh = true, allowance = { requests = 2 } })
+for _, task in { "reject", "multiple", "truncated" } do
+	local result = retrying:send(task):wait()
+	check(task .. " requires another request", result.usage.requests, 2)
+	check(task .. " did not finish locally", result.text, "continued")
+end
+local lead = loop.Conversation.new()
+lead:say("lead")
+loop.turn("system", lead)
+check("lead still receives the final reply", lead.steps[#lead.steps].content[1].text, "continued")
+loop.tools, host.post = original_tools, original_post
+
 if host.sandboxed then
 	local parent = host.cwd
 	assert(host.write(".hx/prompt.md", "PARENT_CANARY"))

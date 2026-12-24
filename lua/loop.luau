@@ -39,6 +39,7 @@ type Function = { name: string, usage: string, run: (...any) -> ...any, lead: bo
 type Schema = { type: string?, properties: { [string]: any }?, required: { string }? }
 type Tool = {
 	name: string,
+	finish_worker: boolean?,
 	description: string | () -> string,
 	parameters: Schema?,
 	run: ({ [string]: any }) -> (string, boolean?, { Part }?),
@@ -2124,7 +2125,7 @@ function M.checks(...: FinishCheck?): FinishCheck
 	end
 end
 
-local function turn(system: string, talk: Conversation)
+local function turn(system: string, talk: Conversation): string?
 	local waited = false
 	local max_replies = M.max_replies
 	local retries = M.finish_retries
@@ -2142,6 +2143,7 @@ local function turn(system: string, talk: Conversation)
 			if permission then
 				permission(false)
 			end
+			local terminal = if live.agent and #calls == 1 then find_tool(calls[1].name) else nil
 			talk:answer(function(call)
 				if cut_off then
 					return "error: this call was cut off by the output limit and did not run. Send it again, smaller.", true, nil
@@ -2149,7 +2151,12 @@ local function turn(system: string, talk: Conversation)
 				return run_tool(call)
 			end)
 			if permission and permission(true) then
-				return
+				return nil
+			end
+			local last = talk.steps[#talk.steps]
+			if terminal and terminal.finish_worker and not last.is_error and last.result then
+				talk.replies = nil
+				return last.result[1].text
 			end
 			if reply.usage and (reply.usage.initial_input_tokens or 0) > M.compact_at then
 				M.compact(system, talk)
@@ -2172,7 +2179,7 @@ local function turn(system: string, talk: Conversation)
 			if feedback == nil then
 				talk.replies = nil
 				show_text(reply)
-				return
+				return nil
 			end
 			if retries <= 0 or count == max_replies then
 				error("before_finish rejected the reply and no retries remain: " .. M.printable(feedback), 0)
@@ -2231,15 +2238,16 @@ function M.turn(system: string, talk: Conversation)
 		end
 	end
 	live.turns += 1
-	local ok, err = pcall(turn, system, talk)
+	local ok, result = pcall(turn, system, talk)
 	live.turns -= 1
 	if path then
 		save(system, talk.steps, path)
 	end
 	if not ok then
 		talk.replies = nil
-		error(err, 0)
+		error(result, 0)
 	end
+	return result
 end
 
 M.agent_model = nil :: string?
@@ -2494,6 +2502,7 @@ local function work(agent: Agent, system: string, task: string): string
 	local meter: Meter = { limit = limit, requests = 0, output = 0, known = 0 }
 	live.meter = meter
 	local artifacts: { [string]: string }? = nil
+	local submission: string? = nil
 	local seconds = agent.allowance and agent.allowance.seconds or M.agent_seconds
 	local ok, err = host.timed(math.min(seconds, M.agent_seconds), function()
 		if agent.fresh then
@@ -2508,7 +2517,7 @@ local function work(agent: Agent, system: string, task: string): string
 				system ..= " Write these UTF-8 files before finishing: " .. table.concat(agent.artifacts, ", ")
 			end
 		end
-		M.turn(system, agent.talk)
+		submission = M.turn(system, agent.talk)
 		if agent.artifacts then
 			artifacts = workspace.collect(agent.artifacts)
 		end
@@ -2524,7 +2533,7 @@ local function work(agent: Agent, system: string, task: string): string
 	while said > 0 and agent.talk.steps[said].type ~= "user_input" and agent.talk.steps[said].type ~= "function_result" do
 		said -= 1
 	end
-	local words = text_of(table.move(agent.talk.steps, said + 1, #agent.talk.steps, 1, {}))
+	local words = submission or text_of(table.move(agent.talk.steps, said + 1, #agent.talk.steps, 1, {}))
 	return json.encode({
 		steps = agent.talk.steps,
 		words = words,

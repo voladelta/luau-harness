@@ -178,6 +178,33 @@ return result.artifacts["out/report.json"], result.usage
   no patch. Staged workers do not write a conversation log into the project. Use request handles to
   retrieve files. The `agents` convenience call returns text.
 
+### Finish a worker on a tool submission
+
+When the tool itself validates and records the deliverable, set `finish_worker = true` on that
+tool in the project loop. A worker that calls just this tool in a complete reply finishes on
+success. The returned text becomes `result.text`. The conversation retains the actual tool
+call and result. No extra model request is needed to write a report.
+
+```lua
+M.tools = {{
+    name = "submit",
+    description = "Submit one candidate ID.",
+    parameters = { type = "object", properties = { id = { type = "string" } }, required = { "id" } },
+    finish_worker = true,
+    run = function(args)
+        if not candidates[args.id] then
+            return "Unknown candidate", true
+        end
+        return args.id
+    end,
+}}
+```
+
+A rejected or truncated call, or a reply with multiple calls, follows the normal loop and may
+need another request. A worker can also answer without calling the tool. Check the receipt or
+required artifacts before crediting a submission. Artifact collection and usage limits still
+apply. The lead always follows the ordinary turn rules.
+
 ### Limits and accounting
 
 `requests` counts attempts by the built-in model loop including retries, continuations and compaction.

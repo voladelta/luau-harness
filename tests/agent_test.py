@@ -892,6 +892,45 @@ end
         self.assertEqual(last["reasoning"], {"effort": "low"})
         self.assertEqual(last["input"][:-1], history + [thought, message])
 
+    def test_deepseek_worker_finishes_on_validated_submission(self):
+        self.overlay("""
+M.tools = {{
+    name = "submit",
+    description = "Record a proposal",
+    parameters = { type = "object", properties = { id = { type = "string" } }, required = { "id" } },
+    finish_worker = true,
+    run = function(args)
+        if args.id == "write" then assert(host.write("receipt", args.id)) end
+        return "accepted " .. args.id
+    end,
+}}
+function M.main()
+    local worker = M.agent("trial", { allowance = { requests = 1 } })
+    local first = worker:send("one"):wait()
+    assert(first.text == "accepted one" and first.usage.requests == 1 and first.usage.output == 8)
+    assert(worker:send("two"):wait().text == "accepted two")
+    local staged = M.agent("staged", {
+        workspace = { files = {} }, artifacts = { "receipt" }, allowance = { requests = 1 },
+    })
+    assert(staged:send("missing"):wait().kind == "failed")
+    assert(staged:send("write"):wait().artifacts.receipt == "write")
+    return 0
+end
+""")
+        url = self.model.url.removesuffix("/v1/interactions") + "/responses"
+        def submission(name):
+            call = dict(type="function_call", name="submit", call_id=name, arguments=json.dumps(dict(id=name)))
+            return 200, dict(status="completed", output=[call], usage=dict(input_tokens=20, output_tokens=8))
+        done = self.run_hx("go", script=[submission(name) for name in ("one", "two", "missing", "write")],
+                           HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="test-deepseek", HX_DEEPSEEK_URL=url)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(self.model.requests), 4)
+        history = self.model.requests[1]["input"]
+        self.assertEqual([step["type"] for step in history],
+                         ["message", "function_call", "function_call_output", "message"])
+        self.assertEqual(history[2]["output"][0]["text"], "accepted one")
+        self.assertNotIn("finish_worker", self.model.requests[0]["tools"][0])
+
     def test_deepseek_requires_its_own_key(self):
         done = self.run_hx("go", HX_PROVIDER="deepseek", DEEPSEEK_API_KEY="")
         self.assertEqual(done.returncode, 2, done.stderr)
