@@ -1265,6 +1265,24 @@ print(select(3, host.wait(10)))
         self.assertEqual(asked[1]["input"], [said("make a.txt"), text("made it"), said("it is empty: fill it")])
         self.assertIn("[5 replies, 50 tokens in", done.stderr)
 
+    def test_agent_before_finish_sends_feedback_to_the_worker(self):
+        self.overlay("""
+M.agent_finish_feedback = "Worker check: %s"
+M.agent_before_finish = function(reply, words)
+    if words == "draft" then
+        return "Call submit."
+    end
+end
+""")
+        self.model.answer = agent_answers({"subtask": [say("draft"), say("done")]})
+        tasks = 'return agents({ { name = "a", task = "subtask" } })'
+        done = self.run_hx("go", script=[call("lua", {"code": tasks}), say("lead done")])
+        self.assertEqual((done.returncode, done.stdout), (0, "lead done\n"), done.stderr)
+        agents = [r for r in self.model.requests if "one of several agents" in r["system_instruction"]]
+        self.assertEqual(len(agents), 2)
+        self.assertEqual(agents[1]["input"][1:], [text("draft"), said("Worker check: Call submit.")])
+        self.assertEqual(done.stdout, "lead done\n")
+
     def test_stage_hooks_run_for_the_lead_but_not_for_subagents(self):
         self.overlay("""
 function M.before_turn(task)

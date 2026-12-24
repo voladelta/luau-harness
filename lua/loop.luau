@@ -64,9 +64,12 @@ M.max_replies = 200
 M.finish_retries = 2
 M.before_turn = nil :: ((string) -> string?)?
 M.before_finish = nil :: ((Reply, string) -> string?)?
+M.agent_before_finish = nil :: ((Reply, string) -> string?)?
 M.finish_feedback = "Your last reply was not shown to the user: a check this project runs on a final reply "
 	.. "sent it back, saying:\n\n%s\n\nDeal with that, then write your final reply again in full, since the user "
 	.. "has seen none of the last one."
+M.agent_finish_feedback = "Your last reply ended the worker send: a check this project runs on a worker reply "
+	.. "sent it back, saying:\n\n%s\n\nDeal with that, then finish the send."
 M.compact_at = 150000
 M.compact_effort = "low"
 M.output_limit = 30000
@@ -2129,7 +2132,14 @@ local function turn(system: string, talk: Conversation): string?
 	local waited = false
 	local max_replies = M.max_replies
 	local retries = M.finish_retries
-	local before_finish = if live.turns == 1 and not live.agent then M.before_finish else nil
+	local before_finish, finish_feedback, hook_name
+	if live.agent then
+		before_finish, finish_feedback, hook_name = M.agent_before_finish, M.agent_finish_feedback, "agent_before_finish"
+	elseif live.turns == 1 then
+		before_finish, finish_feedback, hook_name = M.before_finish, M.finish_feedback, "before_finish"
+	else
+		before_finish, finish_feedback, hook_name = nil, nil, ""
+	end
 	local spent = talk.replies or 0
 	talk.replies = nil
 	for count = spent + 1, max_replies do
@@ -2173,7 +2183,7 @@ local function turn(system: string, talk: Conversation): string?
 			end
 			local feedback = if before_finish then before_finish(reply, text_of(reply.steps)) else nil
 			if feedback ~= nil and (type(feedback) ~= "string" or feedback == "") then
-				error(("before_finish must return nil or the text to send back, not %s"):format(
+				error((hook_name .. " must return nil or the text to send back, not %s"):format(
 					if feedback == "" then "an empty string" else "a " .. type(feedback)), 0)
 			end
 			if feedback == nil then
@@ -2182,10 +2192,10 @@ local function turn(system: string, talk: Conversation): string?
 				return nil
 			end
 			if retries <= 0 or count == max_replies then
-				error("before_finish rejected the reply and no retries remain: " .. M.printable(feedback), 0)
+				error(hook_name .. " rejected the reply and no retries remain: " .. M.printable(feedback), 0)
 			end
 			retries -= 1
-			talk:say(M.finish_feedback:format(feedback))
+			talk:say(finish_feedback:format(feedback))
 		end
 	end
 	talk.replies = nil

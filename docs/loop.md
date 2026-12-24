@@ -72,21 +72,24 @@ starts as `host.model`, the model `--model` chose with its alias resolved. A con
 `M.request(system, steps, model, effort)` accepts an optional effort override. A replacement should forward
 both the model and the override.
 
-The built-in loop offers two optional hooks for the lead, not subagents:
+The built-in loop offers optional hooks for the lead and for subagent workers:
 
 - `M.before_turn(task)` runs once per accepted task or interactive message, before the first model request. A
   returned string is appended to that message as context; `nil` or an empty string adds nothing, and any other
   value fails the turn.
-- `M.before_finish(reply, text)` runs when a complete reply without tool calls would end the turn, before it is
-  printed, a reply that asks the user a question included; `text` is what would be printed. Return `nil` to accept
-  it, or a non-empty string to send back; any other value fails the turn. The string goes to the model inside
-  `M.finish_feedback`, a format string with one `%s`, which says the reply was not shown and must be written again
-  in full. The rejected reply stays in the conversation but is not printed. `M.finish_retries` (2 by default)
-  limits how many such retries a turn gets, within `M.max_replies`. A rejection with no retries left fails the
-  turn and reports the last feedback instead of printing the draft. The hook does not run on interruption,
-  errors, the reply-limit fallback, or end of input.
+- `M.before_finish(reply, text)` runs for the lead when a complete reply without tool calls would end the turn,
+  before it is printed, a reply that asks the user a question included; `text` is what would be printed. Return
+  `nil` to accept it, or a non-empty string to send back; any other value fails the turn. The string goes to the
+  model inside `M.finish_feedback`, a format string with one `%s`, which says the reply was not shown and must be
+  written again in full. The rejected reply stays in the conversation but is not printed.
+- `M.agent_before_finish(reply, text)` runs for a subagent worker when a complete reply without tool calls would
+  end its send. It follows the same return rules; feedback goes through `M.agent_finish_feedback`. A project can
+  use it to require a `finish_worker` submission before the send ends.
+- `M.finish_retries` (2 by default) limits how many such retries a turn gets, within `M.max_replies`. A rejection
+  with no retries left fails the turn and reports the last feedback instead of printing the draft. Neither hook
+  runs on interruption, errors, the reply-limit fallback, or end of input.
 
-Use `M.checks(M.before_finish, check_a, check_b)` to compose checks in order. It skips absent
+Use `M.checks(M.before_finish, check_a, check_b)` to compose checks in order (the same helper works for `M.agent_before_finish`). It skips absent
 checks and returns the first non-nil response. All checks share the turn's retry limit.
 A [workflow](skills.md) can install hooks in its initializer.
 
