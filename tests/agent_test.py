@@ -3774,7 +3774,24 @@ print(pcall(host.sh, "true", { inert = "box" }))
             self.assertEqual(json.load(f), {"effort": "medium", "no-sandbox": True})
 
 
-JOBS = int(os.environ.get("HX_TEST_JOBS") or 2 * (os.cpu_count() or 1))
+def default_jobs():
+    cpus = os.cpu_count() or 1
+    try:
+        with open("/proc/meminfo") as f:
+            mem = {}
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("MemAvailable", "MemTotal"):
+                    mem[key] = int(rest.split()[0]) * 1024
+        usable = mem.get("MemAvailable") or mem.get("MemTotal")
+        if usable:
+            return max(1, min(cpus, usable // (512 * 1024 * 1024)))
+    except OSError:
+        pass
+    return cpus
+
+
+JOBS = int(os.environ.get("HX_TEST_JOBS") or default_jobs())
 
 
 class ParallelSuite(unittest.TestSuite):

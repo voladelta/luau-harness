@@ -611,4 +611,22 @@ check("traced primitives and extensions log once each without duplicates", table
 	"  read trace.txt",
 }, "\n"))
 
+local real_sh = host.sh
+local seen_network = {}
+host.sh = function(command, opts)
+	table.insert(seen_network, if opts then tostring(opts.network) else "nil")
+	return real_sh(command, { timeout = 5 })
+end
+loop.shell_network = false
+local caller_opts_ok = lua([[
+	local opts = { network = true }
+	host.sh("echo a")
+	host.sh("echo b", opts)
+	return opts.network
+]])
+loop.shell_network = true
+host.sh = real_sh
+check("shell_network = false applies to direct host.sh calls", table.concat(seen_network, ","), "false,false")
+check("shell_network = false does not mutate caller opts", caller_opts_ok, "true")
+
 checks.done("tools")

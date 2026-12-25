@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -93,6 +94,12 @@ class Host {
     static int l_try(lua_State* L);
     static int l_timed(lua_State* L);
 
+    struct PendingPermission {
+        Access access = Access::Read;
+        std::string path;
+    };
+    enum class WatchState : std::uint8_t { Idle, Watching, Captured };
+
     HostConfig config_;
     bool sandboxed_;
     bool* memory_refused_;
@@ -102,8 +109,8 @@ class Host {
     std::vector<Spawned> spawned_;
     int spawn_count_ = 0;
     bool is_child_ = false;
-    bool watch_denials_ = false;
-    std::string file_denial_;
+    WatchState watch_state_ = WatchState::Idle;
+    std::optional<PendingPermission> pending_permission_;
 };
 
 void install_signal_handlers();

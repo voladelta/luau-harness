@@ -51,7 +51,7 @@ bool wait_ready(lua_State* L, int fd, short events, double until) {
     }
 }
 
-ReadAll read_waiting(lua_State* L, int fd, std::string& data, double until) {
+ReadAll read_waiting(lua_State* L, int fd, std::string& data, double until, std::size_t limit) {
     std::array<char, kBufferSize> buffer{};
     for (;;) {
         if (!wait_ready(L, fd, POLLIN, until)) {
@@ -68,7 +68,7 @@ ReadAll read_waiting(lua_State* L, int fd, std::string& data, double until) {
             }
             return ReadAll::Failed;
         }
-        if (data.size() + static_cast<std::size_t>(n) > kMaxFile) {
+        if (data.size() + static_cast<std::size_t>(n) > limit) {
             return ReadAll::TooLarge;
         }
         data.append(buffer.data(), static_cast<std::size_t>(n));
@@ -226,8 +226,8 @@ int read_file_lua(lua_State* L, double deadline) {
         }
         lua_pop(L, 1);
     }
-    const open_how how{.flags = static_cast<std::uint64_t>(flags), .mode = 0,
-                       .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+    const open_how how{
+        .flags = static_cast<std::uint64_t>(flags), .mode = 0, .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
     const UniqueFd file(beneath ? static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)))
                                 : ::open(path, flags));
     if (!file.valid()) {
@@ -249,7 +249,7 @@ int read_file_lua(lua_State* L, double deadline) {
         block(file.get());
         read = read_all(file.get(), data, limit);
     } else {
-        read = read_waiting(L, file.get(), data, until);
+        read = read_waiting(L, file.get(), data, until, limit);
     }
     switch (read) {
         case ReadAll::Done:

@@ -182,7 +182,7 @@ local function is_sequence(t: { [any]: any }): boolean
 	return count == #t
 end
 
-local function format_cell(value: any, delimiter: string, quote_pattern: string): string
+local function format_cell(value: any, quote_pattern: string): string
 	if value == nil then
 		return ""
 	end
@@ -199,7 +199,7 @@ local function encode_row(cells: { any }, count: number, delimiter: string, quot
 	end
 	local out: { string } = {}
 	for i = 1, count do
-		out[i] = format_cell(cells[i], delimiter, quote_pattern)
+		out[i] = format_cell(cells[i], quote_pattern)
 	end
 	return table.concat(out, delimiter)
 end

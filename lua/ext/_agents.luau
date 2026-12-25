@@ -15,7 +15,8 @@ type Handle = {
 	read wait: (Handle, number?) -> Result?,
 	read cancel: (Handle) -> boolean,
 }
-type Job = { handle: Handle, task: string, child: number?, started: number?, stopping: boolean }
+type JobState = "queued" | "running" | "stopping"
+type Job = { state: JobState, handle: Handle, task: string, child: number?, started: number? }
 type Settings = { read agent_limit: number, read agent_wait: number }
 type Finish = (string, boolean, string, number, boolean) -> Outcome
 
@@ -29,7 +30,7 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 	local count = 0
 
 	local function empty(job: Job): Usage
-		return { requests = 0, input = 0, cached = 0, output = 0, complete = job.child == nil }
+		return { requests = 0, input = 0, cached = 0, output = 0, complete = job.state == "queued" }
 	end
 
 	local function settle(job: Job, outcome: Outcome)
@@ -57,7 +58,7 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 			if job then
 				local ok, id = pcall(start, job.handle.name, job.task)
 				if ok then
-					job.child, job.started = id, os.clock()
+					job.state, job.child, job.started = "running", id, os.clock()
 					running[id] = job
 					count += 1
 				else
@@ -80,7 +81,7 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 		local job = running[id]
 		running[id] = nil
 		count -= 1
-		local read, result = pcall(finish, job.handle.name, ok, text, job.started :: number, job.stopping)
+		local read, result = pcall(finish, job.handle.name, ok, text, job.started :: number, job.state == "stopping")
 		if read then
 			settle(job, result)
 		else
@@ -109,7 +110,7 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 				local handle = handles[i]
 				if not results[handle] and delay == 0 then
 					local job = active[handle.name]
-					if job.child then
+					if job and job.child then
 						collect(0, { [job.child] = job })
 					end
 				end
@@ -117,7 +118,9 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 					if any_one then
 						return results[handle]
 					end
-					first = i + 1
+					if i == first then
+						first = i + 1
+					end
 				elseif not any_one and delay > 0 then
 					break
 				end
@@ -148,12 +151,15 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 	local function cancel(handle: Handle): boolean
 		lead()
 		local job = active[handle.name]
-		if not job or job.handle ~= handle or job.stopping then
+		if not job or job.handle ~= handle or job.state == "stopping" then
 			return false
 		end
-		if job.child then
-			job.stopping = host.stop(job.child)
-			return job.stopping
+		if job.state == "running" then
+			if host.stop(job.child :: number) then
+				job.state = "stopping"
+				return true
+			end
+			return false
 		end
 		queue[handle.id] = nil
 		settle(job, { kind = "cancelled", usage = empty(job),
@@ -167,7 +173,7 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 		assert(type(task) == "string" and task:find("%S"), "expected a nonempty task")
 		tail += 1
 		local handle = table.freeze({ id = tail, name = name, wait = one, cancel = cancel })
-		local job: Job = { handle = handle, task = task, stopping = false }
+		local job: Job = { state = "queued", handle = handle, task = task }
 		active[name], queue[tail] = job, job
 		while dispatch() do end
 		return handle

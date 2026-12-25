@@ -13,6 +13,7 @@
 #include <ctime>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -74,6 +75,17 @@ struct FreeDeleter {
     // NOLINTNEXTLINE(concurrency-mt-unsafe)
     const char* value = std::getenv(name);
     return std::string(value != nullptr && *value != '\0' ? value : fallback);
+}
+
+[[nodiscard]] inline std::optional<std::filesystem::path> xdg_dir(const char* env_name,
+                                                                  std::string_view fallback_suffix) {
+    if (std::string dir = env_or(env_name); dir.starts_with('/')) {
+        return std::filesystem::path(std::move(dir));
+    }
+    if (std::string home = env_or("HOME"); home.starts_with('/')) {
+        return std::filesystem::path(std::move(home)) / fallback_suffix;
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] inline bool beneath(const std::filesystem::path& path, const std::filesystem::path& dir) {

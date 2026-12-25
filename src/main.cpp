@@ -96,15 +96,10 @@ fs::path temp_base() {
 }
 
 std::optional<fs::path> cached_copies() {
-    std::string cache = hx::env_or("XDG_CACHE_HOME");
-    if (!cache.starts_with('/')) {
-        const std::string home = hx::env_or("HOME");
-        if (!home.starts_with('/')) {
-            return std::nullopt;
-        }
-        cache = home + "/.cache";
+    if (const std::optional<fs::path> dir = hx::xdg_dir("XDG_CACHE_HOME", ".cache")) {
+        return *dir / "hx" / "copies";
     }
-    return fs::path(cache) / "hx" / "copies";
+    return std::nullopt;
 }
 
 hx::UniqueFd hold_dir(const fs::path& dir) {
@@ -276,24 +271,12 @@ void sweep_worker_copies(const fs::path& dir) noexcept {
     }
 }
 
-int run_worker(const hx::Options& options, const SessionDirs* shared = nullptr, const fs::path& worker_copies = {},
-               hx::UniqueFd permission_channel = {}, std::string permission_resume = {}) {
-    if (options.mode == hx::Mode::Help) {
-        std::print("{}", hx::usage());
-        return 0;
-    }
-    if (options.mode == hx::Mode::Version) {
-        std::println("hx {}", hx::kVersion);
-        return 0;
-    }
-    if (options.mode == hx::Mode::Init) {
-        return hx::init_project(options.full);
-    }
-
+int run_worker(const hx::Options& options, const fs::path& project, const SessionDirs* shared = nullptr,
+               const fs::path& worker_copies = {}, hx::UniqueFd permission_channel = {},
+               std::string permission_resume = {}) {
     hx::HostConfig config = hx::build_host_config(options);
     const std::optional<std::string> script = hx::read_script(options);
 
-    const fs::path project = project_path();
     const hx::WallPolicy policy(project, options.read_paths, options.write_paths, options.unix_sockets);
     std::optional<SessionDirs> owned;
     if (shared == nullptr) {
@@ -354,14 +337,69 @@ void forward_permission_signal(int sig, siginfo_t* info, void* /*context*/) {
     errno = error;
 }
 
+class SignalRelay {
+  public:
+    SignalRelay() noexcept {
+        sigemptyset(&stops_);
+        for (const int sig : kSignals) {
+            sigaddset(&stops_, sig);
+        }
+        pthread_sigmask(SIG_BLOCK, &stops_, &before_);
+        struct sigaction relay{};
+        relay.sa_sigaction = forward_permission_signal;
+        relay.sa_flags = SA_SIGINFO;
+        sigemptyset(&relay.sa_mask);
+        for (auto [signal, action] : std::views::zip(kSignals, original_)) {
+            sigaction(signal, &relay, &action);
+        }
+    }
+    SignalRelay(const SignalRelay&) = delete;
+    SignalRelay& operator=(const SignalRelay&) = delete;
+    ~SignalRelay() {
+        permission_worker = 0;
+        restore_handlers();
+        pthread_sigmask(SIG_SETMASK, &before_, nullptr);
+    }
+
+    void block() const noexcept { pthread_sigmask(SIG_BLOCK, &stops_, nullptr); }
+
+    void attach(pid_t pid) const noexcept {
+        permission_worker = pid;
+        pthread_sigmask(SIG_SETMASK, &before_, nullptr);
+    }
+
+    void detach() const noexcept { permission_worker = 0; }
+
+    void reset_in_child() const noexcept {
+        permission_worker = 0;
+        restore_handlers();
+        pthread_sigmask(SIG_SETMASK, &before_, nullptr);
+    }
+
+  private:
+    static constexpr std::array kSignals{SIGINT, SIGTERM, SIGHUP};
+
+    void restore_handlers() const noexcept {
+        for (auto [signal, action] : std::views::zip(kSignals, original_)) {
+            sigaction(signal, &action, nullptr);
+        }
+    }
+
+    sigset_t stops_{};
+    sigset_t before_{};
+    std::array<struct sigaction, kSignals.size()> original_{};
+};
+
 struct PermissionRequest {
     std::string path;
     std::string log;
     bool write;
 };
 
+enum class SupervisorPhase : std::uint8_t { Idle, Approved, Restarting };
+
 std::optional<PermissionRequest> permission_request(std::string_view message, const hx::Options& options,
-                                                    const fs::path& copies_root) {
+                                                    const fs::path& project, const fs::path& copies_root) {
     const std::size_t split = message.find('\0');
     if (split == std::string_view::npos || split < 2 || (message.front() != 'r' && message.front() != 'w')) {
         return std::nullopt;
@@ -386,10 +424,6 @@ std::optional<PermissionRequest> permission_request(std::string_view message, co
     auto reads = options.read_paths;
     auto writes = options.write_paths;
     (request.write ? writes : reads).push_back(request.path);
-    const fs::path project = fs::current_path(ec);
-    if (ec) {
-        return std::nullopt;
-    }
     try {
         hx::WallPolicy(project, std::move(reads), std::move(writes), options.unix_sockets).check();
     } catch (const UsageError&) {
@@ -415,24 +449,9 @@ bool confirm_permission(const PermissionRequest& request) {
     return false;
 }
 
-int supervise_permissions(hx::Options options) {
-    const SessionDirs dirs(project_path(), options.quiet);
-    constexpr std::array kSignals{SIGINT, SIGTERM, SIGHUP};
-    sigset_t stops{};
-    sigemptyset(&stops);
-    for (const int sig : kSignals) {
-        sigaddset(&stops, sig);
-    }
-    sigset_t before{};
-    pthread_sigmask(SIG_BLOCK, &stops, &before);
-    struct sigaction relay{};
-    relay.sa_sigaction = forward_permission_signal;
-    relay.sa_flags = SA_SIGINFO;
-    sigemptyset(&relay.sa_mask);
-    std::array<struct sigaction, kSignals.size()> original{};
-    for (auto [signal, action] : std::views::zip(kSignals, original)) {
-        sigaction(signal, &relay, &action);
-    }
+int supervise_permissions(hx::Options options, const fs::path& project) {
+    const SessionDirs dirs(project, options.quiet);
+    const SignalRelay relay;
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     const pid_t supervisor = getpid();
     std::string resume;
@@ -450,16 +469,13 @@ int supervise_permissions(hx::Options options) {
         }
         if (pid == 0) {
             parent.reset();
-            for (auto [signal, action] : std::views::zip(kSignals, original)) {
-                sigaction(signal, &action, nullptr);
-            }
-            pthread_sigmask(SIG_SETMASK, &before, nullptr);
+            relay.reset_in_child();
             if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != supervisor) {
                 _exit(kExitFailure);
             }
             int status = kExitFailure;
             try {
-                status = run_worker(options, &dirs, worker_copies, std::move(child), resume);
+                status = run_worker(options, project, &dirs, worker_copies, std::move(child), resume);
             } catch (const UsageError& error) {
                 status = report(error.what(), kExitUsage);
             } catch (const std::exception& error) {
@@ -468,11 +484,10 @@ int supervise_permissions(hx::Options options) {
             static_cast<void>(std::fflush(nullptr));
             _exit(status);
         }
-        permission_worker = pid;
-        pthread_sigmask(SIG_SETMASK, &before, nullptr);
+        relay.attach(pid);
         child.reset();
+        SupervisorPhase phase = SupervisorPhase::Idle;
         std::optional<PermissionRequest> approved;
-        bool restart = false;
         std::array<char, 8192> buffer{};
         while (true) {
             const ssize_t got = recv(parent.get(), buffer.data(), buffer.size(), MSG_TRUNC);
@@ -484,19 +499,21 @@ int supervise_permissions(hx::Options options) {
             }
             if (std::cmp_less_equal(got, buffer.size())) {
                 const std::string_view message(buffer.data(), static_cast<std::size_t>(got));
-                if (message == "+" && approved) {
-                    pthread_sigmask(SIG_BLOCK, &stops, nullptr);
-                    restart = true;
+                if (message == "+" && phase == SupervisorPhase::Approved) {
+                    relay.block();
+                    phase = SupervisorPhase::Restarting;
                     break;
                 }
-                approved = permission_request(message, options, dirs.copies());
+                approved = permission_request(message, options, project, dirs.copies());
                 if (approved && !confirm_permission(*approved)) {
                     approved.reset();
                 }
+                phase = approved ? SupervisorPhase::Approved : SupervisorPhase::Idle;
             } else {
                 approved.reset();
+                phase = SupervisorPhase::Idle;
             }
-            const char reply = approved ? 'y' : 'n';
+            const char reply = phase == SupervisorPhase::Approved ? 'y' : 'n';
             if (send(parent.get(), &reply, 1, MSG_NOSIGNAL) != 1) {
                 break;
             }
@@ -507,11 +524,11 @@ int supervise_permissions(hx::Options options) {
         do {
             waited = waitpid(pid, &status, 0);
         } while (waited < 0 && errno == EINTR);
-        permission_worker = 0;
+        relay.detach();
         if (waited < 0) {
             throw std::runtime_error(std::format("waitpid: {}", hx::error_text()));
         }
-        if (!restart || !approved || status != 0) {
+        if (phase != SupervisorPhase::Restarting || !approved || status != 0) {
             return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         }
         sweep_worker_copies(worker_copies);
@@ -524,6 +541,17 @@ int supervise_permissions(hx::Options options) {
 int run(const std::vector<std::string_view>& argv) {
     close_inherited_fds();
     hx::Options options = hx::parse_args(argv);
+    if (options.mode == hx::Mode::Help) {
+        std::print("{}", hx::usage());
+        return 0;
+    }
+    if (options.mode == hx::Mode::Version) {
+        std::println("hx {}", hx::kVersion);
+        return 0;
+    }
+    if (options.mode == hx::Mode::Init) {
+        return hx::init_project(options.full);
+    }
     if (options.mode == hx::Mode::Config) {
         std::optional<fs::path> project;
         if (!options.config.help) {
@@ -536,14 +564,12 @@ int run(const std::vector<std::string_view>& argv) {
         }
         return hx::run_config(options.config, project);
     }
-    if (options.mode == hx::Mode::Agent || options.mode == hx::Mode::Script) {
-        const fs::path project = project_path();
-        hx::apply_config(options, hx::load_config(project, options.write_paths), project);
-    }
+    const fs::path project = project_path();
+    hx::apply_config(options, hx::load_config(project, options.write_paths), project);
     if (options.mode == hx::Mode::Agent && !options.no_input && options.sandbox && isatty(STDIN_FILENO) != 0) {
-        return supervise_permissions(std::move(options));
+        return supervise_permissions(std::move(options), project);
     }
-    return run_worker(options);
+    return run_worker(options, project);
 }
 
 }  // namespace

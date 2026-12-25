@@ -144,8 +144,7 @@ function M.summary(rows: { any }, n: number?): any
 	table.sort(col_names)
 
 	local columns: { { name: string | number, non_empty: number, types: { string } } } = {}
-	for _, name in col_names do
-		local info = col_map[name]
+	local function append_column(name: string | number, info: { non_empty: number, types: { [string]: boolean } })
 		local kinds: { string } = {}
 		for t in info.types do
 			table.insert(kinds, t)
@@ -153,14 +152,11 @@ function M.summary(rows: { any }, n: number?): any
 		table.sort(kinds)
 		table.insert(columns, { name = name, non_empty = info.non_empty, types = kinds })
 	end
+	for _, name in col_names do
+		append_column(name, col_map[name])
+	end
 	for j = 1, max_pos do
-		local info = pos_map[j] or { non_empty = 0, types = {} }
-		local kinds: { string } = {}
-		for t in info.types do
-			table.insert(kinds, t)
-		end
-		table.sort(kinds)
-		table.insert(columns, { name = j, non_empty = info.non_empty, types = kinds })
+		append_column(j, pos_map[j] or { non_empty = 0, types = {} })
 	end
 
 	return setmetatable({

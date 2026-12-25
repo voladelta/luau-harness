@@ -75,7 +75,6 @@ class WallPolicy {
     [[nodiscard]] ConfinedRules confined_rules() const;
 
   private:
-    [[nodiscard]] std::vector<std::filesystem::path> writable_roots() const;
     [[nodiscard]] std::vector<Rule> user_rules() const;
     [[nodiscard]] std::vector<Rule> agent_rules(const std::filesystem::path& tmp) const;
 
@@ -85,6 +84,8 @@ class WallPolicy {
     bool unix_sockets_;
 };
 
+[[nodiscard]] std::vector<std::filesystem::path> writable_roots(const std::filesystem::path& project,
+                                                                const std::vector<std::string>& write_paths);
 [[nodiscard]] bool holds_home(const std::filesystem::path& project);
 [[nodiscard]] bool block_network() noexcept;
 [[nodiscard]] std::optional<std::filesystem::path> resolve_trusted(const std::filesystem::path& path,

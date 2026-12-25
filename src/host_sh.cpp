@@ -316,11 +316,11 @@ std::optional<std::string> cwd_of(lua_State* L, int idx) {
     return cwd;
 }
 
-std::vector<std::string> environment_of(lua_State* L, int idx) {
+std::optional<std::vector<std::string>> environment_of(lua_State* L, int idx) {
     lua_getfield(L, idx, "env");
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
-        return {};
+        return std::nullopt;
     }
     if (!lua_istable(L, -1)) {
         luaL_error(L, "host.sh: env is a table of names and values");
@@ -359,9 +359,6 @@ std::vector<std::string> environment_of(lua_State* L, int idx) {
         if (value) {
             entries.push_back(name + "=" + *value);
         }
-    }
-    if (entries.empty()) {
-        entries.emplace_back();
     }
     return entries;
 }
@@ -564,7 +561,7 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
     const double timeout = within_limit(deadline, option(L, 2, "timeout", 120));
     const std::optional<Wall> wall = narrower_wall(L, 2, system_rules);
     std::optional<std::string> cwd;
-    std::vector<std::string> env_entries;
+    std::optional<std::vector<std::string>> env_entries;
     std::optional<std::string_view> input_data;
     bool hangup = false;
     bool split = false;
@@ -576,7 +573,9 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
         split = flag(L, 2, "split");
         network = network_of(L, 2);
         lua_getfield(L, 2, "input");
-        if (!lua_isnil(L, -1)) {
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+        } else {
             std::size_t length = 0;
             const char* text = lua_isstring(L, -1) != 0 ? lua_tolstring(L, -1, &length) : nullptr;
             if (text == nullptr) {
@@ -596,12 +595,13 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
     reap_exited();
 
     std::vector<char*> env_ptrs;
-    for (std::string& entry : env_entries) {
-        if (!entry.empty()) {
+    if (env_entries) {
+        env_ptrs.reserve(env_entries->size() + 1);
+        for (std::string& entry : *env_entries) {
             env_ptrs.push_back(entry.data());
         }
+        env_ptrs.push_back(nullptr);
     }
-    env_ptrs.push_back(nullptr);
 
     auto [out_r, out_w] = make_pipe(L);
     auto [err_r, err_w] = split ? make_pipe(L) : std::pair<UniqueFd, UniqueFd>{};
@@ -623,7 +623,7 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
         if (cwd && chdir(cwd->c_str()) != 0) {
             quit(err_fd, "hx: cannot enter the command's cwd\n", 126);
         }
-        if (!env_entries.empty()) {
+        if (env_entries) {
             environ = env_ptrs.data();
         }
         const int in_fd = in_r.valid() ? in_r.get() : open("/dev/null", O_RDONLY);

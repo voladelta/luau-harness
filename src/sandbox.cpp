@@ -23,6 +23,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -128,6 +129,10 @@ constexpr uint32_t kAuditArch = AUDIT_ARCH_AARCH64;
 #endif
 constexpr uint32_t kX32Bit = 0x40000000U;
 constexpr uint32_t kIoUringSetup = 425;
+constexpr auto kArch = static_cast<uint32_t>(offsetof(seccomp_data, arch));
+constexpr auto kNumber = static_cast<uint32_t>(offsetof(seccomp_data, nr));
+constexpr auto kFirstArg = static_cast<uint32_t>(offsetof(seccomp_data, args));
+constexpr auto kSecondArg = kFirstArg + static_cast<uint32_t>(sizeof(uint64_t));
 
 constexpr sock_filter stmt(uint32_t code, uint32_t k) {
     return {.code = static_cast<uint16_t>(code), .jt = 0, .jf = 0, .k = k};
@@ -136,11 +141,18 @@ constexpr sock_filter jump(uint32_t code, uint32_t k, uint8_t if_true, uint8_t i
     return {.code = static_cast<uint16_t>(code), .jt = if_true, .jf = if_false, .k = k};
 }
 
+bool install_seccomp(std::span<sock_filter> program, bool no_new_privs, bool tsync) noexcept {
+    if (no_new_privs && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return false;
+    }
+    const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()), .filter = program.data()};
+    if (tsync) {
+        return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &fprog) == 0;
+    }
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) == 0;
+}
+
 bool filter_unix_sockets() {
-    constexpr auto kArch = static_cast<uint32_t>(offsetof(seccomp_data, arch));
-    constexpr auto kNumber = static_cast<uint32_t>(offsetof(seccomp_data, nr));
-    constexpr auto kFirstArg = static_cast<uint32_t>(offsetof(seccomp_data, args));
-    constexpr auto kSecondArg = kFirstArg + static_cast<uint32_t>(sizeof(uint64_t));
     constexpr uint32_t kTypeMask = 0xf;
     std::array<sock_filter, 18> program{
         stmt(BPF_LD | BPF_W | BPF_ABS, kArch),
@@ -162,16 +174,13 @@ bool filter_unix_sockets() {
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
     };
-    const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()), .filter = program.data()};
-    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) != 0) {
+    if (!install_seccomp(program, false, false)) {
         fail("PR_SET_SECCOMP");
     }
     return true;
 }
 
 bool ignore_affinity_changes() {
-    constexpr auto kArch = static_cast<uint32_t>(offsetof(seccomp_data, arch));
-    constexpr auto kNumber = static_cast<uint32_t>(offsetof(seccomp_data, nr));
     std::array<sock_filter, 8> program{
         stmt(BPF_LD | BPF_W | BPF_ABS, kArch),
         jump(BPF_JMP | BPF_JEQ | BPF_K, kAuditArch, 0, 5),
@@ -182,20 +191,13 @@ bool ignore_affinity_changes() {
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO),
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
     };
-    const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()), .filter = program.data()};
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-        fail("PR_SET_NO_NEW_PRIVS");
-    }
-    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &fprog) != 0) {
+    if (!install_seccomp(program, true, true)) {
         fail("seccomp");
     }
     return true;
 }
 
 bool block_network_impl() noexcept {
-    constexpr auto kArch = static_cast<uint32_t>(offsetof(seccomp_data, arch));
-    constexpr auto kNumber = static_cast<uint32_t>(offsetof(seccomp_data, nr));
-    constexpr auto kFirstArg = static_cast<uint32_t>(offsetof(seccomp_data, args));
     std::array<sock_filter, 14> program{
         stmt(BPF_LD | BPF_W | BPF_ABS, kArch),
         jump(BPF_JMP | BPF_JEQ | BPF_K, kAuditArch, 0, 10),
@@ -212,8 +214,7 @@ bool block_network_impl() noexcept {
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
     };
-    const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()), .filter = program.data()};
-    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) == 0;
+    return install_seccomp(program, true, false);
 }
 
 #else
@@ -489,16 +490,9 @@ std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<
     return resolved;
 }
 
-WallPolicy::WallPolicy(fs::path project, std::vector<std::string> read_paths, std::vector<std::string> write_paths,
-                       bool unix_sockets)
-    : project_(std::move(project)),
-      read_paths_(std::move(read_paths)),
-      write_paths_(std::move(write_paths)),
-      unix_sockets_(unix_sockets) {}
-
-std::vector<fs::path> WallPolicy::writable_roots() const {
-    std::vector<fs::path> roots{project_};
-    for (const std::string& path : write_paths_) {
+std::vector<fs::path> writable_roots(const fs::path& project, const std::vector<std::string>& write_paths) {
+    std::vector<fs::path> roots{project};
+    for (const std::string& path : write_paths) {
         std::error_code ec;
         if (fs::path whole = fs::canonical(path, ec); !ec) {
             roots.push_back(std::move(whole));
@@ -506,6 +500,13 @@ std::vector<fs::path> WallPolicy::writable_roots() const {
     }
     return roots;
 }
+
+WallPolicy::WallPolicy(fs::path project, std::vector<std::string> read_paths, std::vector<std::string> write_paths,
+                       bool unix_sockets)
+    : project_(std::move(project)),
+      read_paths_(std::move(read_paths)),
+      write_paths_(std::move(write_paths)),
+      unix_sockets_(unix_sockets) {}
 
 void WallPolicy::check() const {
     if (project_ == "/" || holds_home(project_)) {
@@ -557,14 +558,9 @@ std::vector<Rule> WallPolicy::system_rules() const {
     if (home.starts_with('/')) {
         rules.push_back({.path = home + "/.gitconfig", .access = Access::Read, .required = false});
     }
-    std::string config = env_or("XDG_CONFIG_HOME", "");
-    if (!config.starts_with('/') && home.starts_with('/')) {
-        config = home + "/.config";
-    }
-    if (config.starts_with('/')) {
+    if (const std::optional<fs::path> config = xdg_dir("XDG_CONFIG_HOME", ".config")) {
         for (const char* name : {"config", "ignore", "attributes"}) {
-            rules.push_back(
-                {.path = std::format("{}/git/{}", config, name), .access = Access::Read, .required = false});
+            rules.push_back({.path = (*config / "git" / name).string(), .access = Access::Read, .required = false});
         }
     }
     for (const char* name : {
@@ -582,14 +578,14 @@ std::vector<Rule> WallPolicy::system_rules() const {
             rules.push_back({.path = std::move(path), .access = Access::Read, .required = false});
         }
     }
-    const std::vector<fs::path> writable = writable_roots();
+    const std::vector<fs::path> writable = writable_roots(project_, write_paths_);
     std::vector<Rule> settled;
+    settled.reserve(rules.size() + 1);
     const auto resolver = resolve_trusted("/etc/resolv.conf", writable);
     std::error_code ec;
     if (resolver && *resolver == "/mnt/wsl/resolv.conf" && fs::is_regular_file(*resolver, ec)) {
         settled.push_back({.path = resolver->string(), .access = Access::Read, .required = false});
     }
-    settled.reserve(rules.size());
     for (Rule& rule : rules) {
         const std::optional<fs::path> whole = resolve_trusted(rule.path, writable);
         if (whole && !within(*whole, writable)) {

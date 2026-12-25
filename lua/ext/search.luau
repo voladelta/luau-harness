@@ -19,6 +19,7 @@ type Options = {
 }
 
 local check = ext("_check")
+local detected_ripgrep: boolean? = nil
 
 local function prefix_of(dir: string?): string
 	if not dir or dir == "" then
@@ -337,7 +338,10 @@ function M.grep(pattern: string, options: Options?): { Match }
 	note(label)
 	local ripgrep = M.ripgrep
 	if ripgrep == nil then
-		ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0
+		if detected_ripgrep == nil then
+			detected_ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0
+		end
+		ripgrep = detected_ripgrep
 	end
 	local matches = if ripgrep then with_ripgrep(pattern, chosen, limit) else with_grep(pattern, chosen, limit)
 	return setmetatable(matches, shown) :: any

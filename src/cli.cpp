@@ -174,57 +174,22 @@ constexpr Service kServices[] = {
 
 constexpr std::string_view kEfforts[] = {"low", "medium", "high", "xhigh"};
 
-constexpr std::string_view kOptionNames[] = {
-    "--model",
-    "--effort",
-    "--ro",
-    "--rw",
-    "--keep-env",
-    "--unix-sockets",
-    "--no-sandbox",
-    "--sandbox",
-    "--quiet",
-    "--no-quiet",
-    "--no-input",
-    "--input",
-    "--init",
-    "--full",
-    "--run",
-    "--help",
-    "--version",
-    "--workflow",
-    "--no-workflow",
-    "--built-in-loop",
-    "--no-built-in-loop",
-    "--no-unix-sockets",
-    "--resume",
-    "--endpoint",
+constexpr std::string_view kSharedOptionNames[] = {
+    "--model",         "--effort",           "--ro",         "--rw",       "--keep-env",
+    "--unix-sockets",  "--no-unix-sockets",  "--no-sandbox", "--sandbox",  "--quiet",
+    "--no-quiet",      "--no-input",         "--input",      "--workflow", "--no-workflow",
+    "--built-in-loop", "--no-built-in-loop", "--endpoint",   "--help",
 };
 
-constexpr std::string_view kConfigOptionNames[] = {
+constexpr std::string_view kRunOnlyOptionNames[] = {
+    "--init", "--full", "--run", "--version", "--resume",
+};
+
+constexpr std::string_view kConfigOnlyOptionNames[] = {
     "--global",
     "--local",
     "--unset",
     "--reset",
-    "--help",
-    "--model",
-    "--effort",
-    "--ro",
-    "--rw",
-    "--keep-env",
-    "--unix-sockets",
-    "--no-unix-sockets",
-    "--no-sandbox",
-    "--sandbox",
-    "--quiet",
-    "--no-quiet",
-    "--no-input",
-    "--input",
-    "--workflow",
-    "--no-workflow",
-    "--built-in-loop",
-    "--no-built-in-loop",
-    "--endpoint",
 };
 
 std::size_t distance(std::string_view a, std::string_view b) {
@@ -242,16 +207,20 @@ std::size_t distance(std::string_view a, std::string_view b) {
     return row[b.size()];
 }
 
-UsageError unknown_option_from(std::string_view arg, std::span<const std::string_view> names,
+UsageError unknown_option_from(std::string_view arg, std::span<const std::string_view> extra,
                                std::string_view help_hint) {
     std::string_view best;
     std::size_t best_distance = 3;
-    for (const std::string_view name : names) {
-        if (const std::size_t d = distance(arg, name); d < best_distance) {
-            best = name;
-            best_distance = d;
+    const auto consider = [&](std::span<const std::string_view> names) {
+        for (const std::string_view name : names) {
+            if (const std::size_t d = distance(arg, name); d < best_distance) {
+                best = name;
+                best_distance = d;
+            }
         }
-    }
+    };
+    consider(kSharedOptionNames);
+    consider(extra);
     std::string message = std::format("unknown option {}", arg);
     if (!best.empty()) {
         message += std::format("; did you mean {}?", best);
@@ -262,11 +231,12 @@ UsageError unknown_option_from(std::string_view arg, std::span<const std::string
 
 UsageError unknown_option(std::string_view arg) {
     return unknown_option_from(
-        arg, kOptionNames, "\nRun 'hx --help' for the options. To give a task that starts with -, put -- before it.");
+        arg, kRunOnlyOptionNames,
+        "\nRun 'hx --help' for the options. To give a task that starts with -, put -- before it.");
 }
 
 UsageError unknown_config_option(std::string_view arg) {
-    return unknown_option_from(arg, kConfigOptionNames, "\nRun 'hx config --help' for the config options.");
+    return unknown_option_from(arg, kConfigOnlyOptionNames, "\nRun 'hx config --help' for the config options.");
 }
 
 class OptionWord {
@@ -489,6 +459,78 @@ std::vector<std::string> trusted_saved_grants(std::string_view flag, const std::
     return resolved;
 }
 
+bool parse_shared_option(OptionWord& option, ConfigLayer& layer, bool validate_effort) {
+    const std::string_view arg = option.name();
+    if (arg == "--model") {
+        layer.model = option.value("NAME");
+    } else if (arg == "--effort") {
+        std::string level = option.value("LEVEL");
+        if (validate_effort) {
+            check_effort(level);
+        }
+        layer.effort = std::move(level);
+    } else if (arg == "-y" || arg == "--no-sandbox") {
+        option.flag();
+        layer.no_sandbox = true;
+    } else if (arg == "--sandbox") {
+        option.flag();
+        layer.no_sandbox = false;
+    } else if (arg == "-q" || arg == "--quiet") {
+        option.flag();
+        layer.quiet = true;
+    } else if (arg == "--no-quiet") {
+        option.flag();
+        layer.quiet = false;
+    } else if (arg == "--no-input") {
+        option.flag();
+        layer.no_input = true;
+    } else if (arg == "--input") {
+        option.flag();
+        layer.no_input = false;
+    } else if (arg == "--workflow") {
+        layer.workflow = option.value("NAME");
+    } else if (arg == "--no-workflow") {
+        option.flag();
+        layer.workflow = "";
+    } else if (arg == "--built-in-loop") {
+        option.flag();
+        layer.built_in_loop = true;
+    } else if (arg == "--no-built-in-loop") {
+        option.flag();
+        layer.built_in_loop = false;
+    } else if (arg == "--unix-sockets") {
+        option.flag();
+        layer.unix_sockets = true;
+    } else if (arg == "--no-unix-sockets") {
+        option.flag();
+        layer.unix_sockets = false;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+void apply_layer_scalars(Options& options, const ConfigLayer& cli_set, const ConfigLayer& local,
+                         const ConfigLayer& global, bool agent_only) {
+    const auto pick = [&](auto field) {
+        return (cli_set.*field).or_else([&] { return local.*field; }).or_else([&] { return global.*field; });
+    };
+    if (auto model = pick(&ConfigLayer::model)) {
+        options.model = std::move(model);
+    }
+    if (auto effort = pick(&ConfigLayer::effort)) {
+        options.effort = std::move(*effort);
+    }
+    options.sandbox = !pick(&ConfigLayer::no_sandbox).value_or(false);
+    options.quiet = pick(&ConfigLayer::quiet).value_or(false);
+    options.no_input = pick(&ConfigLayer::no_input).value_or(false);
+    options.unix_sockets = pick(&ConfigLayer::unix_sockets).value_or(false);
+    if (!agent_only || options.mode == Mode::Agent) {
+        options.workflow = pick(&ConfigLayer::workflow);
+        options.built_in_loop = pick(&ConfigLayer::built_in_loop).value_or(false);
+    }
+}
+
 Options parse_config_args(const std::vector<std::string_view>& argv) {
     Options options;
     options.mode = Mode::Config;
@@ -522,47 +564,7 @@ Options parse_config_args(const std::vector<std::string_view>& argv) {
             action.reset = true;
         } else if (arg == "--unset") {
             action.unset.push_back(canonical_config_key(option.value("KEY")));
-        } else if (arg == "--model") {
-            action.set.model = option.value("NAME");
-        } else if (arg == "--effort") {
-            std::string level = option.value("LEVEL");
-            check_effort(level);
-            action.set.effort = std::move(level);
-        } else if (arg == "-y" || arg == "--no-sandbox") {
-            option.flag();
-            action.set.no_sandbox = true;
-        } else if (arg == "--sandbox") {
-            option.flag();
-            action.set.no_sandbox = false;
-        } else if (arg == "-q" || arg == "--quiet") {
-            option.flag();
-            action.set.quiet = true;
-        } else if (arg == "--no-quiet") {
-            option.flag();
-            action.set.quiet = false;
-        } else if (arg == "--no-input") {
-            option.flag();
-            action.set.no_input = true;
-        } else if (arg == "--input") {
-            option.flag();
-            action.set.no_input = false;
-        } else if (arg == "--workflow") {
-            action.set.workflow = option.value("NAME");
-        } else if (arg == "--no-workflow") {
-            option.flag();
-            action.set.workflow = "";
-        } else if (arg == "--built-in-loop") {
-            option.flag();
-            action.set.built_in_loop = true;
-        } else if (arg == "--no-built-in-loop") {
-            option.flag();
-            action.set.built_in_loop = false;
-        } else if (arg == "--unix-sockets") {
-            option.flag();
-            action.set.unix_sockets = true;
-        } else if (arg == "--no-unix-sockets") {
-            option.flag();
-            action.set.unix_sockets = false;
+        } else if (parse_shared_option(option, action.set, true)) {
         } else if (arg == "--ro") {
             if (!action.set.read_paths) {
                 action.set.read_paths.emplace();
@@ -654,63 +656,11 @@ Options parse_args(const std::vector<std::string_view>& argv) {
             options.write_paths.push_back(option.value("PATH"));
         } else if (arg == "--keep-env") {
             options.keep_env.push_back(option.value("NAME"));
-        } else if (arg == "--model") {
-            options.model = option.value("NAME");
-            options.cli_set.model = options.model;
-        } else if (arg == "--effort") {
-            options.effort = option.value("LEVEL");
-            options.cli_set.effort = options.effort;
         } else if (arg == "--endpoint") {
             options.endpoints.push_back(named_endpoint(option.value("NAME=URL"), options.endpoints));
         } else if (arg == "--resume") {
             options.resume = option.value("LOG");
-        } else if (arg == "--workflow") {
-            options.workflow = option.value("NAME");
-            options.cli_set.workflow = options.workflow;
-        } else if (arg == "--no-workflow") {
-            option.flag();
-            options.workflow = "";
-            options.cli_set.workflow = "";
-        } else if (arg == "--built-in-loop") {
-            option.flag();
-            options.built_in_loop = true;
-            options.cli_set.built_in_loop = true;
-        } else if (arg == "--no-built-in-loop") {
-            option.flag();
-            options.built_in_loop = false;
-            options.cli_set.built_in_loop = false;
-        } else if (arg == "--unix-sockets") {
-            option.flag();
-            options.unix_sockets = true;
-            options.cli_set.unix_sockets = true;
-        } else if (arg == "--no-unix-sockets") {
-            option.flag();
-            options.unix_sockets = false;
-            options.cli_set.unix_sockets = false;
-        } else if (arg == "-y" || arg == "--no-sandbox") {
-            option.flag();
-            options.sandbox = false;
-            options.cli_set.no_sandbox = true;
-        } else if (arg == "--sandbox") {
-            option.flag();
-            options.sandbox = true;
-            options.cli_set.no_sandbox = false;
-        } else if (arg == "-q" || arg == "--quiet") {
-            option.flag();
-            options.quiet = true;
-            options.cli_set.quiet = true;
-        } else if (arg == "--no-quiet") {
-            option.flag();
-            options.quiet = false;
-            options.cli_set.quiet = false;
-        } else if (arg == "--no-input") {
-            option.flag();
-            options.no_input = true;
-            options.cli_set.no_input = true;
-        } else if (arg == "--input") {
-            option.flag();
-            options.no_input = false;
-            options.cli_set.no_input = false;
+        } else if (parse_shared_option(option, options.cli_set, false)) {
         } else if (arg == "-h" || arg == "--help") {
             options.mode = Mode::Help;
             return options;
@@ -739,6 +689,8 @@ Options parse_args(const std::vector<std::string_view>& argv) {
         }
     }
     options.args.assign(argv.begin() + static_cast<std::ptrdiff_t>(i), argv.end());
+    const ConfigLayer empty_layer;
+    apply_layer_scalars(options, options.cli_set, empty_layer, empty_layer, false);
     check_combinations(options);
     return options;
 }
@@ -751,24 +703,7 @@ void apply_config(Options& options, const ConfigStore& store, const fs::path& pr
     const ConfigLayer empty_layer;
     const ConfigLayer& local = store.local ? *store.local : empty_layer;
     const ConfigLayer& global = store.global;
-    const auto pick = [&](auto field) {
-        return (options.cli_set.*field).or_else([&] { return local.*field; }).or_else([&] { return global.*field; });
-    };
-
-    if (auto model = pick(&ConfigLayer::model)) {
-        options.model = std::move(model);
-    }
-    if (auto effort = pick(&ConfigLayer::effort)) {
-        options.effort = std::move(*effort);
-    }
-    options.sandbox = !pick(&ConfigLayer::no_sandbox).value_or(false);
-    options.quiet = pick(&ConfigLayer::quiet).value_or(false);
-    options.no_input = pick(&ConfigLayer::no_input).value_or(false);
-    options.unix_sockets = pick(&ConfigLayer::unix_sockets).value_or(false);
-    if (options.mode == Mode::Agent) {
-        options.workflow = pick(&ConfigLayer::workflow);
-        options.built_in_loop = pick(&ConfigLayer::built_in_loop).value_or(false);
-    }
+    apply_layer_scalars(options, options.cli_set, local, global, true);
 
     const auto merge_list = [&](const std::optional<std::vector<std::string>>& global_list,
                                 const std::optional<std::vector<std::string>>& local_list,
@@ -784,13 +719,7 @@ void apply_config(Options& options, const ConfigStore& store, const fs::path& pr
         cli_list = std::move(merged);
     };
 
-    std::vector<fs::path> writable{project};
-    for (const std::string& path : options.write_paths) {
-        std::error_code ec;
-        if (fs::path whole = fs::canonical(path, ec); !ec) {
-            writable.push_back(std::move(whole));
-        }
-    }
+    std::vector<fs::path> writable = writable_roots(project, options.write_paths);
     const auto trust_write_paths = [&](const auto& paths) {
         auto grants = trusted_saved_grants("--rw", paths, writable);
         writable.append_range(grants);

@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -84,21 +85,48 @@ struct ConfigFile {
     std::map<std::string, ConfigLayer, std::less<>> projects;
 };
 
-std::string expect_string(const yyjson_val* value, std::string_view key, const fs::path& path) {
+template <typename T>
+struct Field {
+    const char* name;
+    std::optional<T> ConfigLayer::* member;
+};
+
+constexpr std::tuple kConfigFields{
+    Field<std::string>{"model", &ConfigLayer::model},
+    Field<std::string>{"effort", &ConfigLayer::effort},
+    Field<bool>{"no-sandbox", &ConfigLayer::no_sandbox},
+    Field<bool>{"quiet", &ConfigLayer::quiet},
+    Field<bool>{"no-input", &ConfigLayer::no_input},
+    Field<std::string>{"workflow", &ConfigLayer::workflow},
+    Field<bool>{"built-in-loop", &ConfigLayer::built_in_loop},
+    Field<bool>{"unix-sockets", &ConfigLayer::unix_sockets},
+    Field<std::vector<std::string>>{"ro", &ConfigLayer::read_paths},
+    Field<std::vector<std::string>>{"rw", &ConfigLayer::write_paths},
+    Field<std::vector<std::string>>{"keep-env", &ConfigLayer::keep_env},
+    Field<std::vector<std::string>>{"endpoint", &ConfigLayer::endpoints},
+};
+
+template <typename Fn>
+constexpr void for_each_field(Fn&& fn) {
+    std::apply([&](const auto&... field) { (fn(field), ...); }, kConfigFields);
+}
+
+void read_field(std::optional<std::string>& dest, const yyjson_val* value, std::string_view key, const fs::path& path) {
     if (!yyjson_is_str(value)) {
         throw UsageError(std::format("{}: {:?} must be a string", path.string(), key));
     }
-    return {yyjson_get_str(value), yyjson_get_len(value)};
+    dest.emplace(yyjson_get_str(value), yyjson_get_len(value));
 }
 
-bool expect_bool(const yyjson_val* value, std::string_view key, const fs::path& path) {
+void read_field(std::optional<bool>& dest, const yyjson_val* value, std::string_view key, const fs::path& path) {
     if (!yyjson_is_bool(value)) {
         throw UsageError(std::format("{}: {:?} must be a boolean", path.string(), key));
     }
-    return yyjson_get_bool(value);
+    dest = yyjson_get_bool(value);
 }
 
-std::vector<std::string> expect_string_list(const yyjson_val* value, std::string_view key, const fs::path& path) {
+void read_field(std::optional<std::vector<std::string>>& dest, const yyjson_val* value, std::string_view key,
+                const fs::path& path) {
     if (!yyjson_is_arr(value)) {
         throw UsageError(std::format("{}: {:?} must be an array of strings", path.string(), key));
     }
@@ -113,35 +141,18 @@ std::vector<std::string> expect_string_list(const yyjson_val* value, std::string
         }
         list.emplace_back(yyjson_get_str(item), yyjson_get_len(item));
     }
-    return list;
+    dest = std::move(list);
 }
 
 void parse_layer_field(ConfigLayer& layer, std::string_view key, const yyjson_val* value, const fs::path& path) {
-    if (key == "model") {
-        layer.model = expect_string(value, key, path);
-    } else if (key == "effort") {
-        layer.effort = expect_string(value, key, path);
-    } else if (key == "no-sandbox") {
-        layer.no_sandbox = expect_bool(value, key, path);
-    } else if (key == "quiet") {
-        layer.quiet = expect_bool(value, key, path);
-    } else if (key == "no-input") {
-        layer.no_input = expect_bool(value, key, path);
-    } else if (key == "workflow") {
-        layer.workflow = expect_string(value, key, path);
-    } else if (key == "built-in-loop") {
-        layer.built_in_loop = expect_bool(value, key, path);
-    } else if (key == "unix-sockets") {
-        layer.unix_sockets = expect_bool(value, key, path);
-    } else if (key == "ro") {
-        layer.read_paths = expect_string_list(value, key, path);
-    } else if (key == "rw") {
-        layer.write_paths = expect_string_list(value, key, path);
-    } else if (key == "keep-env") {
-        layer.keep_env = expect_string_list(value, key, path);
-    } else if (key == "endpoint") {
-        layer.endpoints = expect_string_list(value, key, path);
-    } else {
+    bool matched = false;
+    for_each_field([&](const auto& field) {
+        if (key == field.name) {
+            read_field(layer.*field.member, value, key, path);
+            matched = true;
+        }
+    });
+    if (!matched) {
         throw UsageError(std::format("{}: unknown config key {:?}", path.string(), key));
     }
 }
@@ -206,8 +217,21 @@ ConfigFile read_config_file(const fs::path& path, bool ignore_denied = false) {
     return file;
 }
 
-void write_string_list(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* key,
-                       const std::optional<std::vector<std::string>>& list) {
+void write_field(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* key,
+                 const std::optional<std::string>& value) {
+    if (value) {
+        yyjson_mut_obj_add_strncpy(doc, object, key, value->data(), value->size());
+    }
+}
+
+void write_field(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* key, const std::optional<bool>& value) {
+    if (value) {
+        yyjson_mut_obj_add_bool(doc, object, key, *value);
+    }
+}
+
+void write_field(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* key,
+                 const std::optional<std::vector<std::string>>& list) {
     if (!list) {
         return;
     }
@@ -219,34 +243,7 @@ void write_string_list(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* 
 }
 
 void populate_layer(yyjson_mut_doc* doc, yyjson_mut_val* object, const ConfigLayer& layer) {
-    if (layer.model) {
-        yyjson_mut_obj_add_strncpy(doc, object, "model", layer.model->data(), layer.model->size());
-    }
-    if (layer.effort) {
-        yyjson_mut_obj_add_strncpy(doc, object, "effort", layer.effort->data(), layer.effort->size());
-    }
-    if (layer.no_sandbox) {
-        yyjson_mut_obj_add_bool(doc, object, "no-sandbox", *layer.no_sandbox);
-    }
-    if (layer.quiet) {
-        yyjson_mut_obj_add_bool(doc, object, "quiet", *layer.quiet);
-    }
-    if (layer.no_input) {
-        yyjson_mut_obj_add_bool(doc, object, "no-input", *layer.no_input);
-    }
-    if (layer.workflow) {
-        yyjson_mut_obj_add_strncpy(doc, object, "workflow", layer.workflow->data(), layer.workflow->size());
-    }
-    if (layer.built_in_loop) {
-        yyjson_mut_obj_add_bool(doc, object, "built-in-loop", *layer.built_in_loop);
-    }
-    if (layer.unix_sockets) {
-        yyjson_mut_obj_add_bool(doc, object, "unix-sockets", *layer.unix_sockets);
-    }
-    write_string_list(doc, object, "ro", layer.read_paths);
-    write_string_list(doc, object, "rw", layer.write_paths);
-    write_string_list(doc, object, "keep-env", layer.keep_env);
-    write_string_list(doc, object, "endpoint", layer.endpoints);
+    for_each_field([&](const auto& field) { write_field(doc, object, field.name, layer.*field.member); });
 }
 
 void write_config_file(const fs::path& path, const ConfigFile& file) {
@@ -305,69 +302,44 @@ void write_config_file(const fs::path& path, const ConfigFile& file) {
 }
 
 void unset_key(ConfigLayer& layer, std::string_view key) {
-    if (key == "model") {
-        layer.model.reset();
-    } else if (key == "effort") {
-        layer.effort.reset();
-    } else if (key == "no-sandbox") {
-        layer.no_sandbox.reset();
-    } else if (key == "quiet") {
-        layer.quiet.reset();
-    } else if (key == "no-input") {
-        layer.no_input.reset();
-    } else if (key == "workflow") {
-        layer.workflow.reset();
-    } else if (key == "built-in-loop") {
-        layer.built_in_loop.reset();
-    } else if (key == "unix-sockets") {
-        layer.unix_sockets.reset();
-    } else if (key == "ro") {
-        layer.read_paths.reset();
-    } else if (key == "rw") {
-        layer.write_paths.reset();
-    } else if (key == "keep-env") {
-        layer.keep_env.reset();
-    } else if (key == "endpoint") {
-        layer.endpoints.reset();
-    }
+    for_each_field([&](const auto& field) {
+        if (key == field.name) {
+            (layer.*field.member).reset();
+        }
+    });
 }
 
 void merge_layer(ConfigLayer& target, const ConfigLayer& update) {
-    if (update.model) {
-        target.model = update.model;
+    for_each_field([&](const auto& field) {
+        if (update.*field.member) {
+            target.*field.member = update.*field.member;
+        }
+    });
+}
+
+void apply_action(ConfigLayer& target, const ConfigAction& action) {
+    if (action.reset) {
+        target = ConfigLayer{};
     }
-    if (update.effort) {
-        target.effort = update.effort;
+    for (const std::string& key : action.unset) {
+        unset_key(target, key);
     }
-    if (update.no_sandbox) {
-        target.no_sandbox = update.no_sandbox;
+    merge_layer(target, action.set);
+}
+
+template <typename T>
+void print_field(const char* name, const std::optional<T>& value) {
+    if (value) {
+        std::println("  {} = {}", name, *value);
     }
-    if (update.quiet) {
-        target.quiet = update.quiet;
+}
+
+void print_field(const char* name, const std::optional<std::vector<std::string>>& list) {
+    if (!list) {
+        return;
     }
-    if (update.no_input) {
-        target.no_input = update.no_input;
-    }
-    if (update.workflow) {
-        target.workflow = update.workflow;
-    }
-    if (update.built_in_loop) {
-        target.built_in_loop = update.built_in_loop;
-    }
-    if (update.unix_sockets) {
-        target.unix_sockets = update.unix_sockets;
-    }
-    if (update.read_paths) {
-        target.read_paths = update.read_paths;
-    }
-    if (update.write_paths) {
-        target.write_paths = update.write_paths;
-    }
-    if (update.keep_env) {
-        target.keep_env = update.keep_env;
-    }
-    if (update.endpoints) {
-        target.endpoints = update.endpoints;
+    for (const std::string& item : *list) {
+        std::println("  {} = {}", name, item);
     }
 }
 
@@ -376,58 +348,13 @@ void print_layer(const ConfigLayer& layer) {
         std::println("  (none)");
         return;
     }
-    if (layer.model) {
-        std::println("  model = {}", *layer.model);
-    }
-    if (layer.effort) {
-        std::println("  effort = {}", *layer.effort);
-    }
-    if (layer.no_sandbox) {
-        std::println("  no-sandbox = {}", *layer.no_sandbox);
-    }
-    if (layer.quiet) {
-        std::println("  quiet = {}", *layer.quiet);
-    }
-    if (layer.no_input) {
-        std::println("  no-input = {}", *layer.no_input);
-    }
-    if (layer.workflow) {
-        std::println("  workflow = {}", *layer.workflow);
-    }
-    if (layer.built_in_loop) {
-        std::println("  built-in-loop = {}", *layer.built_in_loop);
-    }
-    if (layer.unix_sockets) {
-        std::println("  unix-sockets = {}", *layer.unix_sockets);
-    }
-    if (layer.read_paths) {
-        for (const std::string& p : *layer.read_paths) {
-            std::println("  ro = {}", p);
-        }
-    }
-    if (layer.write_paths) {
-        for (const std::string& p : *layer.write_paths) {
-            std::println("  rw = {}", p);
-        }
-    }
-    if (layer.keep_env) {
-        for (const std::string& name : *layer.keep_env) {
-            std::println("  keep-env = {}", name);
-        }
-    }
-    if (layer.endpoints) {
-        for (const std::string& ep : *layer.endpoints) {
-            std::println("  endpoint = {}", ep);
-        }
-    }
+    for_each_field([&](const auto& field) { print_field(field.name, layer.*field.member); });
 }
 
 }  // namespace
 
 bool is_empty(const ConfigLayer& layer) noexcept {
-    return !layer.model && !layer.effort && !layer.no_sandbox && !layer.quiet && !layer.no_input && !layer.workflow &&
-           !layer.built_in_loop && !layer.unix_sockets && !layer.read_paths && !layer.write_paths && !layer.keep_env &&
-           !layer.endpoints;
+    return std::apply([&](const auto&... field) { return (!(layer.*field.member) && ...); }, kConfigFields);
 }
 
 std::string_view config_usage() noexcept {
@@ -435,15 +362,10 @@ std::string_view config_usage() noexcept {
 }
 
 std::optional<fs::path> config_file_path() {
-    std::string dir = env_or("XDG_CONFIG_HOME");
-    if (!dir.starts_with('/')) {
-        const std::string home = env_or("HOME");
-        if (!home.starts_with('/')) {
-            return std::nullopt;
-        }
-        dir = home + "/.config";
+    if (const std::optional<fs::path> dir = xdg_dir("XDG_CONFIG_HOME", ".config")) {
+        return *dir / "hx" / "config.json";
     }
-    return fs::path(dir) / "hx" / "config.json";
+    return std::nullopt;
 }
 
 ConfigStore load_config(const fs::path& project, const std::vector<std::string>& cli_write_paths) {
@@ -452,13 +374,7 @@ ConfigStore load_config(const fs::path& project, const std::vector<std::string>&
     if (!store.path) {
         return store;
     }
-    std::vector<fs::path> writable{project};
-    for (const std::string& path : cli_write_paths) {
-        std::error_code ec;
-        if (fs::path whole = fs::canonical(path, ec); !ec) {
-            writable.push_back(std::move(whole));
-        }
-    }
+    const std::vector<fs::path> writable = writable_roots(project, cli_write_paths);
     const std::optional<fs::path> trusted = resolve_trusted(*store.path, writable);
     if (!trusted || std::ranges::any_of(writable, [&](const fs::path& root) { return beneath(*trusted, root); })) {
         store.path.reset();
@@ -488,16 +404,21 @@ std::string canonical_config_key(std::string_view key) {
     if (key == "input") {
         return "no-input";
     }
-    constexpr std::string_view keys[] = {"model",    "effort",   "no-sandbox",    "quiet",
-                                         "no-input", "workflow", "built-in-loop", "unix-sockets",
-                                         "ro",       "rw",       "keep-env",      "endpoint"};
-    if (std::ranges::contains(keys, key)) {
+    bool valid = false;
+    std::string known;
+    for_each_field([&](const auto& field) {
+        if (key == field.name) {
+            valid = true;
+        }
+        if (!known.empty()) {
+            known += ", ";
+        }
+        known += field.name;
+    });
+    if (valid) {
         return std::string(key);
     }
-    throw UsageError(
-        std::format("--unset {}: unknown config key (valid keys: model, effort, no-sandbox, quiet, no-input, workflow, "
-                    "built-in-loop, unix-sockets, ro, rw, keep-env, endpoint)",
-                    key));
+    throw UsageError(std::format("--unset {}: unknown config key (valid keys: {})", key, known));
 }
 
 int run_config(const ConfigAction& action, const std::optional<fs::path>& project) {
@@ -530,23 +451,13 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
             const std::string proj = project ? project->string() : "";
             std::println("local ({}):", proj);
             const auto found = file.projects.find(proj);
-            if (found != file.projects.end()) {
-                print_layer(found->second);
-            } else {
-                print_layer(ConfigLayer{});
-            }
+            print_layer(found != file.projects.end() ? found->second : ConfigLayer{});
         }
         return 0;
     }
 
     if (action.scope == ConfigScope::Global) {
-        if (action.reset) {
-            file.global = ConfigLayer{};
-        }
-        for (const std::string& key : action.unset) {
-            unset_key(file.global, key);
-        }
-        merge_layer(file.global, action.set);
+        apply_action(file.global, action);
         write_config_file(*path, file);
         std::println("saved global config ({}):", path->string());
         print_layer(file.global);
@@ -558,13 +469,7 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
     }
     const std::string proj = project->string();
     ConfigLayer& local = file.projects[proj];
-    if (action.reset) {
-        local = ConfigLayer{};
-    }
-    for (const std::string& key : action.unset) {
-        unset_key(local, key);
-    }
-    merge_layer(local, action.set);
+    apply_action(local, action);
     const ConfigLayer saved = local;
     if (is_empty(local)) {
         file.projects.erase(proj);

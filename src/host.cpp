@@ -638,6 +638,25 @@ int Host::l_write(lua_State* L) {
 
 namespace {
 
+class TempDirGuard {
+  public:
+    TempDirGuard() noexcept = default;
+    explicit TempDirGuard(std::string path) noexcept : path_(std::move(path)) {}
+    TempDirGuard(const TempDirGuard&) = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+    ~TempDirGuard() {
+        if (!path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path_, ec);
+        }
+    }
+
+    void release() noexcept { path_.clear(); }
+
+  private:
+    std::string path_;
+};
+
 std::expected<std::string, std::string> denial_target(const std::vector<Rule>& grants, std::string_view path,
                                                       Access access) {
     namespace fs = std::filesystem;
@@ -665,14 +684,15 @@ std::expected<std::string, std::string> denial_target(const std::vector<Rule>& g
 
 bool Host::file_denied(lua_State* L, std::string_view path, Access access, int error) {
     Host& host = of(L);
-    if (!host.watch_denials_ || host.is_child_ || !host.file_denial_.empty() || (error != EACCES && error != EPERM)) {
+    if (host.watch_state_ != WatchState::Watching || host.is_child_ || (error != EACCES && error != EPERM)) {
         return false;
     }
     const auto target = denial_target(host.config_.file_grants, path, access);
     if (!target) {
         return false;
     }
-    host.file_denial_ = (access == Access::Write ? "w" : "r") + *target;
+    host.pending_permission_ = PendingPermission{.access = access, .path = *target};
+    host.watch_state_ = WatchState::Captured;
     return true;
 }
 
@@ -683,8 +703,8 @@ int Host::l_file_permission(lua_State* L) {
         return 0;
     }
     if (action == "watch") {
-        host.watch_denials_ = true;
-        host.file_denial_.clear();
+        host.watch_state_ = WatchState::Watching;
+        host.pending_permission_.reset();
         return 0;
     }
     if (action == "request") {
@@ -694,12 +714,12 @@ int Host::l_file_permission(lua_State* L) {
         if (mode != "ro" && mode != "rw") {
             luaL_error(L, "mode must be ro or rw");
         }
-        if (!host.watch_denials_) {
+        if (host.watch_state_ == WatchState::Idle) {
             lua_pushboolean(L, 0);
             lua_pushliteral(L, "permission prompts are not active");
             return 2;
         }
-        if (!host.file_denial_.empty()) {
+        if (host.watch_state_ == WatchState::Captured) {
             lua_pushboolean(L, 0);
             lua_pushliteral(L, "a permission request is already pending for this reply");
             return 2;
@@ -711,7 +731,8 @@ int Host::l_file_permission(lua_State* L) {
             lua_pushlstring(L, why.data(), why.size());
             return 2;
         }
-        host.file_denial_ = (access == Access::Write ? "w" : "r") + *target;
+        host.pending_permission_ = PendingPermission{.access = access, .path = *target};
+        host.watch_state_ = WatchState::Captured;
         lua_pushboolean(L, 1);
         lua_pushlstring(L, target->data(), target->size());
         return 2;
@@ -724,11 +745,14 @@ int Host::l_file_permission(lua_State* L) {
     if (action != "ask") {
         luaL_error(L, "unknown file permission action");
     }
-    host.watch_denials_ = false;
-    std::string request = std::exchange(host.file_denial_, {});
-    if (request.empty()) {
+    host.watch_state_ = WatchState::Idle;
+    const auto pending = std::exchange(host.pending_permission_, std::nullopt);
+    if (!pending) {
         return 0;
     }
+    std::string request;
+    request.push_back(pending->access == Access::Write ? 'w' : 'r');
+    request += pending->path;
     request.push_back('\0');
     request += check_cstring(L, 2);
     if (send(fd, request.data(), request.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(request.size())) {
@@ -786,11 +810,13 @@ int Host::l_spawn(lua_State* L) {
                    static_cast<int>(kMaxSpawned));
     }
     raise_if_signaled(L);
+    std::optional<TempDirGuard> tmp_guard;
     if (!cwd.empty()) {
         tmp = (std::filesystem::path(env_or("TMPDIR", "/tmp")) / "spawn-XXXXXX").string();
         if (mkdtemp(tmp.data()) == nullptr) {
             luaL_error(L, "host.spawn: cannot make the child's TMPDIR: %s", error_text().c_str());
         }
+        tmp_guard.emplace(tmp);
         if (host.sandboxed_) {
             std::vector<Rule> rules = host.config_.confined_rules.system;
             if (inherit_grants) {
@@ -813,12 +839,17 @@ int Host::l_spawn(lua_State* L) {
         luaL_error(L, "fork: %s", error_text().c_str());
     }
     if (pid == 0) {
+        if (tmp_guard) {
+            tmp_guard->release();
+        }
         reader.reset();
         int status = 1;
         try {
             host.is_child_ = true;
             host.spawned_.clear();
             host.config_.permission_channel.reset();
+            host.watch_state_ = WatchState::Idle;
+            host.pending_permission_.reset();
             host.deadline_ = 0;
             ++host.tries_;
             if (!cwd.empty()) {
@@ -848,6 +879,9 @@ int Host::l_spawn(lua_State* L) {
             status = 1;
         }
         _exit(status);
+    }
+    if (tmp_guard) {
+        tmp_guard->release();
     }
     fcntl(reader.get(), F_SETFL, O_NONBLOCK);
     const int id = ++host.spawn_count_;

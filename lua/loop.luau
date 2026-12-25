@@ -90,7 +90,7 @@ local live: {
 	turns: number,
 	ext_cache: { [string]: { source: string, built_in: boolean, value: any } },
 	printed: { string }?,
-	agent: { name: string, run: number, copy: boolean }?,
+	agent: { name: string, run: number, isolated: boolean }?,
 	seen: { [string]: string },
 	wrote: { string },
 	shared_since: number?,
@@ -110,14 +110,18 @@ local live: {
 	images = nil,
 }
 
+local function prefix_agent(text: string): string
+	local agent = live.agent
+	if not agent then
+		return text
+	end
+	local head = ("[%s] "):format(agent.name)
+	return head .. string.gsub(text, "^%s+", ""):gsub("\n", "\n" .. head)
+end
+
 local function progress(text: string)
 	if not host.quiet then
-		local agent = live.agent
-		if agent then
-			local head = ("[%s] "):format(agent.name)
-			text = head .. string.gsub(text, "^%s+", ""):gsub("\n", "\n" .. head)
-		end
-		host.log(M.printable(text))
+		host.log(M.printable(prefix_agent(text)))
 	end
 end
 
@@ -312,9 +316,8 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 			return real.post(endpoint, ...)
 		end,
 		log = function(text: any, ...: any)
-			if not trace and type(text) == "string" and live.agent then
-				local head = ("[%s] "):format(live.agent.name)
-				text = head .. string.gsub(text, "^%s+", ""):gsub("\n", "\n" .. head)
+			if not trace and type(text) == "string" then
+				text = prefix_agent(text)
 			end
 			return real.log(if type(text) == "string" then M.printable(text) else text, ...)
 		end,
@@ -323,6 +326,20 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 		end,
 		load = function(source: any, name: any, env: any, ...: any)
 			return real.load(source, name, if env == nil then fresh_globals() else env, ...)
+		end,
+		sh = function(command: any, opts: any, ...: any)
+			if trace and not host.quiet then
+				local shown = sh_headline(command)
+				if shown then
+					progress("  sh " .. shown)
+				end
+			end
+			if not M.shell_network and (opts == nil or type(opts) == "table") then
+				local restricted = if opts then table.clone(opts) else {}
+				restricted.network = false
+				return real.sh(command, restricted, ...)
+			end
+			return real.sh(command, opts, ...)
 		end,
 		read = function(path: any, ...: any)
 			if trace and type(path) == "string" then
@@ -343,15 +360,6 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 		end,
 	}
 	if trace then
-		parts.sh = function(command: any, ...: any)
-			if not host.quiet then
-				local shown = sh_headline(command)
-				if shown then
-					progress("  sh " .. shown)
-				end
-			end
-			return real.sh(command, ...)
-		end
 		parts.write = function(path: any, ...: any)
 			if type(path) == "string" then
 				progress("  write " .. M.printable(path))
@@ -1752,11 +1760,15 @@ end
 local Conversation = {}
 Conversation.__index = Conversation
 M.Conversation = Conversation
+type PermissionHooks = {
+	before_answer: () -> (),
+	after_answer: (number) -> boolean,
+}
 type ConversationFields = {
 	steps: { Step },
 	model: string?,
 	on_answer: ((Conversation) -> ())?,
-	permission: ((boolean) -> boolean?)?,
+	permission: PermissionHooks?,
 	replies: number?,
 }
 type Conversation = typeof(setmetatable({} :: ConversationFields, Conversation))
@@ -2053,6 +2065,12 @@ M.resume_kept_prompt = "Earlier turns were replaced by the checkpoint above, wri
 M.compact_keep = 0.3
 M.globals_listed = 40
 
+local function preview_list(names: { string }, limit: number): string
+	local shown = math.min(#names, limit)
+	local rest = if #names > shown then (" and %d more"):format(#names - shown) else ""
+	return table.concat(names, ", ", 1, shown) .. rest
+end
+
 function M.resume_text(kept: boolean?): string
 	local prompt = if kept then M.resume_kept_prompt else M.resume_prompt
 	local names = {}
@@ -2065,11 +2083,9 @@ function M.resume_text(kept: boolean?): string
 		return prompt
 	end
 	table.sort(names)
-	local listed = table.move(names, 1, math.min(#names, M.globals_listed), 1, {})
-	local more = if #names > #listed then (" and %d more"):format(#names - #listed) else ""
-	return ("%s The globals your Luau code set before the checkpoint are still set: %s%s. The checkpoint may not "
+	return ("%s The globals your Luau code set before the checkpoint are still set: %s. The checkpoint may not "
 		.. "say what is in them, so look at one before you rely on it."):format(prompt,
-		table.concat(listed, ", "), more)
+		preview_list(names, M.globals_listed))
 end
 
 local function said_to_model(step: Step): boolean
@@ -2171,7 +2187,6 @@ local function turn(system: string, talk: Conversation): string?
 	local spent = talk.replies or 0
 	talk.replies = nil
 	for count = spent + 1, max_replies do
-		talk.replies = count
 		local reply = ask(system, talk)
 		local cut_off = reply.status == "incomplete"
 		local calls = talk:reply(reply.steps)
@@ -2179,7 +2194,7 @@ local function turn(system: string, talk: Conversation): string?
 			show_text(reply)
 			local permission = talk.permission
 			if permission then
-				permission(false)
+				permission.before_answer()
 			end
 			local terminal = if live.agent and #calls == 1 then find_tool(calls[1].name) else nil
 			talk:answer(function(call)
@@ -2188,12 +2203,11 @@ local function turn(system: string, talk: Conversation): string?
 				end
 				return run_tool(call)
 			end)
-			if permission and permission(true) then
+			if permission and permission.after_answer(count) then
 				return nil
 			end
 			local last = talk.steps[#talk.steps]
 			if terminal and terminal.finish_worker and not last.is_error and last.result then
-				talk.replies = nil
 				return last.result[1].text
 			end
 			if reply.usage and (reply.usage.initial_input_tokens or 0) > M.compact_at then
@@ -2215,7 +2229,6 @@ local function turn(system: string, talk: Conversation): string?
 					if feedback == "" then "an empty string" else "a " .. type(feedback)), 0)
 			end
 			if feedback == nil then
-				talk.replies = nil
 				show_text(reply)
 				return nil
 			end
@@ -2226,7 +2239,6 @@ local function turn(system: string, talk: Conversation): string?
 			talk:say(finish_feedback:format(feedback))
 		end
 	end
-	talk.replies = nil
 	talk:say(("You have used all %d replies this task allows. Do not call any more tools. Write your final "
 		.. "report now: what you changed, what you checked, what is left."):format(max_replies))
 	local reply = ask(system, talk)
@@ -2241,7 +2253,7 @@ local started_at: number, started_ns: number = host.wall_time()
 local log_path = (".hx/log/%s-t%dn%09dx%s.json"):format(os.date("%Y%m%d-%H%M%S", started_at), started_at, started_ns,
 	(host.env("TMPDIR") :: string? or ""):match("([%w]+)/*$") or "0")
 local function save(system: string, steps: { Step }, path: string, force: boolean?, replies: number?): (boolean?, string?)
-	if not (live.agent and live.agent.copy) and (force or host.list(".hx")) then
+	if not (live.agent and live.agent.isolated) and (force or host.list(".hx")) then
 		if not host.read(".hx/log/.gitignore") then
 			host.write(".hx/log/.gitignore", "*\n")
 		end
@@ -2282,7 +2294,6 @@ function M.turn(system: string, talk: Conversation)
 		save(system, talk.steps, path)
 	end
 	if not ok then
-		talk.replies = nil
 		error(result, 0)
 	end
 	return result
@@ -2315,20 +2326,24 @@ M.agent_copy_prompt = "# Working in a copy\n\nYou are one of several agents, eac
 	.. "what is left."
 
 local workspace: typeof(require("./ext/_workspace")) = builtin("_workspace")
+type AgentMode = "shared" | "copy" | "workspace"
+type AgentRun = {
+	dir: string,
+	base: string?,
+	forced: { string }?,
+}
 type Agent = {
 	worker: Worker,
 	name: string,
 	talk: Conversation,
+	mode: AgentMode,
 	model: string?,
 	effort: string?,
-	copy: boolean,
 	fresh: boolean,
 	files: { string }?,
 	artifacts: { string }?,
 	allowance: Allowance?,
-	dir: string?,
-	base: string?,
-	forced: { string }?,
+	run: AgentRun?,
 	runs: number,
 	seen: { [string]: string },
 }
@@ -2363,15 +2378,16 @@ local function quoted(text: string): string
 end
 
 local function git_in(agent: Agent, args: { string }, input: string?): { out: string, err: string, code: number }
+	local dir = (agent.run :: AgentRun).dir
 	local command = { "git", "-c", "core.autocrlf=false", "-c", "core.fileMode=true", "-c", "core.symlinks=true", "-c",
 		"core.checkStat=minimal", "-c", "core.trustctime=false", "-c", "core.compression=0" }
 	table.move(args, 1, #args, #command + 1, command)
 	return host.sh(command, {
-		cwd = agent.dir,
+		cwd = dir,
 		input = input,
 		env = {
 			GIT_DIR = host.copies .. "/git",
-			GIT_WORK_TREE = agent.dir,
+			GIT_WORK_TREE = dir,
 			GIT_INDEX_FILE = ("%s/%s.index"):format(host.copies, agent.name),
 			GIT_CONFIG_NOSYSTEM = 1,
 		},
@@ -2389,12 +2405,12 @@ local function copy_git(agent: Agent, ...: string): string
 end
 
 local function copy_tree(agent: Agent): string
-	local dir = agent.dir :: string
+	local run = agent.run :: AgentRun
 	copy_git(agent, "add", "--all", "--", ".", ":!.hx")
-	if agent.forced then
+	if run.forced then
 		local present = {}
-		for _, path in agent.forced do
-			local st = host.stat(dir .. "/" .. path)
+		for _, path in run.forced do
+			local st = host.stat(run.dir .. "/" .. path)
 			if st and st.type ~= "dir" then
 				table.insert(present, path .. "\0")
 			end
@@ -2411,7 +2427,8 @@ end
 
 local function make_copy(agent: Agent)
 	local dir = ("%s/%s-%d"):format(host.copies, agent.name, agent.runs)
-	agent.dir = dir
+	local run: AgentRun = { dir = dir }
+	agent.run = run
 	local function entries(from: string, skip: { [string]: boolean }): string
 		local paths = {}
 		for _, name in host.list(from) or {} do
@@ -2441,7 +2458,7 @@ local function make_copy(agent: Agent)
 			table.insert(forced, path)
 		end
 	end
-	agent.forced = if #forced > 0 then forced else nil
+	run.forced = if #forced > 0 then forced else nil
 	local seed, index = host.copies .. "/seed.index", ("%s/%s.index"):format(host.copies, agent.name)
 	host.sh({ "cp", "-f", seed, index })
 	local stale = git_in(agent, { "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" })
@@ -2451,7 +2468,7 @@ local function make_copy(agent: Agent)
 			error("git update-index: " .. trim(result.err), 0)
 		end
 	end
-	agent.base = copy_tree(agent)
+	run.base = copy_tree(agent)
 	host.sh({ "cp", "-f", index, seed })
 end
 
@@ -2465,13 +2482,8 @@ local function moved(seen: { [string]: string }, from: string, to: string): { [s
 	return rebased
 end
 
-local function some(names: { string }): string
-	return table.concat(names, ", ", 1, math.min(#names, M.agent_wrote_listed))
-		.. (if #names > M.agent_wrote_listed then (" and %d more"):format(#names - M.agent_wrote_listed) else "")
-end
-
 local function left_out(agent: Agent, patched: { string }): { string }
-	local dir = agent.dir :: string
+	local dir = (agent.run :: AgentRun).dir
 	local found = host.sh({ "find", ".", "-cnewer", dir .. ".since", "(", "-type", "f", "-o", "-type", "l", ")",
 		"-print0" }, { cwd = dir, timeout = 600, split = true })
 	local in_patch: { [string]: boolean } = {}
@@ -2502,10 +2514,12 @@ local function left_out(agent: Agent, patched: { string }): { string }
 end
 
 local function take_patch(agent: Agent): (string, string?)
-	local dir = agent.dir :: string
+	local run = agent.run :: AgentRun
+	local dir = run.dir
+	local base = run.base :: string
 	local final = copy_tree(agent)
 	local files = {}
-	for path in copy_git(agent, "diff", "--name-only", "--no-renames", "-z", agent.base :: string, final):gmatch("[^%z]+") do
+	for path in copy_git(agent, "diff", "--name-only", "--no-renames", "-z", base, final):gmatch("[^%z]+") do
 		table.insert(files, path)
 	end
 	local lines = { "[it changed nothing in its copy that a patch carries]" }
@@ -2513,26 +2527,35 @@ local function take_patch(agent: Agent): (string, string?)
 	if #files > 0 then
 		patch = dir .. ".patch"
 		copy_git(agent, "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv",
-			"--src-prefix=a/", "--dst-prefix=b/", "--output=" .. patch, agent.base :: string, final)
-		lines[1] = ("[its change, as a patch to %s: %s; git apply %s takes it into the project]"):format(some(files),
-			patch, patch)
+			"--src-prefix=a/", "--dst-prefix=b/", "--output=" .. patch, base, final)
+		lines[1] = ("[its change, as a patch to %s: %s; git apply %s takes it into the project]"):format(
+			preview_list(files, M.agent_wrote_listed), patch, patch)
 	end
 	local left = left_out(agent, files)
 	if #left > 0 then
 		table.insert(lines, ("[left out of the patch, since git ignores them or they are hx's own: %s]"):format(
-			some(left)))
+			preview_list(left, M.agent_wrote_listed)))
 	end
 	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s %s.since"):format(quoted(dir), quoted(dir), quoted(dir)))
-	agent.dir, agent.base, agent.forced = nil, nil, nil
+	agent.run = nil
 	return table.concat(lines, "\n"), patch
+end
+
+local function last_words(steps: { Step }): string
+	local said = #steps
+	while said > 0 and not said_to_model(steps[said]) do
+		said -= 1
+	end
+	return text_of(table.move(steps, said + 1, #steps, 1, {}))
 end
 
 local function work(agent: Agent, system: string, task: string): string
 	local began = os.clock()
-	live.agent = { name = agent.name, run = agent.runs, copy = agent.copy }
+	local isolated = agent.mode ~= "shared"
+	live.agent = { name = agent.name, run = agent.runs, isolated = isolated }
 	live.usage = {}
-	live.seen = if agent.copy then moved(agent.seen, "", host.cwd) else agent.seen
-	live.wrote, live.shared_since = {}, if agent.copy then nil else file_clock()
+	live.seen = if isolated then moved(agent.seen, "", host.cwd) else agent.seen
+	live.wrote, live.shared_since = {}, if isolated then nil else file_clock()
 	agent.talk.model = agent.model or M.agent_model or M.model
 	M.effort = agent.effort or M.effort
 	agent.talk:say(task)
@@ -2548,7 +2571,7 @@ local function work(agent: Agent, system: string, task: string): string
 			table.clear(host_views)
 			live.ext_cache = {}
 		end
-		if agent.files then
+		if agent.mode == "workspace" then
 			M.skill_dirs = { ".hx/skills/", ".agents/skills/", ".claude/skills/" }
 			system = M.system_prompt() .. "\n\nWork only in this temporary workspace. Return your results to the lead."
 			if agent.artifacts then
@@ -2567,11 +2590,7 @@ local function work(agent: Agent, system: string, task: string): string
 			save(system, agent.talk.steps, sub_log(agent.talk))
 		end
 	end
-	local said = #agent.talk.steps
-	while said > 0 and agent.talk.steps[said].type ~= "user_input" and agent.talk.steps[said].type ~= "function_result" do
-		said -= 1
-	end
-	local words = submission or text_of(table.move(agent.talk.steps, said + 1, #agent.talk.steps, 1, {}))
+	local words = submission or last_words(agent.talk.steps)
 	return json.encode({
 		steps = agent.talk.steps,
 		words = words,
@@ -2596,14 +2615,15 @@ local function start(name: string, task: string): number
 	end
 	agent.runs += 1
 	progress(("  agent %s: %s"):format(agent.name, headline(task)))
-	if agent.files then
-		agent.dir = ("%s/%s-%d"):format(host.copies, agent.name, agent.runs)
-		return workspace.spawn(agent.dir :: string, agent.files, work, agent, "", task)
+	if agent.mode == "workspace" then
+		local dir = ("%s/%s-%d"):format(host.copies, agent.name, agent.runs)
+		agent.run = { dir = dir }
+		return workspace.spawn(dir, agent.files :: { string }, work, agent, "", task)
 	end
-	if agent.copy then
+	if agent.mode == "copy" then
 		make_copy(agent)
 		fleet.copy_system = fleet.copy_system or agent_system(true)
-		return host.spawn({ cwd = agent.dir }, work, agent, fleet.copy_system, task)
+		return host.spawn({ cwd = (agent.run :: AgentRun).dir }, work, agent, fleet.copy_system, task)
 	end
 	fleet.system = fleet.system or agent_system(false)
 	return host.spawn(work, agent, fleet.system, task)
@@ -2616,9 +2636,7 @@ local function trail(agent: Agent, files: { string }, change: string?): string
 	if change then
 		table.insert(lines, change)
 	elseif #files > 0 then
-		local listed = table.move(files, 1, math.min(#files, M.agent_wrote_listed), 1, {})
-		local more = if #files > #listed then (" and %d more"):format(#files - #listed) else ""
-		table.insert(lines, ("[wrote, with write and edit: %s%s]"):format(table.concat(listed, ", "), more))
+		table.insert(lines, ("[wrote, with write and edit: %s]"):format(preview_list(files, M.agent_wrote_listed)))
 	end
 	local log = sub_logs[agent.talk]
 	if log and host.stat(log) then
@@ -2637,17 +2655,17 @@ type Report =
 
 local function finish(name: string, returned: boolean, text: string, started: number, stopping: boolean): Report
 	local agent = fleet.agents[name]
-	local copied = agent.dir
+	local copied = if agent.run then agent.run.dir else nil
 	local change, patch, patch_error = nil :: string?, nil :: string?, nil :: string?
 	local cleanup_error: string? = nil
-	if agent.files then
+	if agent.mode == "workspace" then
 		local removed, why = workspace.remove(copied :: string)
 		if not removed then
 			cleanup_error = ("its workspace could not be removed: %s; it is still in %s"):format(
 				tostring(why), tostring(copied))
 		end
-		agent.dir, agent.base, agent.forced = nil, nil, nil
-	elseif agent.copy then
+		agent.run = nil
+	elseif agent.mode == "copy" then
 		local taken, description, path = pcall(take_patch, agent)
 		if taken then
 			change, patch = description, path
@@ -2656,7 +2674,7 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 			change = "[" .. patch_error .. "]"
 		end
 	end
-	local touched = if agent.copy then "" else ", and may have changed files"
+	local touched = if agent.mode == "shared" then ", and may have changed files" else ""
 	local done: {
 		steps: { Step },
 		words: string?,
@@ -2692,7 +2710,7 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 		return { kind = "failed", usage = usage, error = report, report = report, patch = patch }
 	end
 	usage.requests, usage.complete = done.requests, done.complete
-	if agent.copy and not agent.files and fleet.copy_system then
+	if agent.mode == "copy" and fleet.copy_system then
 		save(fleet.copy_system, done.steps, sub_log(agent.talk))
 	end
 	if not agent.fresh then
@@ -2710,16 +2728,7 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 		mine.cached += count.cached
 		mine.output += count.output
 	end
-	local words: string
-	if type(done.words) == "string" then
-		words = done.words
-	else
-		local said = #done.steps
-		while said > 0 and done.steps[said].type ~= "user_input" and done.steps[said].type ~= "function_result" do
-			said -= 1
-		end
-		words = text_of(table.move(done.steps, said + 1, #done.steps, 1, {}))
-	end
+	local words = if type(done.words) == "string" then done.words else last_words(done.steps)
 	local how, failure = ("done in %.0f s"):format(done.seconds), done.error or patch_error or cleanup_error
 	if failure == "timeout" then
 		local seconds = agent.allowance and agent.allowance.seconds or M.agent_seconds
@@ -2761,6 +2770,18 @@ function at_work(): { string }
 	return names
 end
 
+local mode_labels: { [AgentMode]: string } = {
+	shared = "in the project",
+	copy = "in a copy",
+	workspace = "in a workspace",
+}
+local valid_efforts: { [string]: boolean } = { low = true, medium = true, high = true, xhigh = true }
+local deepseek_efforts: { [string]: boolean } = { minimal = true, max = true, ultra = true }
+
+local function is_valid_agent_name(name: any): boolean
+	return type(name) == "string" and name:match("^[%w_%-]+$") ~= nil and #name <= 40
+end
+
 type AgentOptions = {
 	copy: boolean?, model: string?, effort: string?, fresh: boolean?,
 	workspace: { files: { string } }?, artifacts: { string }?, allowance: Allowance?,
@@ -2768,10 +2789,9 @@ type AgentOptions = {
 local function validate_agent(name: string, options: AgentOptions)
 	local agent = fleet.agents[name]
 	assert(options.copy == nil or type(options.copy) == "boolean", "copy must be a boolean")
-	if agent and options.copy ~= nil and (agent.files or options.copy ~= agent.copy) then
-		local mode = if agent.files then "in a workspace" elseif agent.copy then "in a copy" else "in the project"
+	if agent and options.copy ~= nil and (agent.mode == "workspace" or options.copy ~= (agent.mode == "copy")) then
 		error(("agents: %s works %s, as its first task set; an agent keeps that, so give the other way of "
-			.. "working to a new name"):format(name, mode), 0)
+			.. "working to a new name"):format(name, mode_labels[agent.mode]), 0)
 	end
 	assert(options.fresh == nil or type(options.fresh) == "boolean", "fresh must be a boolean")
 	if agent and options.fresh ~= nil then
@@ -2780,7 +2800,7 @@ local function validate_agent(name: string, options: AgentOptions)
 	if options.workspace ~= nil then
 		assert(type(options.workspace) == "table" and options.copy == nil and options.fresh ~= false,
 			"workspace requires fresh execution and cannot be combined with copy")
-		assert(not agent or agent.files, "agent workspace already set")
+		assert(not agent or agent.mode == "workspace", "agent workspace already set")
 		workspace.validate(options.workspace.files, if agent then agent.files else nil)
 	end
 	if options.artifacts ~= nil then
@@ -2803,8 +2823,7 @@ local function validate_agent(name: string, options: AgentOptions)
 	end
 	assert(options.model == nil or type(options.model) == "string" and options.model:find("%S"), "invalid agent model")
 	local effort = options.effort
-	assert(effort == nil or effort == "low" or effort == "medium" or effort == "high" or effort == "xhigh"
-		or (host.provider == "deepseek" and (effort == "minimal" or effort == "max" or effort == "ultra")),
+	assert(effort == nil or valid_efforts[effort] or (host.provider == "deepseek" and deepseek_efforts[effort]),
 		"invalid agent effort")
 	if agent then
 		assert(not options.model or options.model == agent.model, "agent model already set")
@@ -2823,10 +2842,11 @@ local function named_agent(name: string, config: AgentOptions): Worker
 		name = name,
 		send = function(_: Worker, task: string) return scheduler.send(name, task) end,
 	})
+	local mode: AgentMode = if config.workspace then "workspace" elseif config.copy then "copy" else "shared"
 	fleet.agents[name] = {
-		name = name, worker = worker, talk = talk, model = config.model, effort = config.effort,
-		copy = config.copy == true or config.workspace ~= nil, runs = 0, seen = {},
-		fresh = config.fresh == true or config.workspace ~= nil,
+		name = name, worker = worker, talk = talk, mode = mode, model = config.model, effort = config.effort,
+		runs = 0, seen = {},
+		fresh = config.fresh == true or mode == "workspace",
 		files = if config.workspace then table.clone(config.workspace.files) else nil,
 		artifacts = if config.artifacts then table.clone(config.artifacts) else nil,
 		allowance = if config.allowance then table.clone(config.allowance) else nil,
@@ -2837,7 +2857,7 @@ end
 
 function M.agent(name: string, options: AgentOptions?): Worker
 	lead_only()
-	assert(type(name) == "string" and name:match("^[%w_%-]+$") and #name <= 40, "invalid agent name")
+	assert(is_valid_agent_name(name), "invalid agent name")
 	assert(options == nil or type(options) == "table", "expected agent options")
 	local config: AgentOptions = options or {}
 	validate_agent(name, config)
@@ -2886,7 +2906,7 @@ local function checked_tasks(tasks: any): { Task }
 			error(("agents: task %d: copy = true goes with a task, as in { name = %q, task = \"...\", copy = true }")
 				:format(i, name), 0)
 		end
-		if not name:match("^[%w_%-]+$") or #name > 40 then
+		if not is_valid_agent_name(name) then
 			error(("agents: task %d: a name is up to 40 letters, digits, _ and -, not %q"):format(i, name), 0)
 		end
 		if task and task:match("^%s*$") then
@@ -3157,12 +3177,18 @@ function M.main(): number
 	end
 	local task = table.concat(host.args, " ")
 
+	local function announce_permission_resume()
+		talk:say("hx restarted with the access the user approved: " .. host.permission_resume
+			.. ". The denied call was not replayed. Continue the task.")
+	end
+
 	local restarting = false
 	if host.file_permission then
-		talk.permission = function(answered: boolean): boolean?
-			if not answered then
+		talk.permission = {
+			before_answer = function()
 				host.file_permission("watch")
-			else
+			end,
+			after_answer = function(replies: number): boolean
 				local granted = host.file_permission("ask", log_path)
 				if granted then
 					local interrupted = at_work()
@@ -3170,7 +3196,7 @@ function M.main(): number
 						talk:say("Access restart interrupts outstanding requests: " .. table.concat(interrupted, ", ")
 							.. ". Review partial edits before starting fresh agents. Old request handles are gone.")
 					end
-					local saved, why = save(system, talk.steps, log_path, true, talk.replies)
+					local saved, why = save(system, talk.steps, log_path, true, replies)
 					if not saved then
 						host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
 					else
@@ -3179,16 +3205,15 @@ function M.main(): number
 				elseif granted == false then
 					talk:say("The user declined the access request. Do not ask again for that path; report the denial and stop.")
 				end
-			end
-			return restarting
-		end
+				return restarting
+			end,
+		}
 	end
 
 	if not host.interactive then
 		local ok, err
 		if host.permission_resume and talk:state() == "ready" then
-			talk:say("hx restarted with the access the user approved: " .. host.permission_resume
-				.. ". The denied call was not replayed. Continue the task.")
+			announce_permission_resume()
 			ok, err = host.try(M.turn, system, talk)
 		else
 			if task == "" then
@@ -3204,7 +3229,6 @@ function M.main(): number
 			ok, err = host.try(lead_turn, system, talk, task)
 		end
 		if not restarting then
-			talk.replies = nil
 			save(system, talk.steps, log_path)
 			report()
 		end
@@ -3230,15 +3254,13 @@ function M.main(): number
 			end
 		end
 		if not restarting then
-			talk.replies = nil
 			save(system, talk.steps, log_path)
 		end
 	end
 
 	progress(("hx: %s in %s. Ctrl-C stops a turn, Ctrl-D leaves."):format(M.model, host.cwd :: string))
 	if host.permission_resume and talk:state() == "ready" then
-		talk:say("hx restarted with the access the user approved: " .. host.permission_resume
-			.. ". The denied call was not replayed. Continue the task.")
+		announce_permission_resume()
 		run_turn(M.turn)
 	end
 	while not restarting do
