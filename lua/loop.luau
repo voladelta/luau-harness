@@ -74,6 +74,7 @@ M.compact_at = 150000
 M.compact_effort = "low"
 M.output_limit = 30000
 M.call_seconds = 600
+M.shell_network = true
 M.request_seconds = 900
 M.max_output_tokens = nil :: number?
 M.effort = host.effort :: string?
@@ -942,6 +943,9 @@ M.functions = {
 			check("run", opts, 2, "opts", "table", true)
 			local options = if opts then table.clone(opts) else {}
 			options.split = true
+			if not M.shell_network then
+				options.network = false
+			end
 			local shown = sh_headline(command)
 			if shown then
 				progress("  run " .. shown)
@@ -968,7 +972,7 @@ M.functions = {
 			check("bash", command, 1, "command", "string")
 			check("bash", timeout, 2, "timeout", "number", true)
 			progress("  bash " .. headline(command))
-			local result = host.sh(command, { timeout = timeout })
+			local result = host.sh(command, { timeout = timeout, network = M.shell_network })
 			local status = command_status(result)
 			local out = result.out
 			if out ~= "" and out:sub(-1) ~= "\n" then
@@ -1405,6 +1409,30 @@ end
 local function exhausted(meter: Meter, reason: string): never
 	meter.reason = reason
 	error("agent allowance: " .. reason, 0)
+end
+
+function M.agent_budget(): {
+	requests_used: number,
+	requests_limit: number?,
+	requests_left: number?,
+	output_used: number,
+	output_limit: number?,
+	output_left: number?,
+}?
+	local meter = live.meter
+	if not meter then
+		return nil
+	end
+	local req_limit = meter.limit.requests
+	local out_limit = meter.limit.output_tokens
+	return {
+		requests_used = meter.requests,
+		requests_limit = req_limit,
+		requests_left = if req_limit then math.max(0, req_limit - meter.requests) else nil,
+		output_used = meter.output,
+		output_limit = out_limit,
+		output_left = if out_limit then math.max(0, out_limit - meter.output) else nil,
+	}
 end
 
 local function available(meter: Meter): number?

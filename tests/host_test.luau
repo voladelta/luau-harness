@@ -124,4 +124,15 @@ raises("host.cpus rejects non-number entries", "is not a CPU this process may ru
 raises("host.cpus rejects boolean entries", "is not a CPU this process may run on", host.cpus, { false })
 raises("host.cpus rejects numeric strings", "is not a CPU this process may run on", host.cpus, { "0" })
 
+local net_ok = host.sh({ "python3", "-c", "import json, math; print(json.dumps(int(math.sqrt(9))))" }, { network = false })
+check("network=false allows normal commands", net_ok.code, 0)
+check("network=false keeps stdout", net_ok.out, "3\n")
+local net_v4 = host.sh({ "python3", "-c", "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)" }, { network = false })
+check("network=false blocks AF_INET sockets", net_v4.code ~= 0, true)
+check("network=false reports permission error for AF_INET", net_v4.out:find("PermissionError", 1, true) ~= nil, true)
+local net_v6 = host.sh({ "python3", "-c", "import socket; socket.socket(socket.AF_INET6, socket.SOCK_STREAM)" }, { network = false })
+check("network=false blocks AF_INET6 sockets", net_v6.code ~= 0, true)
+check("network=false reports permission error for AF_INET6", net_v6.out:find("PermissionError", 1, true) ~= nil, true)
+raises("host.sh rejects non-boolean network option", "network must be a boolean", host.sh, "echo ok", { network = "no" })
+
 checks.done("host")

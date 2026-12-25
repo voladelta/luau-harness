@@ -183,6 +183,38 @@ local lead = loop.Conversation.new()
 lead:say("lead")
 loop.turn("system", lead)
 check("lead still receives the final reply", lead.steps[#lead.steps].content[1].text, "continued")
+
+check("agent_budget is nil outside a worker", loop.agent_budget(), nil)
+local budget_file = host.env("TMPDIR") .. "/hx-budget-test.json"
+loop.tools = {{
+	name = "probe",
+	description = "Inspect budget",
+	parameters = { type = "object", properties = {}, required = {} },
+	run = function()
+		host.write(budget_file, json.encode(loop.agent_budget()))
+		return "ok"
+	end,
+}}
+local budget_step = 0
+host.post = function()
+	budget_step += 1
+	if budget_step == 1 then
+		return 200, json.encode({
+			status = "requires_action",
+			steps = {{ type = "function_call", id = "b1", name = "probe", arguments = {} }},
+			usage = { total_input_tokens = 10, total_cached_tokens = 0, total_output_tokens = 11, total_thought_tokens = 4 },
+		})
+	end
+	return answer("done", 5, 0)
+end
+local budgeted = loop.agent("budgeted", { fresh = true, allowance = { requests = 3, output_tokens = 50 } })
+	:send("check"):wait()
+check("budgeted worker completes", budgeted.kind, "completed")
+local seen_budget = json.decode(assert(host.read(budget_file)))
+check("budget tracks used requests", seen_budget.requests_used, 1)
+check("budget tracks left requests", seen_budget.requests_left, 2)
+check("budget tracks used output", seen_budget.output_used, 15)
+check("budget tracks left output", seen_budget.output_left, 35)
 loop.tools, host.post = original_tools, original_post
 
 if host.sandboxed then

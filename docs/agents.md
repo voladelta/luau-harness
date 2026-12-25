@@ -208,6 +208,7 @@ apply. The lead always follows the ordinary turn rules.
 ### Limits and accounting
 
 `requests` counts attempts by the built-in model loop including retries, continuations and compaction.
+Custom tools inside a worker send can inspect remaining budget with `M.agent_budget()`.
 `seconds` limits child work from prompt preparation through artifact capture, capped by `M.agent_seconds`.
 Queueing, staging in the parent and cleanup are separate. A wait timeout leaves the request running.
 

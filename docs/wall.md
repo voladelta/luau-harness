@@ -3,7 +3,7 @@
 | | Allowed |
 |---|---|
 | Write | the project directory (where you start `hx`), a private `$TMPDIR` and a private directory for copies of the project (`host.copies`, under `~/.cache/hx/copies`), both removed when `hx` ends, killed or not, `--rw` paths |
-| Read | the above, plus `/usr /bin /sbin /lib* /etc /opt /proc /sys /nix/store`, the directories on your `PATH` (below), your git configuration (below), trust roots (below), `--ro` paths |
+| Read | the above, plus `/usr /bin /sbin /lib* /etc /opt /proc /sys /nix/store /run/systemd/resolve`, the WSL resolver file when `/etc/resolv.conf` points to `/mnt/wsl/resolv.conf`, the directories on your `PATH` (below), your git configuration (below), trust roots (below), `--ro` paths |
 | Devices | `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` |
 | Everything else | cannot be opened: the rest of your home directory, other terminals, other projects |
 

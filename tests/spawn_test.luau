@@ -213,6 +213,13 @@ check("but it cannot write the project", outside, "nil")
 has("refused by the wall", why, "Permission denied")
 check("nor read it", kept, "nil")
 check("and which stays as it was", host.read("kept.txt"), "the project's\n")
+local resolver = host.stat("/etc/resolv.conf")
+if resolver and resolver.target == "/mnt/wsl/resolv.conf" then
+	local dns = host.spawn({ cwd = apart }, function()
+		return tostring(host.read("/etc/resolv.conf") ~= nil)
+	end)
+	check("a child can read the WSL resolver", wait_all(10)[dns].text, "true")
+end
 local parent_tmp = host.env("TMPDIR") :: string
 local before_invalid = #host.list(parent_tmp)
 raises("a missing child function", "function expected", host.spawn, { cwd = apart }, 42)

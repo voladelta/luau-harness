@@ -432,6 +432,20 @@ bool flag(lua_State* L, int idx, const char* name) {
     return set;
 }
 
+bool network_of(lua_State* L, int idx) {
+    lua_getfield(L, idx, "network");
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        return true;
+    }
+    if (!lua_isboolean(L, -1)) {
+        luaL_error(L, "host.sh: network must be a boolean");
+    }
+    const bool allowed = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    return allowed;
+}
+
 }  // namespace
 
 double now() noexcept {
@@ -554,11 +568,13 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
     std::optional<std::string_view> input_data;
     bool hangup = false;
     bool split = false;
+    bool network = true;
     if (lua_istable(L, 2)) {
         cwd = cwd_of(L, 2);
         env_entries = environment_of(L, 2);
         hangup = flag(L, 2, "hangup");
         split = flag(L, 2, "split");
+        network = network_of(L, 2);
         lua_getfield(L, 2, "input");
         if (!lua_isnil(L, -1)) {
             std::size_t length = 0;
@@ -600,6 +616,9 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
         const int err_fd = split ? err_w.get() : out_w.get();
         if (wall && !wall->enter()) {
             quit(err_fd, "hx: cannot put up the command's wall\n", 126);
+        }
+        if (!network && !block_network()) {
+            quit(err_fd, "hx: cannot block network for command\n", 126);
         }
         if (cwd && chdir(cwd->c_str()) != 0) {
             quit(err_fd, "hx: cannot enter the command's cwd\n", 126);

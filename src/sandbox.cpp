@@ -192,6 +192,30 @@ bool ignore_affinity_changes() {
     return true;
 }
 
+bool block_network_impl() noexcept {
+    constexpr auto kArch = static_cast<uint32_t>(offsetof(seccomp_data, arch));
+    constexpr auto kNumber = static_cast<uint32_t>(offsetof(seccomp_data, nr));
+    constexpr auto kFirstArg = static_cast<uint32_t>(offsetof(seccomp_data, args));
+    std::array<sock_filter, 14> program{
+        stmt(BPF_LD | BPF_W | BPF_ABS, kArch),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, kAuditArch, 0, 10),
+        stmt(BPF_LD | BPF_W | BPF_ABS, kNumber),
+        jump(BPF_JMP | BPF_JGE | BPF_K, kX32Bit, 8, 0),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, kIoUringSetup, 7, 0),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 2),
+        stmt(BPF_LD | BPF_W | BPF_ABS, kFirstArg),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 3, 5),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_socketpair, 0, 2),
+        stmt(BPF_LD | BPF_W | BPF_ABS, kFirstArg),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 2),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+    };
+    const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()), .filter = program.data()};
+    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) == 0;
+}
+
 #else
 
 bool filter_unix_sockets() {
@@ -199,6 +223,10 @@ bool filter_unix_sockets() {
 }
 
 bool ignore_affinity_changes() {
+    return false;
+}
+
+bool block_network_impl() noexcept {
     return false;
 }
 
@@ -556,6 +584,11 @@ std::vector<Rule> WallPolicy::system_rules() const {
     }
     const std::vector<fs::path> writable = writable_roots();
     std::vector<Rule> settled;
+    const auto resolver = resolve_trusted("/etc/resolv.conf", writable);
+    std::error_code ec;
+    if (resolver && *resolver == "/mnt/wsl/resolv.conf" && fs::is_regular_file(*resolver, ec)) {
+        settled.push_back({.path = resolver->string(), .access = Access::Read, .required = false});
+    }
     settled.reserve(rules.size());
     for (Rule& rule : rules) {
         const std::optional<fs::path> whole = resolve_trusted(rule.path, writable);
@@ -622,6 +655,10 @@ bool allows_file(const std::vector<Rule>& rules, const fs::path& path, Access ac
     return std::ranges::any_of(rules, [&](const Rule& rule) {
         return (access == Access::Read || rule.access != Access::Read) && beneath(path, fs::path(rule.path));
     });
+}
+
+bool block_network() noexcept {
+    return block_network_impl();
 }
 
 }  // namespace hx

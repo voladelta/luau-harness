@@ -85,6 +85,8 @@ The built-in loop offers optional hooks for the lead and for subagent workers:
 - `M.agent_before_finish(reply, text)` runs for a subagent worker when a complete reply without tool calls would
   end its send. It follows the same return rules; feedback goes through `M.agent_finish_feedback`. A project can
   use it to require a `finish_worker` submission before the send ends.
+- `M.shell_network` (`true` by default) controls whether the `run` and `bash` functions allow network sockets in child commands. Setting it to `false` passes `network = false` to `host.sh` without affecting `hx`'s own `host.post` requests.
+- `M.agent_budget()` returns the running worker send's live allowance snapshot (`requests_used`, `requests_limit`, `requests_left`, `output_used`, `output_limit`, `output_left`), or `nil` outside a worker send.
 - `M.finish_retries` (2 by default) limits how many such retries a turn gets, within `M.max_replies`. A rejection
   with no retries left fails the turn and reports the last feedback instead of printing the draft. Neither hook
   runs on interruption, errors, the reply-limit fallback, or end of input.
