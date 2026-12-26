@@ -79,7 +79,9 @@ Return a table with two functions. The loop calls them as plain functions, witho
   and `total_thought_tokens`. Keep thought tokens separate from output tokens to avoid double counting.
 
 The optional `http_error(text)` returns a message for unsuccessful HTTP responses or nil for the
-default excerpt. hx handles HTTP retries, timeouts, usage totals and continuation limits.
+default excerpt. The optional `is_context_overflow(status, text)` returns true when an unsuccessful
+response indicates the prompt exceeded the model's context limit, enabling automatic compaction or
+tail-result recovery before failing the turn. hx handles HTTP retries, timeouts, usage totals and continuation limits.
 An optional `xhigh` table maps supported model IDs to true. When present, other models get `high`
 for `xhigh`. An optional `rpi = { lead = "...", agent = "..." }` sets workflow defaults.
 Without those fields, the requested effort and session model pass through.

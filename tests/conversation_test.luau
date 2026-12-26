@@ -300,6 +300,25 @@ checks.raises("a failed turn", "request failed", loop.turn, "system", retry)
 loop.request = function()
 	return { status = "completed", steps = { { type = "model_output", content = { { type = "text", text = "done" } } } } }
 end
-check("retrying a turn has a fresh reply budget", pcall(loop.turn, "system", retry), true)
+	local ok = pcall(loop.turn, "system", retry)
+	check("retrying a turn has a fresh reply budget", ok, true)
 
-checks.done("conversation")
+	local editable = Conversation.new()
+	editable:say("investigate")
+	for i = 1, 5 do
+		editable:reply({ { type = "function_call", id = "e" .. i, name = "lua", arguments = { code = "return " .. i } } })
+		editable:answer(function()
+			return string.rep("output_" .. i .. "\n", 40), false
+		end)
+	end
+	local eturns = editable:turns()
+	check("editable has 6 turns", #eturns, 6)
+	local rsaved = editable:replace_result(eturns[2].results[1].id, "short 1")
+	check("conversation replace_result shrinks", rsaved > 100, true)
+	check("conversation valid after replace_result", editable:problem(), nil)
+	local csaved = editable:collapse(eturns[3].id, eturns[5].id, "steps 2-4 ok")
+	check("conversation collapse shrinks", csaved > 500, true)
+	check("conversation valid after collapse", editable:problem(), nil)
+	check("conversation still ready after collapse", editable:state(), "ready")
+
+	checks.done("conversation")

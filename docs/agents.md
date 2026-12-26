@@ -97,8 +97,11 @@ return wait.any({ a, b })
 return wait.all({ a, b })
 ```
 
-- `agent(name, options?)` names a conversation. Set `copy`, `fresh`, `workspace`, `artifacts`,
-  `allowance`, `model` (a full model ID) or `effort` on first use. The same options work in a task
+- `agent(name, options?)` names a conversation. Set `copy`, `fork`, `fresh`, `workspace`, `artifacts`,
+  `allowance`, `model` (a full model ID) or `effort` on first use. `fork = true` seeds a new worker with a
+  copy-on-write snapshot of completed turns from the lead's conversation (before the open tool call) plus
+  `M.agent_fork_prompt`, and cannot be combined with `fresh` or `workspace`; KV-cache reuse with the lead only
+  occurs when model, system prompt prefix and tool schema match. The same options work in a task
   passed to `agents`. Reusing a name with conflicting or changed options fails. A worker takes one
   request at a time.
 - `worker:send(task)` starts work or queues it in order of submission. Its handle has `name` and a

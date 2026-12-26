@@ -73,9 +73,16 @@ end
 
 local function failure(response: any): string?
 	if type(response) == "table" then
-		local detail = if type(response.error) == "table" then response.error.message else response.message
-		if type(detail) == "string" then
-			return detail
+		local err = response.error
+		if type(err) == "table" then
+			local detail = if type(err.message) == "string" and err.message ~= "" then err.message else nil
+			local code = if type(err.code) == "string" and err.code ~= "" then err.code else nil
+			if code and detail and not detail:lower():find(code:lower(), 1, true) then
+				return code .. ": " .. detail
+			end
+			return detail or code
+		elseif type(response.message) == "string" and response.message ~= "" then
+			return response.message
 		end
 	end
 	return nil
@@ -83,6 +90,32 @@ end
 
 function deepseek.http_error(text: string): string?
 	return failure(json.decode(text))
+end
+
+local overflow_hints = {
+	"context_length_exceeded",
+	"prompt_too_long",
+	"request_too_large",
+	"context length",
+	"context_length",
+	"maximum context",
+	"prompt is too long",
+	"too many tokens",
+	"token limit",
+	"exceeds the model",
+}
+
+function deepseek.is_context_overflow(status: any, text: string): boolean
+	if status ~= 400 and status ~= 413 and status ~= 422 then
+		return false
+	end
+	local detail = (deepseek.http_error(text) or text):lower()
+	for _, hint in overflow_hints do
+		if detail:find(hint, 1, true) then
+			return true
+		end
+	end
+	return false
 end
 
 function deepseek.reply(text: string): any

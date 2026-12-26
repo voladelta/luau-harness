@@ -198,7 +198,8 @@ returns it. What it leaves alone keeps up with hx; `--full` copies the whole loo
 owns. Change these through `M`:
 
 - Settings: `M.effort` (`"high"` by default), `M.max_replies` (200), `M.compact_at` (150000 prompt tokens),
-  `M.compact_keep` (0.3 of the conversation kept as it was), `M.max_output_tokens` (unset: the API's 65,536),
+  `M.compact_keep` (0.3 of the conversation kept as it was), `M.context_mode` (`"edit"` | `"notices"` | `"off"`),
+  `M.compact_nudges` (3), `M.context_warn` (0.6), `M.context_urgent` (0.8), `M.max_output_tokens` (unset: the API's 65,536),
   `M.output_limit` (30000 bytes of a result), `M.call_seconds` (600), `M.layout_lines` (60), `M.skill_dirs`.
 - Parts to replace or wrap: `M.system_prompt`, `M.layout`, `M.request`, `M.turn`, `M.compact`,
   `M.compact_prompt`, `M.functions`, `M.tools`.

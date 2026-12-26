@@ -32,6 +32,7 @@ type Provider = {
 	request: (Request, string?) -> any,
 	reply: (string) -> Reply,
 	http_error: ((string) -> string?)?,
+	is_context_overflow: ((any, string) -> boolean)?,
 	xhigh: { [string]: boolean }?,
 	rpi: { lead: string, agent: string }?,
 }
@@ -72,6 +73,10 @@ M.agent_finish_feedback = "Your last reply ended the worker send: a check this p
 	.. "sent it back, saying:\n\n%s\n\nDeal with that, then finish the send."
 M.compact_at = 150000
 M.compact_effort = "low"
+M.context_mode = "edit" :: "off" | "notices" | "edit"
+M.compact_nudges = 3
+M.context_warn = 0.6
+M.context_urgent = 0.8
 M.output_limit = 30000
 M.call_seconds = 600
 M.shell_network = true
@@ -95,6 +100,9 @@ local live: {
 	wrote: { string },
 	shared_since: number?,
 	images: { Part }?,
+	talk: any,
+	system: string?,
+	stage: any,
 } = {
 	meter = nil,
 	usage = {},
@@ -108,6 +116,9 @@ local live: {
 	wrote = {},
 	shared_since = nil,
 	images = nil,
+	talk = nil,
+	system = nil,
+	stage = nil,
 }
 
 local function prefix_agent(text: string): string
@@ -198,6 +209,7 @@ end
 
 local display: { show: (any) -> string, clip: (string, number) -> string } = builtin("_format")
 local files = builtin("_files")
+local context: typeof(require("./ext/_context")) = builtin("_context")
 
 local function capture_print(...: any)
 	local parts = table.pack(...)
@@ -399,6 +411,8 @@ local function make_lookup(trace: boolean): (any, string) -> any
 	local function resolve(env: any, name: string): any
 		if name == "wait" and not live.agent then
 			return M.wait
+		elseif name == "ctx" and M.context_mode == "edit" then
+			return M.ctx
 		elseif not trace and name == "ext" then
 			return dependency
 		end
@@ -1268,6 +1282,12 @@ local function lua_description(): string
 			table.insert(lines, "- " .. fn.usage)
 		end
 	end
+	if M.context_mode == "edit" then
+		table.insert(lines, "- ctx.list() -> completed turns and tool results with permanent ids and byte sizes; "
+			.. "ctx.read(id) -> full text; ctx.replace(id, summary) replaces one completed tool result in place "
+			.. "(must be shorter); ctx.collapse(from_id, to_id, summary) replaces a completed turn span with one "
+			.. "note (must be shorter); ctx.stats() -> budget and prefix reuse.")
+	end
 	table.insert(lines, "- host.sh(command, {split?, input?, timeout?, cwd?, env?}) -> {out, err?, code, "
 		.. "signal?, timed_out?, omitted?}. Use for manual status checks. split=true separates stderr into err, "
 		.. "otherwise out combines both. Each stream is capped at 16 MiB. For larger data redirect to a file.")
@@ -1307,12 +1327,17 @@ local tools: { Tool } = {
 				return "error: " .. tostring(err), true, nil
 			end
 			local outer, outer_images = live.printed, live.images
+			local stage = live.stage
+			local stage_snap = if stage then context.snapshot_stage(stage) else nil
 			live.printed, live.images = lines, images
 			local ok, results = host.timed(M.call_seconds, function()
 				return table.pack(chunk())
 			end)
 			live.printed, live.images = outer, outer_images
 			if not ok then
+				if stage and stage_snap then
+					context.restore_stage(stage, stage_snap)
+				end
 				table.insert(lines, "error: " .. tostring(results))
 			else
 				for i = 1, results.n do
@@ -1770,19 +1795,29 @@ type ConversationFields = {
 	on_answer: ((Conversation) -> ())?,
 	permission: PermissionHooks?,
 	replies: number?,
+	ids: any,
+	budget: any,
+	prefix: any,
 }
 type Conversation = typeof(setmetatable({} :: ConversationFields, Conversation))
 type State = "idle" | "ready" | "owing"
-type Operation = "say" | "reply" | "answer" | "restart"
+type Operation = "say" | "reply" | "answer" | "restart" | "edit"
 
 local allowed: { [State]: { [Operation]: boolean } } = {
-	idle = { say = true, restart = true },
-	ready = { say = true, restart = true, reply = true },
+	idle = { say = true, restart = true, edit = true },
+	ready = { say = true, restart = true, reply = true, edit = true },
 	owing = { answer = true },
 }
 
 function Conversation.new(model: string?): Conversation
-	return setmetatable({ steps = {}, model = model, on_answer = nil }, Conversation)
+	return setmetatable({
+		steps = {},
+		model = model,
+		on_answer = nil,
+		ids = context.new_ids(),
+		budget = context.new_budget(),
+		prefix = context.new_prefix(),
+	}, Conversation)
 end
 
 local function owed(steps: { Step }): { Step }
@@ -1881,7 +1916,7 @@ local function step_parts(step: Step): { Part }?
 	return if step.type == "function_result" then step.result else step.content
 end
 
-local function trim_media(steps: { Step })
+local function trim_media(steps: { Step }): boolean
 	local total = 0
 	local last_step, last_part = 0, 0
 	for i, step in steps do
@@ -1893,8 +1928,9 @@ local function trim_media(steps: { Step })
 		end
 	end
 	if total <= M.session_image_bytes then
-		return
+		return false
 	end
+	local trimmed = false
 	for i = 1, last_step do
 		if total <= M.session_image_bytes then
 			break
@@ -1924,6 +1960,7 @@ local function trim_media(steps: { Step })
 					steps[i] = cloned_step
 				end
 				total -= #(part.data :: string)
+				trimmed = true
 				updated[j] = {
 					type = "text",
 					text = ("[earlier %s omitted to stay within the request size limit]"):format(part.type),
@@ -1931,6 +1968,7 @@ local function trim_media(steps: { Step })
 			end
 		end
 	end
+	return trimmed
 end
 
 function Conversation.answer(self: Conversation, run: (Step) -> (string, boolean?, { Part }?))
@@ -1952,8 +1990,8 @@ function Conversation.answer(self: Conversation, run: (Step) -> (string, boolean
 			{ type = "function_result", call_id = call.id, name = call.name, is_error = failed or nil, result = result })
 	end
 	table.move(results, 1, #results, #self.steps + 1, self.steps)
-	if added_media then
-		trim_media(self.steps)
+	if added_media and trim_media(self.steps) then
+		context.mark_reduced(self.budget, false)
 	end
 	if self.on_answer then
 		self.on_answer(self)
@@ -1975,6 +2013,7 @@ function Conversation.restart(self: Conversation, text: string, tail: { Step }?)
 	if tail then
 		table.move(tail, 1, #tail, 2, self.steps)
 	end
+	context.mark_reduced(self.budget, true)
 end
 
 function Conversation.fork(self: Conversation, upto: number?): Conversation
@@ -1987,11 +2026,11 @@ function Conversation.fork(self: Conversation, upto: number?): Conversation
 	return copy
 end
 
-function Conversation.problem(self: Conversation): string?
+local function steps_problem(steps: { Step }): string?
 	local open: { [string]: boolean } = {}
 	local unanswered = 0
 	local phase: "model" | "results" = "model"
-	for i, step in self.steps do
+	for i, step in steps do
 		if type(step) ~= "table" then
 			return ("step %d is not a step"):format(i)
 		elseif i == 1 and step.type ~= "user_input" then
@@ -2023,13 +2062,120 @@ function Conversation.problem(self: Conversation): string?
 	return nil
 end
 
+function Conversation.problem(self: Conversation): string?
+	return steps_problem(self.steps)
+end
+
+function Conversation.turns(self: Conversation)
+	return context.index_turns(self.steps, self.ids)
+end
+
+local function checked_edit(prefix: string, updated: { Step }?, saved: number?, err: string?): ({ Step }, number)
+	if not updated then
+		error(prefix .. ": " .. tostring(err), 0)
+	end
+	local problem = steps_problem(updated)
+	if problem then
+		error(prefix .. ": " .. problem, 0)
+	end
+	return updated, saved :: number
+end
+
+function Conversation.replace_result(self: Conversation, id: any, replacement: string): number
+	expect(self, "edit")
+	local updated, saved = checked_edit("conversation", context.replace_result(self.steps, self.ids, id, replacement))
+	self.steps = updated
+	context.mark_reduced(self.budget, false)
+	return saved
+end
+
+function Conversation.collapse(self: Conversation, from_id: any, to_id: any, summary: string): number
+	expect(self, "edit")
+	local updated, saved = checked_edit("conversation", context.collapse_turns(self.steps, self.ids, from_id, to_id, summary))
+	self.steps = updated
+	context.mark_reduced(self.budget, false)
+	return saved
+end
+
+local function active_context(): (Conversation, { Step }, any, string)
+	local talk: Conversation? = live.talk
+	if not talk then
+		error("ctx: no active conversation", 0)
+	end
+	local stage = live.stage
+	return talk, if stage then stage.draft else talk.steps, stage, live.system or ""
+end
+
+local function run_ctx_edit(
+	kind: string,
+	label: string,
+	apply_direct: (Conversation) -> number,
+	apply_staged: ({ Step }, any) -> ({ Step }?, number?, string?)
+): string
+	local talk, draft, stage = active_context()
+	if not stage then
+		local saved = apply_direct(talk)
+		progress(("  ctx %s %s (-%d B)"):format(kind, label, saved))
+		return ("%s %s (-%d bytes)"):format(if kind == "replace" then "replaced" else "collapsed", label, saved)
+	end
+	local updated, saved = checked_edit("ctx." .. kind, apply_staged(draft, talk.ids))
+	stage.draft = updated
+	stage.status = "dirty"
+	progress(("  ctx %s %s (-%d B)"):format(kind, label, saved))
+	return ("staged %s %s (-%d bytes)"):format(kind, label, saved)
+end
+
+M.ctx = table.freeze({
+	list = function()
+		local talk, draft = active_context()
+		return context.index_turns(draft, talk.ids)
+	end,
+	read = function(id: any): string
+		local talk, draft = active_context()
+		local text, err = context.read_entry(draft, talk.ids, id)
+		if not text then
+			error("ctx.read: " .. tostring(err), 0)
+		end
+		return text
+	end,
+	replace = function(id: any, summary: any): string
+		local label = "#" .. tostring(context.parse_id(id) or id)
+		return run_ctx_edit("replace", label, function(talk)
+			return talk:replace_result(id, summary)
+		end, function(draft, ids)
+			return context.replace_result(draft, ids, id, summary)
+		end)
+	end,
+	collapse = function(from_id: any, to_id: any, summary: any): string
+		local label = ("#%s..#%s"):format(tostring(context.parse_id(from_id) or from_id), tostring(context.parse_id(to_id) or to_id))
+		return run_ctx_edit("collapse", label, function(talk)
+			return talk:collapse(from_id, to_id, summary)
+		end, function(draft, ids)
+			return context.collapse_turns(draft, ids, from_id, to_id, summary)
+		end)
+	end,
+	stats = function()
+		local talk, draft, stage, system = active_context()
+		local effective = if stage then (context.commit_stage(talk.steps, stage)) else talk.steps
+		local bytes = context.payload_bytes(system, tool_specs(), effective)
+		return context.snapshot(talk.budget, talk.prefix, effective, talk.ids, bytes, M.compact_at, #draft)
+	end,
+})
+
 local function ask(system: string, talk: Conversation, effort: string?): Reply
 	local state = talk:state()
 	local problem = if state == "ready" then talk:problem() else "it is " .. state .. ", not ready"
 	if problem then
 		error("this conversation cannot be sent: " .. problem, 0)
 	end
-	return M.request(system, talk.steps, talk.model, effort)
+	local specs = tool_specs()
+	local payload_bytes = context.payload_bytes(system, specs, talk.steps)
+	context.record_prefix(talk.prefix, system, specs, talk.steps)
+	local reply = M.request(system, talk.steps, talk.model, effort)
+	if reply.usage then
+		context.observe_usage(talk.budget, reply.usage.initial_input_tokens, payload_bytes)
+	end
+	return reply
 end
 
 M.compact_prompt = table.concat({
@@ -2043,6 +2189,8 @@ M.compact_prompt = table.concat({
 	"- exact path: why it matters, what was changed",
 	"## Errors and fixes",
 	"- the error, and how it was fixed",
+	"## Ruled out",
+	"- dead ends, rejected approaches, and commands or queries already tried with why they failed (do not retry)",
 	"## Learned",
 	"- facts about this project that were costly to find out: commands, conventions, traps",
 	"## Done",
@@ -2052,9 +2200,10 @@ M.compact_prompt = table.concat({
 	"## Next step",
 	"- the single next action",
 	"",
-	"Keep exact file paths, commands, error text, identifiers and numbers. Keep the user's corrections and "
-		.. "instructions. If the conversation starts with an earlier checkpoint, merge it: keep what is still "
-		.. "true, drop what is not, and do not copy it over unchanged.",
+	"Keep exact file paths, commands, error text, identifiers and numbers. Distinguish verified facts and values "
+		.. "from unverified assumptions. Keep the user's corrections and instructions. Do not drop settled details "
+		.. "that would force re-reading files or repeating work. If the conversation starts with an earlier checkpoint, "
+		.. "merge it: keep what is still true, drop what is not, and do not copy it over unchanged.",
 }, "\n")
 
 M.resume_prompt = "Earlier turns were replaced by the checkpoint above, written by you. Treat it as established "
@@ -2172,6 +2321,81 @@ function M.checks(...: FinishCheck?): FinishCheck
 	end
 end
 
+local function append_notice(steps: { Step }, ids: any, notice: string)
+	local idx = #steps
+	if idx == 0 then
+		return
+	end
+	local step = steps[idx]
+	if step.type ~= "function_result" and step.type ~= "user_input" then
+		return
+	end
+	local updated = table.clone(step)
+	local parts = table.clone((if step.type == "function_result" then step.result else step.content) or {})
+	table.insert(parts, { type = "text", text = notice })
+	if step.type == "function_result" then
+		updated.result = parts
+	else
+		updated.content = parts
+	end
+	if ids.step_ids[step] then
+		ids.step_ids[updated] = ids.step_ids[step]
+	end
+	steps[idx] = updated
+end
+
+local function is_overflow_error(err: any): boolean
+	local check_overflow = M.provider.is_context_overflow
+	if not check_overflow then
+		return false
+	end
+	local status_text, detail = tostring(err):match("^the model request failed %((%d+)%): (.+)$")
+	local status = if status_text then tonumber(status_text) else nil
+	return status ~= nil and detail ~= nil and check_overflow(status, detail)
+end
+
+local function recover_overflow(system: string, talk: Conversation): boolean
+	local before = context.steps_bytes(talk.steps)
+	if #context.index_turns(talk.steps, talk.ids) > 2 then
+		M.compact(system, talk)
+		if context.steps_bytes(talk.steps) < before then
+			return true
+		end
+	end
+	local fallbacks: { { label: string, run: ({ Step }, any) -> ({ Step }?, number) } } = {
+		{ label = "trimmed oversized tail results", run = context.shrink_tail_results },
+		{ label = "trimmed bulky earlier results", run = function(steps, ids) return context.evict_bulky_results(steps, ids, 0.5) end },
+		{ label = "omitted oldest turns after overflow", run = context.drop_oldest_turns },
+	}
+	for _, fallback in fallbacks do
+		local updated, saved = fallback.run(talk.steps, talk.ids)
+		if updated and saved > 0 then
+			talk.steps = updated
+			context.mark_reduced(talk.budget, false)
+			progress(("  %s (-%d bytes)"):format(fallback.label, saved))
+			return true
+		end
+	end
+	return false
+end
+
+local function ask_with_recovery(system: string, talk: Conversation): Reply
+	for recoveries = 0, 2 do
+		local ok, result = pcall(ask, system, talk)
+		if ok then
+			return result
+		end
+		if recoveries == 2 or not is_overflow_error(result) or (live.meter and live.meter.reason) then
+			error(result, 0)
+		end
+		progress("  context overflow; attempting automatic recovery")
+		if not recover_overflow(system, talk) then
+			error(result, 0)
+		end
+	end
+	error("unreachable")
+end
+
 local function turn(system: string, talk: Conversation): string?
 	local waited = false
 	local max_replies = M.max_replies
@@ -2187,7 +2411,7 @@ local function turn(system: string, talk: Conversation): string?
 	local spent = talk.replies or 0
 	talk.replies = nil
 	for count = spent + 1, max_replies do
-		local reply = ask(system, talk)
+		local reply = ask_with_recovery(system, talk)
 		local cut_off = reply.status == "incomplete"
 		local calls = talk:reply(reply.steps)
 		if #calls > 0 then
@@ -2197,12 +2421,29 @@ local function turn(system: string, talk: Conversation): string?
 				permission.before_answer()
 			end
 			local terminal = if live.agent and #calls == 1 then find_tool(calls[1].name) else nil
-			talk:answer(function(call)
+			local stage = context.begin_stage(talk.steps)
+			local outer_stage = live.stage
+			live.stage = stage
+			local answer_ok, answer_err = pcall(talk.answer, talk, function(call)
 				if cut_off then
 					return "error: this call was cut off by the output limit and did not run. Send it again, smaller.", true, nil
 				end
 				return run_tool(call)
 			end)
+			live.stage = outer_stage
+			if not answer_ok then
+				error(answer_err, 0)
+			end
+			local committed, edited = context.commit_stage(talk.steps, stage)
+			if edited then
+				talk.steps = committed
+				assert(talk:problem() == nil, "context edit produced invalid history")
+				trim_media(talk.steps)
+				context.mark_reduced(talk.budget, false)
+				if talk.on_answer then
+					talk.on_answer(talk)
+				end
+			end
 			if permission and permission.after_answer(count) then
 				return nil
 			end
@@ -2210,8 +2451,20 @@ local function turn(system: string, talk: Conversation): string?
 			if terminal and terminal.finish_worker and not last.is_error and last.result then
 				return last.result[1].text
 			end
-			if reply.usage and (reply.usage.initial_input_tokens or 0) > M.compact_at then
+			local current_bytes = context.payload_bytes(system, tool_specs(), talk.steps)
+			local decision = context.evaluate_budget(
+				talk.budget,
+				current_bytes,
+				M.compact_at,
+				M.context_mode,
+				M.context_warn,
+				M.context_urgent,
+				M.compact_nudges
+			)
+			if decision.action == "compact" then
 				M.compact(system, talk)
+			elseif decision.notice then
+				append_notice(talk.steps, talk.ids, decision.notice)
 			end
 		elseif cut_off then
 			show_text(reply)
@@ -2241,7 +2494,7 @@ local function turn(system: string, talk: Conversation): string?
 	end
 	talk:say(("You have used all %d replies this task allows. Do not call any more tools. Write your final "
 		.. "report now: what you changed, what you checked, what is left."):format(max_replies))
-	local reply = ask(system, talk)
+	local reply = ask_with_recovery(system, talk)
 	show_text(reply)
 	if #talk:reply(reply.steps) > 0 then
 		talk:abandon("the reply limit was reached")
@@ -2252,7 +2505,14 @@ end
 local started_at: number, started_ns: number = host.wall_time()
 local log_path = (".hx/log/%s-t%dn%09dx%s.json"):format(os.date("%Y%m%d-%H%M%S", started_at), started_at, started_ns,
 	(host.env("TMPDIR") :: string? or ""):match("([%w]+)/*$") or "0")
-local function save(system: string, steps: { Step }, path: string, force: boolean?, replies: number?): (boolean?, string?)
+local function save(
+	system: string,
+	steps: { Step },
+	path: string,
+	force: boolean?,
+	replies: number?,
+	prefix: context.PrefixSummary?
+): (boolean?, string?)
 	if not (live.agent and live.agent.isolated) and (force or host.list(".hx")) then
 		if not host.read(".hx/log/.gitignore") then
 			host.write(".hx/log/.gitignore", "*\n")
@@ -2263,6 +2523,7 @@ local function save(system: string, steps: { Step }, path: string, force: boolea
 			steps = steps,
 			seen = if force then live.seen else nil,
 			replies = if force then replies else nil,
+			prefix = if prefix and prefix.requests > 0 then prefix else nil,
 		}))
 	end
 	return nil, nil
@@ -2284,14 +2545,17 @@ function M.turn(system: string, talk: Conversation)
 	local path: string? = if live.turns > 0 then sub_log(talk) else nil
 	if path and not talk.on_answer then
 		talk.on_answer = function()
-			save(system, talk.steps, path)
+			save(system, talk.steps, path, nil, nil, context.prefix_summary(talk.prefix))
 		end
 	end
+	local outer_talk, outer_system = live.talk, live.system
+	live.talk, live.system = talk, system
 	live.turns += 1
 	local ok, result = pcall(turn, system, talk)
 	live.turns -= 1
+	live.talk, live.system = outer_talk, outer_system
 	if path then
-		save(system, talk.steps, path)
+		save(system, talk.steps, path, nil, nil, context.prefix_summary(talk.prefix))
 	end
 	if not ok then
 		error(result, 0)
@@ -2303,6 +2567,8 @@ M.agent_model = nil :: string?
 M.agent_limit = 8
 M.agent_wait = 270
 M.agent_seconds = 1800
+M.agent_fork_prompt = "You are a forked sub-agent starting from a snapshot of the lead's conversation above. "
+	.. "Focus only on the task below."
 M.agent_prompt = "# Working beside other agents\n\nYou are one of several agents at work in this directory at the same time, each on a task from "
 	.. "the lead agent. The lead reads your last message as your report, checks your work, and sends it back "
 	.. "to you if something is wrong. The other agents are changing other files right now. Change only what your "
@@ -2340,6 +2606,7 @@ type Agent = {
 	model: string?,
 	effort: string?,
 	fresh: boolean,
+	fork: boolean,
 	files: { string }?,
 	artifacts: { string }?,
 	allowance: Allowance?,
@@ -2783,7 +3050,7 @@ local function is_valid_agent_name(name: any): boolean
 end
 
 type AgentOptions = {
-	copy: boolean?, model: string?, effort: string?, fresh: boolean?,
+	copy: boolean?, model: string?, effort: string?, fresh: boolean?, fork: boolean?,
 	workspace: { files: { string } }?, artifacts: { string }?, allowance: Allowance?,
 }
 local function validate_agent(name: string, options: AgentOptions)
@@ -2796,6 +3063,13 @@ local function validate_agent(name: string, options: AgentOptions)
 	assert(options.fresh == nil or type(options.fresh) == "boolean", "fresh must be a boolean")
 	if agent and options.fresh ~= nil then
 		assert(agent.fresh == options.fresh, "agent fresh mode already set")
+	end
+	assert(options.fork == nil or type(options.fork) == "boolean", "fork must be a boolean")
+	if options.fork then
+		assert(options.fresh ~= true and options.workspace == nil, "fork cannot be combined with fresh or workspace")
+	end
+	if agent and options.fork ~= nil then
+		assert(agent.fork == options.fork, "agent fork mode already set")
 	end
 	if options.workspace ~= nil then
 		assert(type(options.workspace) == "table" and options.copy == nil and options.fresh ~= false,
@@ -2836,7 +3110,25 @@ local function named_agent(name: string, config: AgentOptions): Worker
 	if agent then
 		return agent.worker
 	end
-	local talk = Conversation.new()
+	local talk: Conversation
+	if config.fork and live.talk then
+		local source: { Step } = if live.stage then live.stage.draft else live.talk.steps
+		local upto = if live.stage then #source else context.active_turn_start(source) - 1
+		if upto > 0 then
+			local seed = Conversation.new()
+			seed.steps = table.move(source, 1, upto, 1, {})
+			local last = seed.steps[#seed.steps]
+			if last and last.type == "user_input" then
+				seed.steps[#seed.steps] = { type = "user_input", content = table.clone(last.content :: { Part }) }
+			end
+			seed:say(M.agent_fork_prompt)
+			talk = seed
+		else
+			talk = Conversation.new()
+		end
+	else
+		talk = Conversation.new()
+	end
 	sub_log(talk)
 	local worker = table.freeze({
 		name = name,
@@ -2847,6 +3139,7 @@ local function named_agent(name: string, config: AgentOptions): Worker
 		name = name, worker = worker, talk = talk, mode = mode, model = config.model, effort = config.effort,
 		runs = 0, seen = {},
 		fresh = config.fresh == true or mode == "workspace",
+		fork = config.fork == true,
 		files = if config.workspace then table.clone(config.workspace.files) else nil,
 		artifacts = if config.artifacts then table.clone(config.artifacts) else nil,
 		allowance = if config.allowance then table.clone(config.allowance) else nil,
@@ -2867,10 +3160,11 @@ end
 table.insert(M.functions, {
 	name = "agent",
 	lead = true,
-	usage = 'agent(name, {copy?, model?, effort?, fresh?, workspace={files}, artifacts?, allowance={requests?, output_tokens?, seconds?}}?) -> named worker. For separate waits use '
+	usage = 'agent(name, {copy?, fork?, model?, effort?, fresh?, workspace={files}, artifacts?, allowance={requests?, output_tokens?, seconds?}}?) -> named worker. For separate waits use '
 		.. 'r = agent("parser"):send(task), then r:wait(seconds?), wait.any({r, s}, seconds?) or wait.all({r, s}, seconds?). '
 		.. 'Keep handles in globals across calls. Results have id, name, kind (completed, failed, cancelled), report, '
 		.. 'usage (requests, input, cached, output, complete) and optional text, error, patch, artifacts, reason. '
+		.. 'fork seeds the worker with a snapshot of completed turns from your conversation. '
 		.. 'fresh resets history each send. workspace stages only the listed files, implies fresh and requires artifacts as UTF-8 text. '
 		.. 'all returns results in input order. Timeout returns nil. Zero polls without starting queued work. Waits are repeatable. '
 		.. 'r:cancel() asks to stop. Wait before reusing a worker.',
@@ -3173,7 +3467,7 @@ function M.main(): number
 		system = saved_system
 	end
 	talk.on_answer = function()
-		save(system, talk.steps, log_path)
+		save(system, talk.steps, log_path, nil, nil, context.prefix_summary(talk.prefix))
 	end
 	local task = table.concat(host.args, " ")
 
@@ -3229,7 +3523,7 @@ function M.main(): number
 			ok, err = host.try(lead_turn, system, talk, task)
 		end
 		if not restarting then
-			save(system, talk.steps, log_path)
+			save(system, talk.steps, log_path, nil, nil, context.prefix_summary(talk.prefix))
 			report()
 		end
 		if not ok then
@@ -3254,7 +3548,7 @@ function M.main(): number
 			end
 		end
 		if not restarting then
-			save(system, talk.steps, log_path)
+			save(system, talk.steps, log_path, nil, nil, context.prefix_summary(talk.prefix))
 		end
 	end
 

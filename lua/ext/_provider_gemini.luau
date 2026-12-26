@@ -54,6 +54,30 @@ function gemini.http_error(text: string): string?
 	return nil
 end
 
+local overflow_hints = {
+	"context length",
+	"context_length",
+	"maximum number of tokens",
+	"token count exceeds",
+	"input token count",
+	"too many tokens",
+	"prompt is too long",
+	"request payload size exceeds",
+}
+
+function gemini.is_context_overflow(status: any, text: string): boolean
+	if status ~= 400 and status ~= 413 and status ~= 422 then
+		return false
+	end
+	local detail = (gemini.http_error(text) or text):lower()
+	for _, hint in overflow_hints do
+		if detail:find(hint, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
 function gemini.reply(text: string): any
 	local answer, err = json.decode(text)
 	if type(answer) ~= "table" or type(answer.steps) ~= "table" then

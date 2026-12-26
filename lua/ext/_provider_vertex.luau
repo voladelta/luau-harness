@@ -85,6 +85,29 @@ function vertex.http_error(text: string): string?
 	return nil
 end
 
+local overflow_hints = {
+	"context length",
+	"context_length",
+	"maximum number of tokens",
+	"token count exceeds",
+	"input token count",
+	"too many tokens",
+	"request payload size exceeds",
+}
+
+function vertex.is_context_overflow(status: any, text: string): boolean
+	if status ~= 400 and status ~= 413 and status ~= 422 then
+		return false
+	end
+	local detail = (vertex.http_error(text) or text):lower()
+	for _, hint in overflow_hints do
+		if detail:find(hint, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
 function vertex.reply(text: string): any
 	local chunks, err = json.decode(text)
 	if type(chunks) ~= "table" or not chunks[1] then

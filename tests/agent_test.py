@@ -1692,6 +1692,160 @@ end
         self.assertEqual(after["system_instruction"], ask["system_instruction"])
         self.assertEqual(done.stdout, "finished\n")
 
+    def test_ctx_replace_and_collapse_shrink_history_and_log_prefix(self):
+        os.makedirs(os.path.join(self.project, ".hx"), exist_ok=True)
+        done = self.run_hx("inspect", script=[
+            reply([{"type": "thought", "signature": "sig-keep"},
+                   {"type": "function_call", "id": "c1", "name": "lua",
+                    "arguments": {"code": 'return string.rep("BIG_LINE\\n", 200)'}}]),
+            call("lua", {"code": 'return string.rep("SECOND_LINE\\n", 150)'}, "c2"),
+            call("lua", {"code": (
+                "local t = ctx.list()\n"
+                "local r1 = t[2].results[1].id\n"
+                "local full = ctx.read(r1)\n"
+                "assert(#full > 1000)\n"
+                "local msg = ctx.replace(r1, 'short summary of c1')\n"
+                "return msg .. ' | ' .. tostring(ctx.stats())"
+            )}, "c3"),
+            call("lua", {"code": (
+                "local t = ctx.list()\n"
+                "return ctx.collapse(t[2].id, t[3].id, 'collapsed c1 and c2')"
+            )}, "c4"),
+            say("all done"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after_replace = self.model.requests[3]["input"]
+        self.assertEqual(after_replace[1], {"type": "thought", "signature": "sig-keep"})
+        self.assertEqual(after_replace[2]["type"], "function_call")
+        self.assertEqual(after_replace[3]["result"][0]["text"], "short summary of c1")
+        after_collapse = self.model.requests[4]["input"]
+        self.assertIn("collapsed c1 and c2", json.dumps(after_collapse))
+        self.assertNotIn("SECOND_LINE", json.dumps(after_collapse))
+        logs = [f for f in os.listdir(os.path.join(self.project, ".hx", "log")) if f.endswith(".json")]
+        self.assertEqual(len(logs), 1)
+        with open(os.path.join(self.project, ".hx", "log", logs[0])) as f:
+            saved = json.load(f)
+        self.assertGreater(saved["prefix"]["requests"], 1)
+        self.assertGreater(saved["prefix"]["reused_bytes"], 0)
+
+    def test_ctx_staged_edits_roll_back_on_error(self):
+        done = self.run_hx("rollback", script=[
+            call("lua", {"code": 'return string.rep("KEEP_ME\\n", 150)'}, "c1"),
+            call("lua", {"code": (
+                "local t = ctx.list()\n"
+                "ctx.replace(t[2].results[1].id, 'dropped')\n"
+                "error('boom', 0)"
+            )}, "c2"),
+            say("recovered"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after_error = self.model.requests[2]["input"]
+        self.assertIn("KEEP_ME", json.dumps(after_error))
+
+    def test_model_first_budget_notices_and_effective_fallback_compaction(self):
+        self.overlay("M.compact_at = 20000\nM.compact_nudges = 2")
+        done = self.run_hx("budget", script=[
+            call("lua", {"code": 'return string.rep("RAW_NOISE\\n", 300)'}, "c1", input_tokens=13000),
+            call("lua", {"code": (
+                "local t = ctx.list()\n"
+                "return ctx.replace(t[2].results[1].id, 'CLEAN_SUMMARY')"
+            )}, "c2", input_tokens=17000),
+            call("lua", {"code": "return 'step 3'"}, "c3", input_tokens=17500),
+            call("lua", {"code": "return 'step 4'"}, "c4", input_tokens=18000),
+            call("lua", {"code": "return 'step 5'"}, "c5", input_tokens=18500),
+            say("CHECKPOINT"),
+            say("done"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("ctx.list()", json.dumps(self.model.requests[1]["input"][-1]))
+        self.assertIn("nudge 1/2", json.dumps(self.model.requests[3]["input"][-1]))
+        self.assertIn("nudge 2/2", json.dumps(self.model.requests[4]["input"][-1]))
+        compact_req = self.model.requests[5]
+        self.assertIn("replaced by a summary", json.dumps(compact_req["input"][-1]))
+        result_texts = [s["result"][0]["text"] for s in compact_req["input"] if s["type"] == "function_result"]
+        self.assertIn("CLEAN_SUMMARY", result_texts)
+        self.assertFalse(any("RAW_NOISE" in t for t in result_texts))
+
+    def test_context_overflow_recovers_automatically(self):
+        done = self.run_hx("overflow", script=[
+            call("lua", {"code": 'return string.rep("HUGE_OUTPUT\\n", 300)'}, "c1"),
+            (400, {"error": {"message": "The input token count exceeds the maximum number of tokens allowed"}}),
+            say("survived"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "survived\n")
+        self.assertIn("context overflow; attempting automatic recovery", done.stderr)
+        retried = self.model.requests[2]["input"]
+        result_text = retried[-1]["result"][0]["text"]
+        self.assertIn("omitted after context overflow", result_text)
+        self.assertNotIn("HUGE_OUTPUT", result_text)
+
+    def test_agent_fork_seeds_completed_turns_without_open_call(self):
+        self.model.answer = lambda req: say("forked ok") if "use finding" in json.dumps(req["input"][-1]) else None
+        done = self.run_hx("research then fork", script=[
+            call("lua", {"code": 'return "DISCOVERY_TOKEN_42"'}, "c1"),
+            call("lua", {"code": 'local r = agent("worker", {fork = true}):send("use finding") return r:wait().text'}, "c2"),
+            say("lead done"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        worker_reqs = [r for r in self.model.requests if "use finding" in json.dumps(r["input"][-1])]
+        self.assertEqual(len(worker_reqs), 1)
+        steps = worker_reqs[0]["input"]
+        self.assertIn("DISCOVERY_TOKEN_42", json.dumps(steps))
+        self.assertIn("forked sub-agent", json.dumps(steps))
+        self.assertNotIn("c2", json.dumps(steps))
+        self.assertEqual(done.stdout, "lead done\n")
+
+    def test_context_overflow_falls_back_to_evicting_bulky_earlier_results(self):
+        done = self.run_hx("double overflow", script=[
+            call("lua", {"code": 'return string.rep("BULKY_EARLIER\\n", 400)'}, "c1"),
+            call("lua", {"code": 'return string.rep("BULKY_SECOND\\n", 400)'}, "c2"),
+            call("lua", {"code": 'return "ok"'}, "c3"),
+            (400, {"error": {"message": "The input token count exceeds the maximum number of tokens allowed"}}),
+            (400, {"error": {"message": "The input token count exceeds the maximum number of tokens allowed"}}),
+            say("recovered after eviction"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "recovered after eviction\n")
+        self.assertIn("trimmed bulky earlier results", done.stderr)
+        retried = self.model.requests[-1]["input"]
+        result_texts = [s["result"][0]["text"] for s in retried if s["type"] == "function_result"]
+        self.assertTrue(any("omitted after context overflow" in t for t in result_texts))
+
+    def test_ctx_parallel_batch_commits_successful_call_and_rolls_back_failed_call(self):
+        done = self.run_hx("parallel batch", script=[
+            call("lua", {"code": 'return string.rep("FIRST_BULK\\n", 200)'}, "c1"),
+            call("lua", {"code": 'return string.rep("SECOND_BULK\\n", 200)'}, "c2"),
+            reply([
+                {"type": "function_call", "id": "p1", "name": "lua",
+                 "arguments": {"code": "local t = ctx.list() return ctx.replace(t[2].results[1].id, 'PRUNED_FIRST')"}},
+                {"type": "function_call", "id": "p2", "name": "lua",
+                 "arguments": {"code": "local t = ctx.list() ctx.replace(t[3].results[1].id, 'SHOULD_ROLLBACK') error('fail_p2', 0)"}},
+            ]),
+            say("batch ok"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after = self.model.requests[-1]["input"]
+        result_texts = [s["result"][0]["text"] for s in after if s["type"] == "function_result"]
+        self.assertIn("PRUNED_FIRST", result_texts)
+        self.assertTrue(any("SECOND_BULK" in t for t in result_texts))
+        self.assertFalse(any("SHOULD_ROLLBACK" in t for t in result_texts))
+
+    def test_resume_after_ctx_edits(self):
+        os.makedirs(os.path.join(self.project, ".hx"), exist_ok=True)
+        first = self.run_hx("phase one", script=[
+            call("lua", {"code": 'return string.rep("RAW_PHASE_ONE\\n", 200)'}, "c1"),
+            call("lua", {"code": "local t = ctx.list() return ctx.replace(t[2].results[1].id, 'KEPT_FACT_99')"}, "c2"),
+            say("paused"),
+        ])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.run_hx("--resume", "last", "phase two", script=[say("resumed ok")])
+        self.assertEqual(second.returncode, 0, second.stderr)
+        resumed_steps = self.model.requests[-1]["input"]
+        result_texts = [s["result"][0]["text"] for s in resumed_steps if s["type"] == "function_result"]
+        self.assertIn("KEPT_FACT_99", result_texts)
+        self.assertFalse(any("RAW_PHASE_ONE" in t for t in result_texts))
+
     def test_the_model_cannot_leave_the_project(self):
         with open(os.path.join(self.home, "secret"), "w") as f:
             f.write("TOP-SECRET")

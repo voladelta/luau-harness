@@ -20,6 +20,7 @@ call to the next. The code acts through these functions:
 | `see(path)` | puts a file into the call's result, after the text, for the model to look at: a PNG, JPEG or WebP image, at most `M.image_bytes` (5 MiB, as base64), or a PDF, Word, PowerPoint, Excel or OpenDocument file, at most `M.document_bytes` (20 MiB, as base64), which Gemini reads itself, text, tables and pictures. One call shows `M.images_per_call` (8) files and `M.call_image_bytes` (20 MiB, as base64) at most; past `M.session_image_bytes` (60 MiB, as base64) across a conversation, the oldest earlier files are dropped from history so stateless requests stay within the API's size limit. `M.vision = false` turns it away for a model that takes none |
 | `skill(name?)` | a skill's instructions, by name; with no name, or a name no skill has, the list of skills to pick from (see [Skills](skills.md)) |
 | `ext(name)` | an extension's table of functions |
+| `ctx` | when `M.context_mode == "edit"` (default), `ctx.list()`, `ctx.read(id)`, `ctx.replace(id, summary)`, `ctx.collapse(from_id, to_id, summary)` and `ctx.stats()` inspect and shrink completed turns and tool results |
 | `agent(name, options?)` | returns a named worker. `worker:send(task)` returns a request with repeatable waits |
 | `wait.any(requests, seconds?)`, `wait.all(requests, seconds?)` | wait for one result or an ordered list. A timeout returns `nil` |
 | `agents(tasks)` | gives each task to an agent, all at work at the same time, and returns their reports (see [Agents](agents.md)) |
@@ -187,19 +188,31 @@ with nothing but thoughts is asked for again.
 Requests that fail with 408, 409, 429 or 5xx, or get no answer, are tried five times
 with jittered backoff, respecting `Retry-After` when larger.
 
-When a reply's prompt passes `M.compact_at` tokens (150,000; for a reply in segments, the first segment's prompt,
-since each later one counts the earlier output again), the loop compacts once that reply's tool calls are
-answered. It keeps the newest turns as they were, as many whole replies with their results as fit in
-`M.compact_keep` (0.3) of the conversation, counted in bytes of JSON, and asks the model, on a fork that holds
-only the older part, for a checkpoint (`M.compact_prompt`) at `M.compact_effort` (default `low`).
-The conversation restarts with that checkpoint followed by `M.resume_kept_prompt`, or `M.resume_prompt` when
-nothing was kept. `M.resume_text` also lists globals set by the model's code. Those globals survive compaction
-even when the checkpoint omits them. The kept turns follow.
-If no summary comes back, or it is no shorter than what it would replace, the conversation is
-kept and compacted after a later reply.
+When a reply's prompt approaches `M.compact_at` tokens (150,000; for a reply in segments, the first segment's prompt,
+since each later one counts the earlier output again), the loop tracks calibrated token growth (from observed
+`initial_input_tokens` and an EMA of bytes per token, marked stale after any edit or compaction) plus the largest
+recent turn jump. Under `M.context_mode = "edit"` (default), the loop appends a tail-only notice at `M.context_warn`
+(0.6) and up to `M.compact_nudges` (3) urgent nudges at `M.context_urgent` (0.8) or when the next turn could cross
+`M.compact_at`, letting the model prune completed turns with `ctx.replace` or `ctx.collapse` first. Edits stage during
+a `lua` call, roll back if the call fails, enforce a shrink gate, and keep untouched `thought` and `function_call`
+steps intact. Setting `M.context_mode = "notices"` keeps tail notices without exposing `ctx`; `"off"` disables notices.
+The built-in `context` skill provides cache-aware editing rules.
+
+If `initial_input_tokens` passes `M.compact_at`, or urgent nudges are exhausted without shrinking below the headroom
+margin, the loop falls back to `M.compact` over the edited effective conversation. It keeps the newest turns as they
+were, as many whole replies with their results as fit in `M.compact_keep` (0.3) of the conversation, counted in bytes
+of JSON, and asks the model, on a fork that holds only the older part, for a checkpoint (`M.compact_prompt`) at
+`M.compact_effort` (default `low`). The conversation restarts with that checkpoint followed by `M.resume_kept_prompt`,
+or `M.resume_prompt` when nothing was kept. `M.resume_text` also lists globals set by the model's code. Those globals
+survive compaction even when the checkpoint omits them. The kept turns follow. If no summary comes back, or it is no
+shorter than what it would replace, the conversation is kept and compacted after a later reply. If a provider rejects a
+request with a context-overflow error (`provider.is_context_overflow`), the loop attempts automatic recovery by
+compacting or trimming oversized tail tool results (preserving spill paths) and retrying before failing the turn.
 
 Caching is Gemini's own implicit kind, and the loop keeps a prefix that only grows: the system prompt is built
-once per run, the tool description never changes, JSON keys are sorted, and the history is only appended to unless earlier files have to be dropped past `M.session_image_bytes`. The
+once per run, the tool description never changes, JSON keys are sorted, and the history is only appended to unless
+edited through `ctx` or earlier files have to be dropped past `M.session_image_bytes`. Each `.hx/log/*.json` save
+records a `prefix` reuse summary (`requests`, `reused_bytes`, `total_bytes`, `ratio`). The
 line at the end of a run gives the replies, the tokens in, those read from the cache (`total_cached_tokens`), and
 the tokens out, thoughts included. A run that used several models, a
 sub-agent on another say, gets such a line for each, headed by the model's name: their prices differ, so one sum
@@ -226,8 +239,8 @@ in a `Conversation` whose state is read off its steps, and each operation is leg
 
 | State | History | Allowed operations |
 |---|---|---|
-| `idle` | Empty or a finished reply | `say`, `restart` |
-| `ready` | User input or a complete batch of results | `say`, `restart`, `reply` |
+| `idle` | Empty or a finished reply | `say`, `restart`, `edit` |
+| `ready` | User input or a complete batch of results | `say`, `restart`, `reply`, `edit` |
 | `owing` | At least one unanswered call | `answer` |
 
 `abandon` answers every outstanding call with an error and otherwise does nothing. A fork, a restored
