@@ -25,13 +25,15 @@ call to the next. The code acts through these functions:
 | `wait.any(requests, seconds?)`, `wait.all(requests, seconds?)` | wait for one result or an ordered list. A timeout returns `nil` |
 | `agents(tasks)` | gives each task to an agent, all at work at the same time, and returns their reports (see [Agents](agents.md)) |
 
-`host.*` and `json.*` are there too, for working on raw data. The tool's description asks the model to do a
-task's logic and data in Luau, to run programs for what programs do, joining them through `host.sh`'s list form
-and `input`, and to write a script in another language only for a library neither Luau nor the system's tools
-have. The system prompt asks the model, when the wall denies a program the task needs, to name the path for
-`--ro`. It asks it to do the task as its instructions say and, when the task is unclear or would take a step
-it did not ask for, to stop and end its reply with a question; never to sleep or poll for something outside its
-control, such as a market or a deploy, but to report and ask whether to wait.
+`host.*` and `json.*` are there too, for working on raw data. Both the system prompt and the tool's description
+steer the model to write logic, parsing and transforms directly in Luau—not inline `python3 -c`, heredocs, `awk`
+or `jq` through `bash()`, `run()` or `host.sh()`—running external programs for builds, tests, git and CLI tools,
+and reaching for Python or another language only when Luau, its extensions and system tools lack what the task
+needs (or to run the project's own scripts and tests). The system prompt asks the model, when the wall denies a
+program the task needs, to name the path for `--ro`. It asks it to do the task as its instructions say and, when
+the task is unclear or would take a step it did not ask for, to stop and end its reply with a question; never to
+sleep or poll for something outside its control, such as a market or a deploy, but to report and ask whether to
+wait.
 
 Use `assert(host.read(path))` and `assert(host.write(path, text))` to turn a raw `nil, error` into an
 exception. A successful raw write updates the revision remembered by `write`. An exception stops the call

@@ -386,6 +386,8 @@ lua("survivor_a, survivor_b = nil, nil")
 
 has("tool teaches checked commands", description, "run(command, opts?)")
 has("tool teaches checked reads", description, "assert(host.read(")
+has("tool nudges Luau over inline python in bash", description, "not python3 -c")
+has("tool allows Python when Luau lacks support", description, "Reach for Python or another language only when")
 for _, name in { "bash(command, timeout?)", "read(path, offset?, limit?)", "write(path, content)", "edit(path, old, new, all?)", "see(path)", "ext(name)", "[==[" } do
 	check("the tool describes " .. name, description:find(name, 1, true) ~= nil, true)
 end
@@ -456,6 +458,8 @@ raises("a path as an extension name", "letters, digits", loop.ext, "../x")
 host.write(".hx/ext/_x.luau", "-- shared code\nreturn { two = function() return 2 end }\n")
 check("a helper extension loads", loop.ext("_x").two(), 2)
 local prompt = loop.system_prompt()
+has("the prompt nudges Luau over inline python", prompt, "do not run inline python/python3")
+has("the prompt allows Python when Luau lacks support", prompt, "Use Python or another language only when Luau")
 has("the prompt discourages paging datasets", prompt, "avoid paging raw rows into context")
 has("grep takes a regex", prompt, "grep(pattern, opts) uses regexes")
 has("files takes a glob", prompt, "files(glob) lists files matching a glob")

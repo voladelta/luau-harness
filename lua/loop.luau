@@ -986,9 +986,10 @@ M.functions = {
 	},
 	{
 		name = "bash",
-		usage = "bash(command, timeout?) -> text: runs a bash command in the project directory, a new shell each "
-			.. "time, and returns stdout and stderr together, then [exit N], for you to read. Output you will use "
-			.. "as data comes from run or host.sh. The command is killed after timeout "
+		usage = "bash(command, timeout?) -> text: runs a bash command (builds, tests, git, CLI tools) in the project "
+			.. "directory, a new shell each time, and returns stdout and stderr together, then [exit N], for you to "
+			.. "read. Do not use bash() to run inline python/python3, awk or jq scripts when Luau can do the work. "
+			.. "Output you will use as data comes from run or host.sh. The command is killed after timeout "
 			.. "seconds (default 120). A process left in the background must send its output to a file, and is "
 			.. "killed when this session ends, daemons included: nothing you start outlives it.",
 		run = function(command: any, timeout: any): string
@@ -1272,7 +1273,8 @@ local scratch = setmetatable({}, { __index = lookup })
 
 local function lua_description(): string
 	local lines = {
-		"Run Luau in the project directory. Print or return values to see them. Tables display as JSON, "
+		"Run Luau in the project directory; write logic, parsing, transforms and data work in Luau instead of "
+			.. "shelling out to python/python3 or jq. Print or return values to see them. Tables display as JSON, "
 			.. "custom text or keyed Luau tables. Globals persist across calls (omit local). "
 			.. "Calls stop after " .. M.call_seconds .. " seconds. Results over "
 			.. M.output_limit .. " bytes show both ends and a path to the full output.",
@@ -1300,8 +1302,10 @@ local function lua_description(): string
 	table.insert(lines, "- host.read(path) -> text or nil,error. host.write(path, text) -> true or nil,error. "
 		.. "Use assert to retain errors: rows = json.decode(assert(host.read('rows.json'))). "
 		.. "Also host.list(dir), host.env(name), json.encode(value, {indent?}). List primitives with for name in host do.")
-	table.insert(lines, "Use Luau for logic, parsing and formatting. Run programs for builds, tests, git and "
-		.. "conversions. Use another language only for libraries unavailable in Luau or system tools. Pass data via stdin or a file.")
+	table.insert(lines, "Write Luau (with json, host.read/write/walk and ext('bytes'|'text'|'path'|'csv'|'data'|'search'|'http')) "
+		.. "for logic, parsing, formatting and file work—not python3 -c, heredocs, awk or jq in bash()/run(). "
+		.. "Run programs for builds, tests, git and project commands. Reach for Python or another language only when "
+		.. "Luau, its extensions and system tools do not support what you need; pass data via stdin or a file.")
 	table.insert(lines, "Errors stop the call. Prior effects and printed output remain. Long brackets "
 		.. "[==[like this]==] need no escaping and drop an initial newline.")
 	return table.concat(lines, "\n")
@@ -1718,6 +1722,11 @@ function M.system_prompt(): string
 		"# Tools\n\n"
 			.. "- Read AGENTS.md and README.md first if they exist in the project, unless the user asks not to, so you "
 			.. "follow the project's conventions and know its layout before exploring further."
+			.. "\n- Write Luau directly in lua() for logic, math, parsing, formatting, JSON/CSV/text transforms, file "
+			.. "generation and joining command outputs; do not run inline python/python3, node, perl, awk or jq "
+			.. "scripts (such as python3 -c or heredocs) through bash(), run() or host.sh(). Use Python or another "
+			.. "language only when Luau, its built-in extensions and system tools lack a library or capability the "
+			.. "task needs, or to run the project's own scripts and tests."
 			.. "\n- Use read(), not bash() with cat, sed, head or tail, to inspect source and prose files; its offset "
 			.. "and limit read a range of lines or go on through a large file. Read a file before you edit it, unless "
 			.. "you wrote or edited it yourself in this session."
