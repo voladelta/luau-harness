@@ -30,7 +30,7 @@ type Request = {
 type Provider = {
 	stable_prefix: boolean?,
 	request: (Request, string?) -> any,
-	reply: (string) -> Reply,
+	reply: (string, Request?) -> Reply,
 	http_error: ((string) -> string?)?,
 	is_context_overflow: ((any, string) -> boolean)?,
 	xhigh: { [string]: boolean }?,
@@ -1596,7 +1596,7 @@ local function post(request: Request, continuation: string?): Reply
 		end
 		local status, text, retry_after = host.post("session", body, { timeout = M.request_seconds, model = model })
 		if status == 200 then
-			local reply = M.provider.reply(text)
+			local reply = if host.chat_profile then M.provider.reply(text, request) else M.provider.reply(text)
 			if type(reply) == "table" then
 				count_usage(reply, model)
 			end
@@ -1609,7 +1609,7 @@ local function post(request: Request, continuation: string?): Reply
 			status, text = "empty reply", "the model sent a reply with nothing in it"
 		end
 		local transient = type(status) ~= "number" or status == 408 or status == 409 or status == 429 or status >= 500
-		if not transient or attempt == attempts then
+		if not transient or attempt == attempts or (host.chat_profile and (retry_after or 0) > 120) then
 			error(("the model request failed (%s): %s"):format(tostring(status or "no response"), error_message(text)), 0)
 		end
 		if meter then
@@ -2519,6 +2519,7 @@ local function save(
 		end
 		return host.write(path, json.encode({
 			system = system,
+			chat_profile = host.chat_profile,
 			started_on = if M.provider.stable_prefix then started_on else nil,
 			steps = steps,
 			seen = if force then live.seen else nil,
@@ -2956,7 +2957,7 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 		error: string?,
 	}? = nil
 	if returned then
-		local decoded: any = json.decode(text)
+		local decoded: any = json.decode(text, host.chat_profile ~= nil)
 		if type(decoded) == "table" and type(decoded.steps) == "table" then
 			done = decoded
 		end
@@ -3402,10 +3403,11 @@ end
 
 function M.resumed(talk: Conversation, named: string): string?
 	local path = M.resume_log(named)
-	local ok, saved = pcall(json.decode, or_raise(host.read(path)))
+	local ok, saved = pcall(json.decode, or_raise(host.read(path)), host.chat_profile ~= nil)
 	if not ok or type(saved) ~= "table" or type(saved.steps) ~= "table" then
 		error(("--resume: %s is not a conversation hx saved"):format(path), 0)
 	end
+	assert(saved.chat_profile == host.chat_profile, "--resume requires the original ChatGPT profile and provider")
 	local date = saved.started_on
 	if M.provider.stable_prefix and type(date) == "string" and string.match(date, "^%d%d%d%d%-%d%d%-%d%d$") then
 		started_on = date

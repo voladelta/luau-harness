@@ -37,7 +37,8 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `HX_PROVIDER` | [Provider](providers.md) name. Choose `gemini`, `vertex`, `deepseek` or a custom endpoint name | `vertex` if `HX_VERTEX_PROJECT` is set, otherwise `gemini` |
+| `HX_PROVIDER` | [Provider](providers.md) name. Choose `gemini`, `vertex`, `deepseek`, `chatsub` or a custom endpoint name | `vertex` if `HX_VERTEX_PROJECT` is set, otherwise `gemini` |
+| `HX_CHATSUB_PROFILE` | Required [ChatGPT profile](providers.md#chatgpt-plan) for `chatsub`. Use `hx chatsub login PROFILE` first | |
 | `DEEPSEEK_API_KEY` | Bearer key for [DeepSeek](providers.md#deepseek) and its [tools](extensions.md#deepseek-tools) | |
 | `HX_DEEPSEEK_URL` | Trusted override for sessions and vision | `https://api.deepseek.com/responses` |
 | `HX_DEEPSEEK_SEARCH_URL`, `HX_DEEPSEEK_FETCH_URL`, `HX_DEEPSEEK_OCR_URL` | Trusted tool overrides. Each receives the DeepSeek key | `https://api.deepseek.com/v1/tools/` followed by `search`, `fetch` or `ocr` |

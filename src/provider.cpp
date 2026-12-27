@@ -7,6 +7,7 @@
 #include <string_view>
 #include <utility>
 
+#include "chatsub.h"
 #include "sys.h"
 
 namespace hx {
@@ -49,7 +50,12 @@ Provider resolve_provider(const Options& options) {
     Provider provider;
     provider.name = env_or("HX_PROVIDER", project.empty() ? "gemini" : "vertex");
     auto& session = provider.session;
-    if (provider.name == "deepseek") {
+    if (provider.name == "chatsub") {
+        provider.model = options.model.value_or("");
+        provider.key_optional = true;
+        session.url = chatsub::kResponsesUrl;
+        session.auth = Auth::Bearer;
+    } else if (provider.name == "deepseek") {
         provider.model = options.model.value_or("deepseek-flash");
         session.url = env_or("HX_DEEPSEEK_URL", "https://api.deepseek.com/responses");
         session.auth = Auth::Bearer;

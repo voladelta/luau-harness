@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 project(
   hx
-  VERSION 0.3.0
+  VERSION 0.4.0
   DESCRIPTION "A small coding-agent host: a Luau VM, one tool that runs Luau, one sandbox"
   LANGUAGES CXX)
 
@@ -54,6 +54,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(luau yyjson)
 
 find_package(CURL REQUIRED)
+find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
 
 function(hx_embed var path)
   file(READ ${path} source)
@@ -102,9 +103,9 @@ foreach(path IN LISTS HX_INIT_FILES)
 endforeach()
 configure_file(src/embedded.h.in embedded.h @ONLY)
 
-add_executable(hx src/main.cpp src/cli.cpp src/provider.cpp src/config.cpp src/vm.cpp src/host.cpp src/host_files.cpp src/host_sh.cpp src/json.cpp src/sandbox.cpp)
+add_executable(hx src/chatsub.cpp src/main.cpp src/cli.cpp src/provider.cpp src/config.cpp src/vm.cpp src/host.cpp src/host_files.cpp src/host_sh.cpp src/json.cpp src/sandbox.cpp)
 target_include_directories(hx PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(hx PRIVATE Luau.Compiler Luau.VM yyjson CURL::libcurl)
+target_link_libraries(hx PRIVATE Luau.Compiler Luau.VM yyjson CURL::libcurl OpenSSL::Crypto)
 target_compile_options(
   hx
   PRIVATE -Wall

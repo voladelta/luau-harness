@@ -35,7 +35,9 @@
 #include <utility>
 #include <vector>
 
+#include "chatsub.h"
 #include "host_internal.h"
+#include "http_response.h"
 #include "lua.h"
 #include "luacode.h"
 #include "lualib.h"
@@ -147,27 +149,6 @@ constexpr std::size_t kMaxSpawned = 64;
 constexpr char kReturned = '+';
 constexpr char kRaised = '-';
 constexpr std::size_t kHeaderSize = 1 + sizeof(std::uint64_t);
-
-struct ResponseBuffer {
-    std::string body;
-    bool too_large = false;
-};
-
-// NOLINTNEXTLINE(misc-const-correctness)
-std::size_t on_body(char* data, std::size_t size, std::size_t count, void* user) noexcept {
-    auto* out = static_cast<ResponseBuffer*>(user);
-    if (size != 0 && count > (kMaxResponse - out->body.size()) / size) {
-        out->too_large = true;
-        return 0;
-    }
-    const std::size_t bytes = size * count;
-    try {
-        out->body.append(data, bytes);
-    } catch (...) {
-        return 0;
-    }
-    return bytes;
-}
 
 int on_progress(void* /*user*/, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/, curl_off_t /*ultotal*/,
                 curl_off_t /*ulnow*/) noexcept {
@@ -519,7 +500,7 @@ int Host::l_post(lua_State* L) {
         luaL_error(L, "host.post: no endpoint %s; the endpoints are %s", std::string(name).c_str(), known.c_str());
     }
     luaL_checktype(L, 2, LUA_TSTRING);
-    const double timeout = within_limit(host.deadline_, option(L, 3, "timeout", 600));
+    double timeout = within_limit(host.deadline_, option(L, 3, "timeout", 600));
     raise_if_signaled(L);
     if (found->key.empty() && !found->key_env.empty()) {
         return fail(L, std::format("no {}: hx was started without one, so host.post cannot reach the {} endpoint",
@@ -555,13 +536,30 @@ int Host::l_post(lua_State* L) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(length));
 
     std::unique_ptr<curl_slist, SlistDeleter> headers;
-    if (!found->key.empty()) {
+    const auto* chat = name == kSessionEndpoint && host.config_.chat ? &host.config_.chat.value() : nullptr;
+    if (chat) {
+        const double started = now();
+        try {
+            auto token = chat->authorize({body, length}, timeout);
+            add_header(headers, "Authorization: Bearer " + token);
+            add_header(headers, "Accept: text/event-stream");
+        } catch (const std::exception& error) {
+            luaL_error(L, "%s", error.what());
+        }
+        timeout -= now() - started;
+        if (timeout <= 0) {
+            luaL_error(L, "ChatGPT request stopped");
+        }
+    } else if (!found->key.empty()) {
         add_header(headers, std::format("{}{}", key_header(found->auth), found->key));
     }
     std::string content_type = "application/json";
     if (!lua_isnoneornil(L, 3)) {
         lua_getfield(L, 3, "boundary");
         if (!lua_isnil(L, -1)) {
+            if (chat) {
+                luaL_error(L, "ChatGPT requests require JSON");
+            }
             const std::string_view boundary = check_cstring(L, -1);
             if (boundary.empty() || boundary.size() > 70 ||
                 boundary.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") !=
@@ -573,7 +571,7 @@ int Host::l_post(lua_State* L) {
         lua_pop(L, 1);
     }
     add_header(headers, "Content-Type: " + content_type);
-    ResponseBuffer response;
+    HttpResponse response(kMaxResponse);
     std::array<char, CURL_ERROR_SIZE> error_buffer{};
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 #if LIBCURL_VERSION_NUM >= 0x075500
@@ -585,7 +583,7 @@ int Host::l_post(lua_State* L) {
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 60L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 30L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, on_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, HttpResponse::receive);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(kMaxResponse));
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, on_progress);
@@ -597,8 +595,11 @@ int Host::l_post(lua_State* L) {
     if (!host.config_.ca_bundle.empty()) {
         curl_easy_setopt(curl, CURLOPT_CAINFO, host.config_.ca_bundle.c_str());
     }
+    if (chat && chat->quota->load() == chatsub::Quota::Exhausted) {
+        luaL_error(L, "%s", chatsub::kUsageLimit);
+    }
     const CURLcode code = curl_easy_perform(curl);
-    long status = 0;
+    auto& status = response.status;
     curl_off_t retry_after = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &retry_after);
@@ -612,7 +613,19 @@ int Host::l_post(lua_State* L) {
         if (code == CURLE_FILESIZE_EXCEEDED || (code == CURLE_WRITE_ERROR && response.too_large)) {
             return fail(L, "the response body exceeds 256 MiB");
         }
-        return fail(L, error_buffer.front() != '\0' ? error_buffer.data() : curl_easy_strerror(code));
+        if (!chat || response.body.empty()) {
+            return fail(L, error_buffer.front() != '\0' ? error_buffer.data() : curl_easy_strerror(code));
+        }
+    }
+    if (chat) {
+        try {
+            chat->decode(status, response.body);
+        } catch (const std::exception& error) {
+            luaL_error(L, "%s", error.what());
+        }
+        if (code != CURLE_OK && status == 200) {
+            luaL_error(L, "Interrupted ChatGPT stream");
+        }
     }
     lua_pushnumber(L, static_cast<double>(status));
     lua_pushlstring(L, response.body.data(), response.body.size());
@@ -1089,6 +1102,9 @@ void Host::open(lua_State* L) {
     set_text(L, "default_loop", config_.default_loop);
     set_flag(L, "tty", isatty(STDOUT_FILENO) != 0);
     set_text(L, "provider", config_.provider);
+    if (config_.chat) {
+        set_text(L, "chat_profile", config_.chat->profile);
+    }
     set_text(L, "model", config_.model);
     set_flag(L, "model_explicit", config_.model_explicit);
     set_text(L, "effort", config_.effort);

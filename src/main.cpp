@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "chatsub.h"
 #include "cli.h"
 #include "embedded.h"
 #include "host.h"
@@ -300,6 +301,12 @@ int run_worker(const hx::Options& options, const fs::path& project, const Sessio
 
     static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
     const CurlGlobal curl;
+    if (config.provider == "chatsub") {
+        if (!options.sandbox) {
+            throw UsageError("chatsub requires the sandbox");
+        }
+        config.chat = hx::chatsub::start(config.model, policy.agent_rules(dirs.tmp(), copies, copies_read));
+    }
     const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), copies, copies_read) : hx::Sandbox::none();
     if (sandbox.confined() && !sandbox.blocks_unix_sockets()) {
         std::println(stderr,
@@ -540,6 +547,13 @@ int supervise_permissions(hx::Options options, const fs::path& project) {
 
 int run(const std::vector<std::string_view>& argv) {
     close_inherited_fds();
+    if (!argv.empty() && argv.front() == "chatsub") {
+        if (argv.size() != 3) {
+            throw UsageError("hx chatsub login|status|logout|models PROFILE");
+        }
+        const CurlGlobal curl;
+        return hx::chatsub::command(argv[1], std::string(argv[2]));
+    }
     hx::Options options = hx::parse_args(argv);
     if (options.mode == hx::Mode::Help) {
         std::print("{}", hx::usage());

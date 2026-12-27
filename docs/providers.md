@@ -8,11 +8,75 @@ Use `--model` to choose a model within the selected provider.
 | `gemini` | `GEMINI_API_KEY` | `gemini-4-helium` |
 | `vertex` | `HX_VERTEX_PROJECT` and `HX_VERTEX_TOKEN` | `gemini-helium` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
+| `chatsub` | `HX_CHATSUB_PROFILE` after browser sign-in | First listed model |
 | A configured endpoint name | Its `NAME_API_KEY` | Supply `--model` or a saved model |
 
 With no explicit selection, `HX_VERTEX_PROJECT` selects [Vertex AI](usage.md#vertex-ai).
 Otherwise hx uses Gemini Interactions. An explicit selection wins even when other credentials are present.
 Gemini and Vertex expand Gemini model aliases. DeepSeek and custom providers receive the model name verbatim.
+
+## ChatGPT plan
+
+Use [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) with an eligible account. No API key is needed.
+
+```sh
+hx chatsub login personal
+hx chatsub login work
+hx chatsub status work
+hx chatsub models work
+export HX_PROVIDER=chatsub HX_CHATSUB_PROFILE=work
+hx --model SLUG "review the diff"
+hx --resume last "check the tests"
+hx chatsub logout work
+```
+
+Open the printed link in a browser on the same machine within three minutes. Choose the account
+and workspace and approve plan usage. The redirect returns to a temporary port on 127.0.0.1.
+Use a separate label for each workspace, even if both have the same email address. Labels take
+1–64 letters, digits, hyphens or underscores. Repeating login checks the original registration
+and identity. Logout revokes the renewable session and keeps the registration for later sign-in.
+Status reports local sign-in state. If revocation fails, disconnect hx in ChatGPT Settings.
+
+Replace SLUG with a listed model. Without a saved or explicit model, hx uses the first visible
+entry from that profile’s [model catalog](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+Choose low, medium, high (default) or xhigh effort subject to the model’s advertised levels.
+Resume requires the same profile and registration. Local logs include tool arguments, results
+and opaque reasoning items. Treat them as private.
+
+The host keeps credentials in `~/.hx-chatsub/` with owner-only permissions. Keep that directory
+out of projects and grants. ChatGPT sessions require Landlock. A native helper outside the wall
+reads only the selected profile for renewal. Workers use the existing host transport for inference.
+Refreshes take a profile lock across processes. The CLI discards ID tokens after verification.
+
+The [preview](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+requires streaming and local replay. hx buffers the stream and executes tools only on a completed response.
+Worker request limits still apply. Output allowances are checked against reported usage after generation.
+A response can exceed the allowance. The request omits `max_output_tokens`, including when set by an overlay.
+There is no hard spending cap. A plan limit stops new inference across the running lead and workers.
+In-flight requests may finish. Check [ChatGPT Usage](https://chatgpt.com/settings/usage) before starting again.
+hx never switches to a different profile or paid API on failure.
+
+### Optional live smoke test
+
+Only after authorizing the selected profile and deciding to use plan allowance, run this from
+a project directory. It lists models internally and makes one inference request without tools
+or retries. It prints the text from the completed response.
+
+```sh
+HX_PROVIDER=chatsub HX_CHATSUB_PROFILE=work hx --run - <<'LUA'
+local body = json.encode({
+    model = host.model, store = false, stream = true,
+    input = { { role = "user", content = "Reply with exactly OK." } },
+})
+local status, text = host.post("session", body, { timeout = 60 })
+assert(status == 200, text)
+for _, item in json.decode(text).response.output do
+    if item.type == "message" then
+        print(item.content[1].text)
+    end
+end
+LUA
+```
 
 ## DeepSeek
 

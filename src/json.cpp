@@ -81,6 +81,7 @@ struct Frame {
 };
 
 int l_decode(lua_State* L) {
+    const bool keep_nulls = lua_isboolean(L, 2) && lua_toboolean(L, 2);
     std::size_t length = 0;
     const char* text = luaL_checklstring(L, 1, &length);
     yyjson_read_err error{};
@@ -102,7 +103,7 @@ int l_decode(lua_State* L) {
         Frame& frame = frames.back();
         if (frame.array) {
             lua_rawseti(L, -2, frame.index++);
-        } else if (is_null(L, -1)) {
+        } else if (!keep_nulls && is_null(L, -1)) {
             lua_pop(L, 1);
             lua_pushnil(L);
             lua_rawset(L, -3);

@@ -27,6 +27,7 @@ Everything Luau can do to the machine:
 | `host.args`, `host.cwd`, `host.interactive`, `host.sandboxed`, `host.default_loop` | |
 | `host.quiet` | `true` with `--quiet`: leave out progress lines |
 | `host.provider` | [provider name](providers.md) selected at startup |
+| `host.chat_profile` | ChatGPT profile label and public registration ID used to check resume compatibility, or `nil` |
 | `host.model` | model after alias expansion, before workflow defaults |
 | `host.model_explicit` | whether CLI or config selected the model |
 | `host.initializers` | built-in workflow initializer sources by skill name |
@@ -38,7 +39,7 @@ Everything Luau can do to the machine:
 | `host.resume` | the conversation `--resume` named, otherwise `nil` |
 | `host.extensions` | the built-in extensions' sources, by name |
 | `host.skills` | the built-in skills' `SKILL.md` texts, by name |
-| `json.encode(value, {indent=})`, `json.decode(text)`, `json.array(t)`, `json.null` | |
+| `json.encode(value, {indent=})`, `json.decode(text, keep_nulls?)`, `json.array(t)`, `json.null` | Pass true to preserve null object fields as `json.null` during replay. |
 
 Two rules hold across all of them:
 

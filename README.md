@@ -16,6 +16,9 @@ hx --workflow review "review the current diff"
 hx --resume last "now add the tests"        # go on from the last conversation saved in .hx/log
 ```
 
+For an eligible [ChatGPT plan](docs/providers.md#chatgpt-plan), run `hx chatsub login personal` and then
+`HX_PROVIDER=chatsub HX_CHATSUB_PROFILE=personal hx "review the diff"`.
+
 For [DeepSeek Flash](docs/providers.md#deepseek), export `DEEPSEEK_API_KEY` and run
 `HX_PROVIDER=deepseek hx "review the diff"`. The default effort is high.
 
@@ -49,12 +52,12 @@ To use [Vertex AI](docs/usage.md#vertex-ai) with an authenticated Google Cloud C
 ## Build
 
 Needs Linux 5.13 or later (Landlock), a C++23 compiler and standard library (tested with GCC 15 and libstdc++ 15),
-CMake 3.28, Ninja, libcurl headers, and `bash` at run time.
+CMake 3.28, Ninja, libcurl and OpenSSL 3 development headers, and `bash` at run time.
 
 ```
 cmake --preset release
 cmake --build --preset release
-ctest --preset release            # needs python3 and a kernel with Landlock
+ctest --preset release            # needs python3, the openssl CLI and a kernel with Landlock
 cmake --install build             # optional
 ```
 

@@ -45,6 +45,8 @@ usage:
                                       every word after FILE goes to the script, even one starting with -
   hx --init [--full]                  write .hx/loop.luau, a loop that starts from the built-in one;
                                       with --full, a copy of the whole built-in loop
+  hx chatsub login|status|logout|models PROFILE
+                                      manage a personal or work ChatGPT plan registration
   hx config [-g|-l] [options]         view or save default options globally (-g/--global) or for this
                                       project (-l/--local); run 'hx config --help' for details
 
@@ -88,7 +90,8 @@ options:
   A value can follow its option as the next word or after =, as in --ro=PATH.
 
 environment:
-  HX_PROVIDER       gemini, vertex, deepseek, or a custom --endpoint name with .hx/ext/_provider_NAME.luau
+  HX_PROVIDER       gemini, vertex, deepseek, chatsub, or a custom --endpoint name with .hx/ext/_provider_NAME.luau
+  HX_CHATSUB_PROFILE  select a ChatGPT profile for chatsub. Use hx chatsub login|status|logout|models PROFILE
   DEEPSEEK_API_KEY  bearer key for DeepSeek Responses and ds_search, ds_fetch, ds_ocr and ds_vision
   HX_DEEPSEEK_URL   trusted DeepSeek endpoint override (default https://api.deepseek.com/responses)
   HX_DEEPSEEK_SEARCH_URL, HX_DEEPSEEK_FETCH_URL, HX_DEEPSEEK_OCR_URL

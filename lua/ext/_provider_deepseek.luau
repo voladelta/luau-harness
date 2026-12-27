@@ -1,29 +1,10 @@
 -- DeepSeek Responses API requests and replies
 --!strict
 
+local responses: typeof(require("./_responses")) = assert(host.load(host.extensions._responses, "=hx/ext/_responses"))()
 local deepseek = { stable_prefix = true }
 
 local efforts: { [string]: string } = { minimal = "low", low = "low", max = "max", ultra = "max" }
-
-local function parts(content: { any }, assistant: boolean): { any }
-	local result = json.array({})
-	for _, part in content do
-		if part.type == "text" then
-			table.insert(result, { type = if assistant then "output_text" else "input_text", text = part.text })
-		elseif part.type == "image" and not assistant then
-			table.insert(result, {
-				type = "input_image",
-				image_url = "data:" .. part.mime_type .. ";base64," .. part.data,
-			})
-		else
-			table.insert(result, {
-				type = if assistant then "output_text" else "input_text",
-				text = "[DeepSeek cannot receive this inline " .. part.type .. ". Extract the text locally.]",
-			})
-		end
-	end
-	return result
-end
 
 function deepseek.request(request: any): any
 	local input = json.array({})
@@ -33,7 +14,7 @@ function deepseek.request(request: any): any
 			table.insert(input, {
 				type = "message",
 				role = if assistant then "assistant" else "user",
-				content = parts(step.content, assistant),
+				content = responses.parts(step.content, assistant, "DeepSeek"),
 			})
 		elseif step.type == "thought" and step.reasoning then
 			table.insert(input, { type = "reasoning", content = step.reasoning })
@@ -48,24 +29,15 @@ function deepseek.request(request: any): any
 			table.insert(input, {
 				type = "function_call_output",
 				call_id = step.call_id,
-				output = parts(step.result, false),
+				output = responses.parts(step.result, false, "DeepSeek"),
 			})
 		end
-	end
-	local tools = json.array({})
-	for _, tool in request.tools do
-		table.insert(tools, {
-			type = "function",
-			name = tool.name,
-			description = tool.description,
-			parameters = tool.parameters,
-		})
 	end
 	return {
 		model = request.model,
 		instructions = request.system,
 		input = input,
-		tools = tools,
+		tools = responses.tools(request.tools, nil),
 		reasoning = { effort = efforts[request.effort] or "high" },
 		max_output_tokens = request.max_output_tokens,
 	}
@@ -152,40 +124,13 @@ function deepseek.parse(answer: any): any
 			if status == "incomplete" then
 				continue
 			end
-			assert(type(item.call_id) == "string" and item.call_id ~= "", "DeepSeek: missing call_id")
-			assert(type(item.name) == "string" and item.name ~= "", "DeepSeek: missing function name")
-			local raw = item.arguments
-			local args = if type(raw) == "string" and raw:match("^%s*{") then json.decode(raw) else nil
-			table.insert(steps, {
-				type = "function_call",
-				id = item.call_id,
-				name = item.name,
-				arguments = args,
-				raw_arguments = raw,
-			})
+			local call = responses.call(item, "DeepSeek")
+			call.raw_arguments = item.arguments
+			table.insert(steps, call)
 			status = "requires_action"
 		end
 	end
-	local usage = if type(answer.usage) == "table" then answer.usage else {}
-	local cached = usage.input_tokens_details
-	local generated = usage.output_tokens_details
-	local raw_output = usage.output_tokens
-	local raw_thought = if type(generated) == "table" then generated.reasoning_tokens else nil
-	local function whole(value: any): boolean
-		return type(value) == "number" and value >= 0 and value % 1 == 0
-	end
-	local known = whole(raw_output) and (raw_thought == nil or whole(raw_thought))
-	local thoughts = if known then raw_thought or 0 else raw_thought
-	return {
-		status = status,
-		steps = steps,
-		usage = {
-			total_input_tokens = usage.input_tokens,
-			total_cached_tokens = if type(cached) == "table" then cached.cached_tokens else nil,
-			total_output_tokens = if known then math.max(0, (raw_output :: number) - (thoughts :: number)) else nil,
-			total_thought_tokens = thoughts,
-		},
-	}
+	return { status = status, steps = steps, usage = responses.usage(answer) }
 end
 
 return deepseek

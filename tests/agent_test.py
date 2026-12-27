@@ -27,6 +27,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+from chatsub import ChatTests
+
 HX = None
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEY = "sk-test-0123456789"
@@ -247,8 +249,9 @@ def call(name, args, call_id="call_1", **kw):
     return reply([use(name, args, call_id)], **kw)
 
 
-class AgentTest(unittest.TestCase):
+class AgentTest(ChatTests, unittest.TestCase):
     def setUp(self):
+        self.binary = HX
         self.root = tempfile.mkdtemp(prefix="hx-test-")
         self.project = os.path.join(self.root, "project")
         self.home = os.path.join(self.root, "home")

@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "chatsub.h"
 #include "sandbox.h"
 #include "sys.h"
 
@@ -34,6 +35,7 @@ inline constexpr std::string_view kSessionEndpoint = "session";
 struct HostConfig {
     std::vector<Endpoint> endpoints;
     std::string provider;
+    std::optional<chatsub::Session> chat;
     std::string model;
     std::string effort;
     std::string ca_bundle;
