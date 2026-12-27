@@ -540,9 +540,12 @@ int Host::l_post(lua_State* L) {
     if (chat) {
         const double started = now();
         try {
-            auto token = chat->authorize({body, length}, timeout);
+            auto [token, session_id] = chat->authorize({body, length}, timeout);
             add_header(headers, "Authorization: Bearer " + token);
             add_header(headers, "Accept: text/event-stream");
+            if (!session_id.empty()) {
+                add_header(headers, "Session-Id: " + session_id);
+            }
         } catch (const std::exception& error) {
             luaL_error(L, "%s", error.what());
         }
@@ -1104,6 +1107,7 @@ void Host::open(lua_State* L) {
     set_text(L, "provider", config_.provider);
     if (config_.chat) {
         set_text(L, "chat_profile", config_.chat->profile);
+        set_text(L, "chat_priority", config_.chat_priority);
     }
     set_text(L, "model", config_.model);
     set_flag(L, "model_explicit", config_.model_explicit);

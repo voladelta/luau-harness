@@ -23,10 +23,11 @@ def event(kind, **kw):
     return "event: " + kind + "\r\ndata: " + json.dumps(dict(type=kind, **kw)) + "\r\n\r\n"
 
 
-def complete(*items):
+def complete(*items, tier=None):
     return event(
         "response.completed",
         response={
+            **({"service_tier": tier} if tier else {}),
             "status": "completed",
             "output": items,
             "usage": {"input_tokens": 10, "output_tokens": 12, "output_tokens_details": {"reasoning_tokens": 5}},
@@ -117,6 +118,7 @@ class ChatTests:
         self.revoked = []
         self.fault = ""
         self.tokens = []
+        self.session_ids = []
         self.access = "mock-private-access"
         self.refresh = "mock-secret-refresh"
 
@@ -127,7 +129,7 @@ class ChatTests:
             return 200, {"keys": [{"kty": "RSA", "kid": "key", "n": self.n, "e": "AQAB"}]}
         if path == "/revoke":
             self.revoked.append(fields(raw))
-            return 200, ""
+            return (403 if self.fault == "revoke_denied" else 200), ""
         if path == "/api/accounts/oauth/token":
             grant = fields(raw)
             self.grants.append(grant)
@@ -183,10 +185,15 @@ class ChatTests:
                         "display_name": "Test",
                         "visibility": "list",
                         "supported_reasoning_levels": [{"effort": "high"}],
+                        "service_tiers": [{"id": "flex"}, {"id": "priority"}],
                     },
+                    {"slug": "regular", "display_name": "Regular", "visibility": "list", "service_tiers": []},
+                    {"slug": "quick", "display_name": "Quick", "visibility": "list", "service_tiers": ["fast"]},
+                    {"slug": "legacy", "display_name": "Legacy", "visibility": "list"},
                 ]
             }
         if path == "/v1/responses":
+            self.session_ids.append(headers.get("Session-Id"))
             self.model.requests.append(json.loads(raw))
             return self.model.script.pop(0) if self.model.script else (400, {})
         return 404, {}
@@ -283,12 +290,54 @@ class ChatTests:
         with ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda _: self.run_hx("chatsub", "models", "work", **self.chat), range(4)))
         for r in results:
-            self.assertEqual(r.stdout, "test-plan\tTest\n", r.stderr)
+            self.assertEqual(
+                r.stdout,
+                "test-plan\tTest\tfast=yes\nregular\tRegular\tfast=no\n"
+                "quick\tQuick\tfast=yes\nlegacy\tLegacy\tfast=unknown\n",
+                r.stderr,
+            )
         self.assertEqual(sum(g["grant_type"] == "refresh_token" for g in self.grants), 1)
         self.assertEqual(fields(self.profile.read_text())["refresh_token"], self.refresh + "-new")
         refused = self.run_hx("--ro", self.profile.parent, "try", **self.chat)
         self.assertIn("expose ChatGPT credentials", refused.stderr)
         self.assertFalse(self.model.requests)
+
+    def test_chatsub_forget(self):
+        self.chat_setup()
+        self.sign_in(profile="personal")
+        other = self.profile.with_name("account-personal")
+        saved = other.read_bytes()
+        self.sign_in()
+        host = self.params["ext_agent_host_id"]
+        for _ in range(2):
+            result = self.run_hx("chatsub", "forget", "work", **self.chat)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("registration forgotten", result.stdout)
+            self.assertFalse(self.profile.exists())
+            self.assertEqual(other.read_bytes(), saved)
+            self.check_secrets(result.stdout + result.stderr)
+        self.assertEqual(
+            self.revoked, [{"token": self.refresh, "token_type_hint": "refresh_token", "client_id": "oaiapp_work"}]
+        )
+        self.sign_in()
+        self.assertEqual(self.params["client_id"], "dynamic_agent_client")
+        self.assertEqual(self.params["agent_name_hint"], "hx")
+        self.assertEqual(self.params["ext_agent_host_id"], host)
+        self.assertEqual(self.run_hx("chatsub", "logout", "work", **self.chat).returncode, 0)
+        self.assertTrue(self.profile.exists())
+        self.assertEqual(self.run_hx("chatsub", "forget", "work", **self.chat).returncode, 0)
+        self.assertFalse(self.profile.exists())
+        self.assertEqual(len(self.revoked), 2)
+
+    def test_chatsub_forget_revocation_failure(self):
+        self.chat_setup()
+        self.sign_in()
+        self.fault = "revoke_denied"
+        result = self.run_hx("chatsub", "forget", "work", **self.chat)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Remote revocation unconfirmed", result.stderr)
+        self.check_secrets(result.stdout + result.stderr)
+        self.assertFalse(self.profile.exists())
 
     def test_chatsub_refresh_failures(self):
         self.chat_setup()
@@ -333,18 +382,43 @@ class ChatTests:
         self.assertEqual(first["tools"][0]["type"], "namespace")
         self.assertEqual(first["tools"][0]["tools"][0]["name"], "lua")
         self.assertEqual(
-            set(first), {"model", "input", "stream", "store", "instructions", "tools", "reasoning", "include"}
+            set(first),
+            {"model", "input", "stream", "store", "service_tier", "tools", "reasoning", "include", "prompt_cache_key"},
         )
+        key = first["prompt_cache_key"]
+        self.assertRegex(key, r"^[a-zA-Z0-9_-]{1,64}$")
+        self.assertEqual(self.session_ids, [key, key])
+        self.assertEqual(second["prompt_cache_key"], key)
+        self.assertEqual(first["service_tier"], "priority")
+        self.assertEqual(second["service_tier"], "priority")
+        developer, user = first["input"]
+        self.assertEqual(developer["type"], "message")
+        self.assertEqual(developer["role"], "developer")
+        self.assertIn("You are a coding agent", developer["content"])
+        self.assertEqual(user["role"], "user")
+        self.assertEqual(second["tools"], first["tools"])
         self.assertTrue(first["stream"] and not first["store"])
         self.assertEqual(second["input"][:-1], first["input"] + [thought, call])
         self.assertEqual(second["input"][-1]["call_id"], "c1")
         self.assertIn("Permission denied", str(second["input"][-1]))
         self.check_secrets(done.stdout + done.stderr + json.dumps(second))
-        for log in Path(self.project, ".hx/log").glob("*.json"):
-            self.check_secrets(log.read_text())
+        (log,) = Path(self.project, ".hx/log").glob("*.json")
+        self.check_secrets(log.read_text())
         resumed = self.run_hx("--resume", "last", "more", script=[(200, complete(message))], **self.chat)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.model.requests[-1]["prompt_cache_key"], key)
+        self.assertEqual(self.session_ids[-1], key)
         self.assertEqual(self.model.requests[-1]["input"][:-1], second["input"] + [message])
+        legacy = json.loads(log.read_text())
+        self.assertEqual(legacy.pop("prompt_cache_key"), key)
+        Path(self.project, "legacy.json").write_text(json.dumps(legacy))
+        old = self.run_hx("--resume", "legacy.json", "more", script=[(200, complete(message))], **self.chat)
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertNotEqual(self.model.requests[-1]["prompt_cache_key"], key)
+        self.assertEqual(self.session_ids[-1], self.model.requests[-1]["prompt_cache_key"])
+        fresh = self.run_hx("try", script=[(200, complete(message))], **self.chat)
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertNotEqual(self.model.requests[-1]["prompt_cache_key"], key)
         self.sign_in(profile="personal")
         bad = self.run_hx("--resume", "last", "more", **(self.chat | {"HX_CHATSUB_PROFILE": "personal"}))
         self.assertIn("original ChatGPT profile", bad.stderr)
@@ -376,7 +450,54 @@ end
         r = self.run_hx("go", script=[(200, complete(message))] * 2, **self.chat)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.model.requests), 3)
+        keys = [r["prompt_cache_key"] for r in self.model.requests[1:]]
+        self.assertNotEqual(*keys)
+        self.assertEqual(self.session_ids, [None, *keys])
         self.assertTrue(all("max_output_tokens" not in req for req in self.model.requests))
+
+    def test_chatsub_priority(self):
+        self.chat_setup()
+        self.sign_in()
+        for priority, tier in (("normal", "default"), ("fast", "priority")):
+            r = self.run_hx("go", script=[(200, complete(message))], HX_CHATSUB_PRIORITY=priority, **self.chat)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.model.requests[-1]["service_tier"], tier)
+        bad = self.run_hx("go", HX_CHATSUB_PRIORITY="typo", **self.chat)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("priority must be normal or fast", bad.stderr)
+        body = json.dumps(dict(model="test-plan", input=[], store=False, stream=True, service_tier="typo"))
+        bad = self.run_hx("--run", "-", stdin=f'host.post("session", [[{body}]])', **self.chat)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Invalid ChatGPT service tier", bad.stderr)
+        self.assertEqual(len(self.model.requests), 2)
+
+    def test_chatsub_priority_config(self):
+        self.chat_setup()
+        self.sign_in()
+        self.assertEqual(self.run_hx("config", "-l", "--priority", "normal").returncode, 0)
+        script = [(200, complete(message, tier="default"))]
+        normal = self.run_hx("go", script=script, **self.chat)
+        self.assertIn("priority requested normal, server reported default", normal.stderr)
+        self.assertEqual(self.model.requests[-1]["service_tier"], "default")
+        fast = self.run_hx("--priority=fast", "go", script=script, **self.chat)
+        self.assertIn("priority requested fast, server reported default", fast.stderr)
+        self.assertEqual(self.model.requests[-1]["service_tier"], "priority")
+        served = self.run_hx("--priority", "fast", "go", script=[(200, complete(message, tier="priority"))], **self.chat)
+        self.assertIn("priority requested fast, server reported priority", served.stderr)
+        self.assertNotEqual(self.run_hx("config", "-l", "--priority", "bad").returncode, 0)
+        self.assertIn("requires HX_PROVIDER=chatsub", self.run_hx("--priority", "fast", "go").stderr)
+        other = self.run_hx("--run", "-", stdin="assert(host.chat_priority == nil)")
+        self.assertEqual(other.returncode, 0, other.stderr)
+
+    def test_chatsub_cache_key_validation(self):
+        self.chat_setup()
+        self.sign_in()
+        for key in ("", "k" * 65, "abc\r\nX-Test: injected", 42):
+            body = json.dumps(dict(model="test-plan", input=[], store=False, stream=True, prompt_cache_key=key))
+            r = self.run_hx("--run", "-", stdin=f'host.post("session", [[{body}]])', **self.chat)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("Invalid ChatGPT prompt cache key", r.stderr)
+        self.assertEqual(self.model.requests, [])
 
     def test_chatsub_errors(self):
         self.chat_setup()
@@ -442,6 +563,8 @@ assert(not pcall(attempt))
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.model.requests), 2)
+        self.assertEqual(self.model.requests[0], self.model.requests[1])
+        self.assertEqual(self.session_ids[-2:], [self.model.requests[0]["prompt_cache_key"]] * 2)
         self.assertIn("retrying in 2 s", r.stderr)
         for status, code, headers in [
             (429, "rate_limit_exceeded", {"Retry-After": "600"}),

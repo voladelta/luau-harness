@@ -70,8 +70,8 @@ the model, segments and all), `M.turn` (replies and tool calls until the model i
 The loop always calls them through `M`, so a replacement takes effect everywhere. `M.model`
 starts as `host.model`, the model `--model` chose with its alias resolved. A conversation made with
 `M.Conversation.new(model)` is asked on that model instead, through the same endpoint.
-`M.request(system, steps, model, effort)` accepts an optional effort override. A replacement should forward
-both the model and the override.
+`M.request(system, steps, model, effort, cache_key)` accepts an optional effort override and
+a conversation key for ChatGPT prompt caching. A replacement should forward all five arguments.
 
 The built-in loop offers optional hooks for the lead and for subagent workers:
 

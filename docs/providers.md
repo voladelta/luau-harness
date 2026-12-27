@@ -35,13 +35,39 @@ and workspace and approve plan usage. The redirect returns to a temporary port o
 Use a separate label for each workspace, even if both have the same email address. Labels take
 1–64 letters, digits, hyphens or underscores. Repeating login checks the original registration
 and identity. Logout revokes the renewable session and keeps the registration for later sign-in.
-Status reports local sign-in state. If revocation fails, disconnect hx in ChatGPT Settings.
+Status reports local sign-in state.
+
+To reuse a profile label for another account or workspace, run `hx chatsub forget work` and
+then `hx chatsub login work`. Forget attempts to revoke any active refresh token and removes
+the local credentials and issued client ID, even after logout. The next login starts with
+`dynamic_agent_client`. Other profiles, the host ID and project logs stay in place.
+If remote revocation fails, logout and forget still clear local tokens and report an error.
+Disconnect hx in ChatGPT Settings to finish revoking access.
 
 Replace SLUG with a listed model. Without a saved or explicit model, hx uses the first visible
 entry from that profile’s [model catalog](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+The third column of `hx chatsub models PROFILE` shows whether the account advertises Fast
+for each model. `fast=yes` means the catalog lists `priority` or `fast`, `fast=no` means it
+lists tiers without either, and `fast=unknown` means it omits tier information.
 Choose low, medium, high (default) or xhigh effort subject to the model’s advertised levels.
 Resume requires the same profile and registration. Local logs include tool arguments, results
 and opaque reasoning items. Treat them as private.
+
+The ChatGPT adapter requests [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode)
+by default. Use `hx --priority normal "review the diff"` for one run or `hx config -g --priority normal`
+to save that choice. Use `--priority fast` to switch back. The adapter maps `fast` to
+`service_tier: "priority"` and `normal` to `service_tier: "default"`. Fast can consume more plan
+allowance. Unless quiet mode is enabled, hx shows the requested priority and the server’s
+reported tier on the first reply that includes it and on changes. A reply can report
+`default` even when the catalog lists Fast and hx requested it. Measure throughput separately to compare speeds.
+
+The adapter places reusable instructions in the first developer message so they can be cached.
+Each ChatGPT conversation sends the same `prompt_cache_key` and matching `Session-Id` header
+on successive requests. Workers get their own keys. Resume restores the key from the log
+or creates one for an older log. hx still sends the full active history on every request.
+[Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching/) depends on
+matching prefixes and server availability. The final usage line includes cache reads in total input.
+Subtract cache reads from total input to get uncached input.
 
 The host keeps credentials in `~/.hx-chatsub/` with owner-only permissions. Keep that directory
 out of projects and grants. ChatGPT sessions require Landlock. A native helper outside the wall
@@ -133,6 +159,7 @@ Return a table with two functions. The loop calls them as plain functions, witho
 
 - `request(r, continuation)` returns a JSON-encodable table. Treat the input as read-only.
   `r` has `model`, `system`, `steps`, `tools`, and optional `effort` and `max_output_tokens`.
+  The ChatGPT adapter also receives `prompt_cache_key` for requests from the conversation loop.
   Each tool includes its name, resolved description and optional parameter schema. hx keeps the executable
   function locally. The optional continuation string comes from the previous reply.
 - `reply(text)` receives the complete HTTP 200 body and returns a table with `steps` and `status`.

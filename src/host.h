@@ -38,6 +38,7 @@ struct HostConfig {
     std::optional<chatsub::Session> chat;
     std::string model;
     std::string effort;
+    std::string chat_priority;
     std::string ca_bundle;
     std::vector<std::string> args;
     bool interactive = false;

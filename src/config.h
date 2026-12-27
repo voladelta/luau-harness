@@ -15,6 +15,7 @@ enum class ConfigScope : std::uint8_t { All, Global, Local };
 struct ConfigLayer {
     std::optional<std::string> model;
     std::optional<std::string> effort;
+    std::optional<std::string> priority;
     std::optional<bool> no_sandbox;
     std::optional<bool> quiet;
     std::optional<bool> no_input;

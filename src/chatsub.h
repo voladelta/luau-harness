@@ -20,6 +20,7 @@ struct Model {
     std::string slug;
     std::string display_name;
     std::optional<std::vector<std::string>> efforts;
+    std::optional<bool> fast;
 };
 
 enum class Quota { Available, Exhausted };
@@ -29,13 +30,18 @@ struct UnmapQuota {
     void operator()(SharedQuota* quota) const noexcept;
 };
 
+struct Authorization {
+    std::string token;
+    std::string session_id;
+};
+
 struct Session {
     std::string profile;
     std::vector<Model> models;
     UniqueFd channel;
     std::unique_ptr<SharedQuota, UnmapQuota> quota;
 
-    [[nodiscard]] std::string authorize(std::string_view body, double timeout) const;
+    [[nodiscard]] Authorization authorize(std::string_view body, double timeout) const;
     void decode(long& status, std::string& body) const;
 };
 

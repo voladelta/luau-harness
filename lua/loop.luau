@@ -20,6 +20,7 @@ type Usage = {
 }
 type Reply = { steps: { Step }, status: string, usage: Usage?, continuation: string? }
 type Request = {
+	prompt_cache_key: string?,
 	model: string,
 	system: string,
 	steps: { Step },
@@ -1655,11 +1656,12 @@ local function continued(reply: Reply, segment: Reply)
 	reply.status, reply.continuation = segment.status, segment.continuation
 end
 
-function M.request(system: string, steps: { Step }, model: string?, effort: string?): Reply
+function M.request(system: string, steps: { Step }, model: string?, effort: string?, cache_key: string?): Reply
 	local name = model or M.model
 	local requested = effort or M.effort
 	local xhigh = M.xhigh
 	local request: Request = {
+		prompt_cache_key = cache_key,
 		model = name,
 		system = system,
 		steps = steps,
@@ -1790,6 +1792,7 @@ type PermissionHooks = {
 	after_answer: (number) -> boolean,
 }
 type ConversationFields = {
+	prompt_cache_key: string?,
 	steps: { Step },
 	model: string?,
 	on_answer: ((Conversation) -> ())?,
@@ -1811,6 +1814,7 @@ local allowed: { [State]: { [Operation]: boolean } } = {
 
 function Conversation.new(model: string?): Conversation
 	return setmetatable({
+		prompt_cache_key = if host.chat_profile then ("hx-%d-%09d"):format(host.wall_time()) else nil,
 		steps = {},
 		model = model,
 		on_answer = nil,
@@ -2171,7 +2175,7 @@ local function ask(system: string, talk: Conversation, effort: string?): Reply
 	local specs = tool_specs()
 	local payload_bytes = context.payload_bytes(system, specs, talk.steps)
 	context.record_prefix(talk.prefix, system, specs, talk.steps)
-	local reply = M.request(system, talk.steps, talk.model, effort)
+	local reply = M.request(system, talk.steps, talk.model, effort, talk.prompt_cache_key)
 	if reply.usage then
 		context.observe_usage(talk.budget, reply.usage.initial_input_tokens, payload_bytes)
 	end
@@ -2507,24 +2511,25 @@ local log_path = (".hx/log/%s-t%dn%09dx%s.json"):format(os.date("%Y%m%d-%H%M%S",
 	(host.env("TMPDIR") :: string? or ""):match("([%w]+)/*$") or "0")
 local function save(
 	system: string,
-	steps: { Step },
+	talk: Conversation,
 	path: string,
-	force: boolean?,
-	replies: number?,
-	prefix: context.PrefixSummary?
+	options: { steps: { Step }?, restart_replies: number? }?
 ): (boolean?, string?)
-	if not (live.agent and live.agent.isolated) and (force or host.list(".hx")) then
+	local restart = options and options.restart_replies
+	if not (live.agent and live.agent.isolated) and (restart or host.list(".hx")) then
 		if not host.read(".hx/log/.gitignore") then
 			host.write(".hx/log/.gitignore", "*\n")
 		end
+		local prefix = context.prefix_summary(talk.prefix)
 		return host.write(path, json.encode({
 			system = system,
 			chat_profile = host.chat_profile,
+			prompt_cache_key = talk.prompt_cache_key,
 			started_on = if M.provider.stable_prefix then started_on else nil,
-			steps = steps,
-			seen = if force then live.seen else nil,
-			replies = if force then replies else nil,
-			prefix = if prefix and prefix.requests > 0 then prefix else nil,
+			steps = (options and options.steps) or talk.steps,
+			seen = if restart then live.seen else nil,
+			replies = restart,
+			prefix = if prefix.requests > 0 then prefix else nil,
 		}))
 	end
 	return nil, nil
@@ -2546,7 +2551,7 @@ function M.turn(system: string, talk: Conversation)
 	local path: string? = if live.turns > 0 then sub_log(talk) else nil
 	if path and not talk.on_answer then
 		talk.on_answer = function()
-			save(system, talk.steps, path, nil, nil, context.prefix_summary(talk.prefix))
+			save(system, talk, path)
 		end
 	end
 	local outer_talk, outer_system = live.talk, live.system
@@ -2556,7 +2561,7 @@ function M.turn(system: string, talk: Conversation)
 	live.turns -= 1
 	live.talk, live.system = outer_talk, outer_system
 	if path then
-		save(system, talk.steps, path, nil, nil, context.prefix_summary(talk.prefix))
+		save(system, talk, path)
 	end
 	if not ok then
 		error(result, 0)
@@ -2855,7 +2860,7 @@ local function work(agent: Agent, system: string, task: string): string
 		local was_owing = agent.talk:state() == "owing"
 		agent.talk:abandon("the turn ended: " .. tostring(err))
 		if not was_owing then
-			save(system, agent.talk.steps, sub_log(agent.talk))
+			save(system, agent.talk, sub_log(agent.talk))
 		end
 	end
 	local words = submission or last_words(agent.talk.steps)
@@ -2979,7 +2984,7 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 	end
 	usage.requests, usage.complete = done.requests, done.complete
 	if agent.mode == "copy" and fleet.copy_system then
-		save(fleet.copy_system, done.steps, sub_log(agent.talk))
+		save(fleet.copy_system, agent.talk, sub_log(agent.talk), { steps = done.steps })
 	end
 	if not agent.fresh then
 		agent.talk.steps = done.steps
@@ -3408,6 +3413,9 @@ function M.resumed(talk: Conversation, named: string): string?
 		error(("--resume: %s is not a conversation hx saved"):format(path), 0)
 	end
 	assert(saved.chat_profile == host.chat_profile, "--resume requires the original ChatGPT profile and provider")
+	if host.chat_profile and type(saved.prompt_cache_key) == "string" then
+		talk.prompt_cache_key = saved.prompt_cache_key
+	end
 	local date = saved.started_on
 	if M.provider.stable_prefix and type(date) == "string" and string.match(date, "^%d%d%d%d%-%d%d%-%d%d$") then
 		started_on = date
@@ -3469,7 +3477,7 @@ function M.main(): number
 		system = saved_system
 	end
 	talk.on_answer = function()
-		save(system, talk.steps, log_path, nil, nil, context.prefix_summary(talk.prefix))
+		save(system, talk, log_path)
 	end
 	local task = table.concat(host.args, " ")
 
@@ -3492,7 +3500,7 @@ function M.main(): number
 						talk:say("Access restart interrupts outstanding requests: " .. table.concat(interrupted, ", ")
 							.. ". Review partial edits before starting fresh agents. Old request handles are gone.")
 					end
-					local saved, why = save(system, talk.steps, log_path, true, replies)
+					local saved, why = save(system, talk, log_path, { restart_replies = replies })
 					if not saved then
 						host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
 					else
@@ -3525,7 +3533,7 @@ function M.main(): number
 			ok, err = host.try(lead_turn, system, talk, task)
 		end
 		if not restarting then
-			save(system, talk.steps, log_path, nil, nil, context.prefix_summary(talk.prefix))
+			save(system, talk, log_path)
 			report()
 		end
 		if not ok then
@@ -3537,7 +3545,7 @@ function M.main(): number
 		local ok, err = host.try(fn, system, talk, ...)
 		if not ok then
 			if err == "terminated" then
-				save(system, talk.steps, log_path)
+				save(system, talk, log_path)
 				host.log(PASTE_OFF)
 				error(err, 0)
 			end
@@ -3550,7 +3558,7 @@ function M.main(): number
 			end
 		end
 		if not restarting then
-			save(system, talk.steps, log_path, nil, nil, context.prefix_summary(talk.prefix))
+			save(system, talk, log_path)
 		end
 	end
 

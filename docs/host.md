@@ -27,6 +27,7 @@ Everything Luau can do to the machine:
 | `host.args`, `host.cwd`, `host.interactive`, `host.sandboxed`, `host.default_loop` | |
 | `host.quiet` | `true` with `--quiet`: leave out progress lines |
 | `host.provider` | [provider name](providers.md) selected at startup |
+| `host.chat_priority` | Requested ChatGPT priority (`normal` or `fast`), or `nil` for other providers |
 | `host.chat_profile` | ChatGPT profile label and public registration ID used to check resume compatibility, or `nil` |
 | `host.model` | model after alias expansion, before workflow defaults |
 | `host.model_explicit` | whether CLI or config selected the model |

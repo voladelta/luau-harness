@@ -3,11 +3,16 @@
 
 local responses: typeof(require("./_responses")) = assert(host.load(host.extensions._responses, "=hx/ext/_responses"))()
 local chatsub = { stable_prefix = true }
+local priority = host.chat_priority
+local reported_tier: string? = nil
 local efforts: { [string]: boolean } = { low = true, medium = true, high = true, xhigh = true }
 
 function chatsub.request(r: any): any
 	assert(efforts[r.effort or "high"], "Unsupported ChatGPT effort")
 	local input = json.array({})
+	if r.system and r.system ~= "" then
+		table.insert(input, { type = "message", role = "developer", content = r.system })
+	end
 	local calls: { [string]: "pending" | "answered" } = {}
 	for _, step in r.steps do
 		if step.type == "user_input" then
@@ -35,7 +40,8 @@ function chatsub.request(r: any): any
 	local functions = responses.tools(r.tools, false)
 	return {
 		model = r.model,
-		instructions = r.system,
+		prompt_cache_key = r.prompt_cache_key,
+		service_tier = if priority == "fast" then "priority" else "default",
 		store = false,
 		stream = true,
 		input = input,
@@ -50,6 +56,12 @@ end
 function chatsub.reply(text: string, request: any?): any
 	local answer = assert(json.decode(text, true)).response
 	assert(answer.status == "completed" and #answer.output > 0, "Invalid ChatGPT completion")
+	if not host.quiet and answer.service_tier and answer.service_tier ~= reported_tier then
+		local tier = answer.service_tier
+		local reported = if tier == "priority" or tier == "fast" or tier == "default" or tier == "auto" then tier else "unknown"
+		host.log(("  ChatGPT priority requested %s, server reported %s"):format(priority, reported))
+		reported_tier = tier
+	end
 	local seen, tools = {}, {}
 	if request then
 		for _, step in request.steps do

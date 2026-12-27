@@ -22,6 +22,7 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 |---|---|
 | `--model NAME` | the model to ask (default `gemini-4-helium`); `carbon`, `argon`, `neon` and `helium` are the Gemini 4 models |
 | `--effort LEVEL` | the model's thinking level: `low`, `medium`, `high` or `xhigh` (default `high`), translated by the selected provider. [DeepSeek](providers.md#deepseek) also accepts `minimal`, `max` and `ultra`. Use `max` for its highest effort |
+| `--priority LEVEL` | ChatGPT plan only. Request `normal` or `fast` (default `fast`). Other providers ignore saved priority. |
 | `--workflow NAME` | activate a [skill](skills.md) for the lead. `rpi` plans and delegates implementation. `review` looks for regressions. `--no-workflow` clears a saved selection |
 | `--ro PATH` | also allow reading `PATH` |
 | `--rw PATH` | also allow writing `PATH` |
@@ -38,6 +39,7 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | Variable | Meaning | Default |
 |---|---|---|
 | `HX_PROVIDER` | [Provider](providers.md) name. Choose `gemini`, `vertex`, `deepseek`, `chatsub` or a custom endpoint name | `vertex` if `HX_VERTEX_PROJECT` is set, otherwise `gemini` |
+| `HX_CHATSUB_PRIORITY` | ChatGPT priority when no command-line or saved priority is set | `fast` |
 | `HX_CHATSUB_PROFILE` | Required [ChatGPT profile](providers.md#chatgpt-plan) for `chatsub`. Use `hx chatsub login PROFILE` first | |
 | `DEEPSEEK_API_KEY` | Bearer key for [DeepSeek](providers.md#deepseek) and its [tools](extensions.md#deepseek-tools) | |
 | `HX_DEEPSEEK_URL` | Trusted override for sessions and vision | `https://api.deepseek.com/responses` |

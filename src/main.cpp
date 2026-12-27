@@ -549,7 +549,7 @@ int run(const std::vector<std::string_view>& argv) {
     close_inherited_fds();
     if (!argv.empty() && argv.front() == "chatsub") {
         if (argv.size() != 3) {
-            throw UsageError("hx chatsub login|status|logout|models PROFILE");
+            throw UsageError("hx chatsub login|status|logout|forget|models PROFILE");
         }
         const CurlGlobal curl;
         return hx::chatsub::command(argv[1], std::string(argv[2]));

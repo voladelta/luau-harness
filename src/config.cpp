@@ -50,6 +50,7 @@ config options:
 saved options (same flags as hx):
   --model NAME
   --effort LEVEL
+  --priority normal|fast (ChatGPT plan only)
   -y, --no-sandbox / --sandbox
   -q, --quiet / --no-quiet
   --no-input / --input
@@ -94,6 +95,7 @@ struct Field {
 constexpr std::tuple kConfigFields{
     Field<std::string>{"model", &ConfigLayer::model},
     Field<std::string>{"effort", &ConfigLayer::effort},
+    Field<std::string>{"priority", &ConfigLayer::priority},
     Field<bool>{"no-sandbox", &ConfigLayer::no_sandbox},
     Field<bool>{"quiet", &ConfigLayer::quiet},
     Field<bool>{"no-input", &ConfigLayer::no_input},

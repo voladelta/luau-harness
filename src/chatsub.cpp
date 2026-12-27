@@ -40,6 +40,10 @@ constexpr auto quota_code = "subscription_sharing_usage_limit_exceeded";
 constexpr auto login = "Sign in again with hx chatsub login PROFILE";
 constexpr std::string_view identifier_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
 
+bool valid_identifier(std::string_view id) {
+    return !id.empty() && id.size() <= 64 && id.find_first_not_of(identifier_chars) == id.npos;
+}
+
 void require(bool ok, const char* message = "Invalid ChatGPT authorization response") {
     if (!ok) {
         throw std::runtime_error(message);
@@ -271,7 +275,7 @@ struct Store {
     std::string file;
 
     explicit Store(const std::string& profile) : file("account-" + profile) {
-        require(!profile.empty() && profile.size() <= 64 && profile.find_first_not_of(identifier_chars) == profile.npos,
+        require(valid_identifier(profile),
                 "Select a ChatGPT profile with HX_CHATSUB_PROFILE (letters, digits, - or _)");
         auto path = directory();
         require(!beneath(path, fs::current_path()), "ChatGPT credentials must be outside the project");
@@ -478,13 +482,7 @@ void sign_in(const Store& store) {
                    {{"code", query["code"]}, {"code_verifier", verifier}, {"redirect_uri", redirect}}, nonce);
 }
 
-void logout(const Store& store) {
-    const auto lock = store.acquire(store.file);
-    auto p = store.read(store.file);
-    if (profile_state(p) != ProfileState::SignedIn) {
-        return;
-    }
-    bool ok = false;
+bool revoke(const Fields& p) {
     for (int i = 0; i < 3; ++i) {
         if (i) {
             nap(250 * i);
@@ -493,15 +491,45 @@ void logout(const Store& store) {
             auto r = http(discover("revocation_endpoint"), {{"token", p.at("refresh_token")},
                                                             {"token_type_hint", "refresh_token"},
                                                             {"client_id", p.at("client_id")}});
-            ok = r.status == 200;
             if (r.status < 500) {
-                break;
+                return r.status == 200;
             }
         } catch (const std::runtime_error&) {
         }
     }
-    store.clear(p);
-    require(ok, "Signed out locally. Remote revocation unconfirmed. Disconnect hx in ChatGPT Settings.");
+    return false;
+}
+
+void sign_out(const Store& store, bool forget) {
+    const auto lock = store.acquire(store.file);
+    auto p = store.read(store.file);
+    const auto state = profile_state(p);
+    if (state == ProfileState::Unregistered) {
+        return;
+    }
+    const bool revoked = state != ProfileState::SignedIn || revoke(p);
+    if (forget) {
+        require(unlinkat(store.dir.get(), store.file.c_str(), 0) == 0 && fsync(store.dir.get()) == 0,
+                "Cannot remove ChatGPT registration");
+    } else if (state == ProfileState::SignedIn) {
+        store.clear(std::move(p));
+    }
+    require(revoked, forget ? "Forgot locally. Remote revocation unconfirmed. Disconnect hx in ChatGPT Settings."
+                            : "Signed out locally. Remote revocation unconfirmed. Disconnect hx in ChatGPT Settings.");
+}
+
+std::optional<bool> supports_fast(yyjson_val* tiers) {
+    if (!yyjson_is_arr(tiers)) {
+        return std::nullopt;
+    }
+    auto iter = yyjson_arr_iter_with(tiers);
+    while (auto tier = yyjson_arr_iter_next(&iter)) {
+        auto id = yyjson_is_str(tier) ? yyjson_get_str(tier) : field(tier, "id");
+        if (id == "priority" || id == "fast") {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<Model> discover_models(const Fields& account) {
@@ -519,7 +547,8 @@ std::vector<Model> discover_models(const Fields& account) {
         if (field(item, "visibility") != "list" || slug.empty()) {
             continue;
         }
-        auto& model = models.emplace_back(std::move(slug), field(item, "display_name"), std::nullopt);
+        auto& model = models.emplace_back(std::move(slug), field(item, "display_name"), std::nullopt,
+                                          supports_fast(get(item, "service_tiers")));
         if (auto levels = get(item, "supported_reasoning_levels")) {
             auto& efforts = model.efforts.emplace();
             for (size_t j = 0; j < yyjson_arr_size(levels); ++j) {
@@ -682,14 +711,19 @@ int command(std::string_view action, const std::string& profile) {
     if (action == "login") {
         sign_in(store);
     } else if (action == "logout") {
-        logout(store);
+        sign_out(store, false);
+    } else if (action == "forget") {
+        sign_out(store, true);
+        std::println("ChatGPT {} registration forgotten locally", profile);
+        return 0;
     } else if (action == "models") {
         for (const auto& model : discover_models(store.current())) {
-            std::println("{}\t{}", model.slug, model.display_name);
+            const auto fast = !model.fast ? "unknown" : *model.fast ? "yes" : "no";
+            std::println("{}\t{}\tfast={}", model.slug, model.display_name, fast);
         }
         return 0;
     } else if (action != "status") {
-        throw UsageError("hx chatsub login|status|logout|models PROFILE");
+        throw UsageError("hx chatsub login|status|logout|forget|models PROFILE");
     }
     auto p = store.read(store.file);
     const auto state = profile_state(p);
@@ -748,14 +782,23 @@ Session start(std::string& model, const std::vector<Rule>& rules) {
     return session;
 }
 
-std::string Session::authorize(std::string_view body, double timeout) const {
+Authorization Session::authorize(std::string_view body, double timeout) const {
     require(quota->load() == Quota::Available, kUsageLimit);
     auto d = parse(body);
     auto v = yyjson_doc_get_root(d.get());
     require(yyjson_is_false(get(v, "store")) && yyjson_is_true(get(v, "stream")) && yyjson_is_arr(get(v, "input")),
             "Invalid stateless ChatGPT request");
-    constexpr std::string_view allowed[] = {"model", "input",  "instructions", "tools",
-                                            "store", "stream", "reasoning",    "include"};
+    constexpr std::string_view allowed[] = {
+        "model",     "input",   "instructions",     "tools",       "store", "stream",
+        "reasoning", "include", "prompt_cache_key", "service_tier"};
+    if (get(v, "service_tier")) {
+        auto tier = field(v, "service_tier");
+        require(tier == "priority" || tier == "default", "Invalid ChatGPT service tier");
+    }
+    auto session_id = field(v, "prompt_cache_key");
+    if (get(v, "prompt_cache_key")) {
+        require(valid_identifier(session_id), "Invalid ChatGPT prompt cache key");
+    }
     auto iter = yyjson_obj_iter_with(v);
     while (auto key = yyjson_obj_iter_next(&iter)) {
         std::string_view name(yyjson_get_str(key), yyjson_get_len(key));
@@ -771,7 +814,7 @@ std::string Session::authorize(std::string_view body, double timeout) const {
     char buf[65536];
     auto n = recv(reply.local.get(), buf, sizeof(buf), 0);
     require(n > 0, login);
-    return std::string(buf, static_cast<size_t>(n));
+    return {std::string(buf, static_cast<size_t>(n)), std::move(session_id)};
 }
 
 void Session::decode(long& status, std::string& body) const {

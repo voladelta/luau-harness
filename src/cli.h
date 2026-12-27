@@ -23,6 +23,7 @@ struct Options {
     std::vector<std::string> keep_env;
     std::optional<std::string> model;
     std::string effort = "high";
+    std::optional<std::string> priority;
     std::optional<std::string> resume;
     std::vector<Endpoint> endpoints;
     std::optional<std::string> workflow;

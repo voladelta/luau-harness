@@ -45,7 +45,7 @@ usage:
                                       every word after FILE goes to the script, even one starting with -
   hx --init [--full]                  write .hx/loop.luau, a loop that starts from the built-in one;
                                       with --full, a copy of the whole built-in loop
-  hx chatsub login|status|logout|models PROFILE
+  hx chatsub login|status|logout|forget|models PROFILE
                                       manage a personal or work ChatGPT plan registration
   hx config [-g|-l] [options]         view or save default options globally (-g/--global) or for this
                                       project (-l/--local); run 'hx config --help' for details
@@ -62,6 +62,7 @@ options:
                     gemini-4-helium)
   --effort LEVEL    the model's thinking level: low, medium, high (default) or xhigh. DeepSeek
                     also accepts minimal, max and ultra
+  --priority LEVEL  ChatGPT plan only: normal or fast (default fast)
   --workflow NAME   activate a skill as the lead workflow (--no-workflow clears a saved selection)
   --endpoint NAME=URL
                     one more endpoint for host.post(NAME, body), for an extension of yours: its key is
@@ -91,7 +92,8 @@ options:
 
 environment:
   HX_PROVIDER       gemini, vertex, deepseek, chatsub, or a custom --endpoint name with .hx/ext/_provider_NAME.luau
-  HX_CHATSUB_PROFILE  select a ChatGPT profile for chatsub. Use hx chatsub login|status|logout|models PROFILE
+  HX_CHATSUB_PRIORITY  ChatGPT plan priority: normal or fast (default fast)
+  HX_CHATSUB_PROFILE  select a ChatGPT profile for chatsub. Use hx chatsub login|status|logout|forget|models PROFILE
   DEEPSEEK_API_KEY  bearer key for DeepSeek Responses and ds_search, ds_fetch, ds_ocr and ds_vision
   HX_DEEPSEEK_URL   trusted DeepSeek endpoint override (default https://api.deepseek.com/responses)
   HX_DEEPSEEK_SEARCH_URL, HX_DEEPSEEK_FETCH_URL, HX_DEEPSEEK_OCR_URL
@@ -181,7 +183,7 @@ constexpr std::string_view kSharedOptionNames[] = {
     "--model",         "--effort",           "--ro",         "--rw",       "--keep-env",
     "--unix-sockets",  "--no-unix-sockets",  "--no-sandbox", "--sandbox",  "--quiet",
     "--no-quiet",      "--no-input",         "--input",      "--workflow", "--no-workflow",
-    "--built-in-loop", "--no-built-in-loop", "--endpoint",   "--help",
+    "--built-in-loop", "--no-built-in-loop", "--endpoint",   "--help",     "--priority",
 };
 
 constexpr std::string_view kRunOnlyOptionNames[] = {
@@ -372,6 +374,12 @@ Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector
     return secrets;
 }
 
+void check_priority(std::string_view priority) {
+    if (priority != "fast" && priority != "normal") {
+        throw UsageError("ChatGPT priority must be normal or fast (--priority or HX_CHATSUB_PRIORITY)");
+    }
+}
+
 void check_effort(std::string_view effort, std::string_view provider = {}) {
     if (std::ranges::contains(kEfforts, effort)) {
         return;
@@ -462,16 +470,21 @@ std::vector<std::string> trusted_saved_grants(std::string_view flag, const std::
     return resolved;
 }
 
-bool parse_shared_option(OptionWord& option, ConfigLayer& layer, bool validate_effort) {
+bool parse_shared_option(OptionWord& option, ConfigLayer& layer, bool for_config) {
     const std::string_view arg = option.name();
     if (arg == "--model") {
         layer.model = option.value("NAME");
     } else if (arg == "--effort") {
         std::string level = option.value("LEVEL");
-        if (validate_effort) {
+        if (for_config) {
             check_effort(level);
         }
         layer.effort = std::move(level);
+    } else if (arg == "--priority") {
+        layer.priority = option.value("LEVEL");
+        if (for_config) {
+            check_priority(*layer.priority);
+        }
     } else if (arg == "-y" || arg == "--no-sandbox") {
         option.flag();
         layer.no_sandbox = true;
@@ -524,6 +537,7 @@ void apply_layer_scalars(Options& options, const ConfigLayer& cli_set, const Con
     if (auto effort = pick(&ConfigLayer::effort)) {
         options.effort = std::move(*effort);
     }
+    options.priority = pick(&ConfigLayer::priority);
     options.sandbox = !pick(&ConfigLayer::no_sandbox).value_or(false);
     options.quiet = pick(&ConfigLayer::quiet).value_or(false);
     options.no_input = pick(&ConfigLayer::no_input).value_or(false);
@@ -783,6 +797,12 @@ HostConfig build_host_config(const Options& options) {
     HostConfig config;
     auto provider = resolve_provider(options);
     check_effort(options.effort, provider.name);
+    if (provider.name == "chatsub") {
+        config.chat_priority = options.priority.value_or(env_or("HX_CHATSUB_PRIORITY", "fast"));
+        check_priority(config.chat_priority);
+    } else if (options.cli_set.priority) {
+        throw UsageError("--priority requires HX_PROVIDER=chatsub");
+    }
     const auto secrets = take_secrets(key_envs(options.endpoints), options.keep_env);
     config.endpoints = resolve_endpoints(options, secrets, provider);
     config.provider = std::move(provider.name);
