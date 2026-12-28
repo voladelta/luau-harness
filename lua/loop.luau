@@ -98,6 +98,9 @@ local live: {
 	printed: { string }?,
 	agent: { name: string, run: number, isolated: boolean }?,
 	seen: { [string]: string },
+	narrow_reads: { [string]: number },
+	widened_reads: { [string]: boolean },
+	shell_patch_nudges: number,
 	wrote: { string },
 	shared_since: number?,
 	images: { Part }?,
@@ -114,6 +117,9 @@ local live: {
 	printed = nil,
 	agent = nil,
 	seen = {},
+	narrow_reads = {},
+	widened_reads = {},
+	shell_patch_nudges = 0,
 	wrote = {},
 	shared_since = nil,
 	images = nil,
@@ -158,6 +164,80 @@ local function utf8_prefix(text: string, limit: number): string
 	return text:sub(1, cut)
 end
 
+local diagnostic_patterns = {
+	"^%s*fail[%s:]",
+	"^%s*error[%s:%[]",
+	"^%s*fatal[%s:]",
+	"^%s*not ok%s",
+	"^%s*traceback%s",
+	"[:%s]error[%s:%[]",
+	"[:%s]fatal[%s:]",
+	"assertionerror",
+	"typeerror",
+	"syntaxerror",
+	"referenceerror",
+	"valueerror",
+	"runtimeerror",
+	"panic:",
+	"--- fail:",
+}
+
+local function is_diagnostic_line(line: string): boolean
+	local lower = line:lower()
+	for _, pat in diagnostic_patterns do
+		if lower:find(pat) then
+			return true
+		end
+	end
+	return false
+end
+
+local function middle_diagnostics(text: string, head_len: number, tail_len: number): string
+	if M.output_limit < 4000 then
+		return ""
+	end
+	local mid_start = head_len + 1
+	local mid_end = #text - tail_len
+	if mid_end < mid_start then
+		return ""
+	end
+	local _, line_no = text:sub(1, head_len):gsub("\n", "")
+	line_no += 1
+	local kept: { string } = {}
+	local total_bytes = 0
+	local total_hits = 0
+	local at = mid_start
+	while at <= mid_end do
+		local newline = text:find("\n", at, true)
+		local stop = if newline and newline <= mid_end then newline - 1 else mid_end
+		local line = text:sub(at, stop)
+		if #line > 0 and line:byte(#line) == 13 then
+			line = line:sub(1, -2)
+		end
+		if #line > 0 and is_diagnostic_line(line) then
+			total_hits += 1
+			if #kept < 20 then
+				local clipped = if #line > 200 then utf8_prefix(line, 197) .. "..." else line
+				local entry = ("L%d: %s"):format(line_no, clipped)
+				if total_bytes + #entry + 1 <= 2500 then
+					table.insert(kept, entry)
+					total_bytes += #entry + 1
+				end
+			end
+		end
+		if not newline or newline > mid_end then
+			break
+		end
+		line_no += 1
+		at = newline + 1
+	end
+	if #kept == 0 then
+		return ""
+	end
+	local suffix = if total_hits > #kept then ("\n... (+" .. tostring(total_hits - #kept) .. " more)") else ""
+	return ("[errors in omitted middle:\n%s%s\n]\n"):format(table.concat(kept, "\n"), suffix)
+end
+
 local function clip(text: string): string
 	local head: string, tail: string? = host.clip(text, M.output_limit)
 	if tail == nil then
@@ -170,8 +250,9 @@ local function clip(text: string): string
 	local owner = if agent then ("%s-%d-"):format(agent.name, agent.run) else ""
 	local path = if tmpdir ~= "" then ("%s/hx-output-%s%s%d.txt"):format(tmpdir, worker, owner, live.spills) else nil
 	local where: string = if path and host.write(path, text) then "; the whole output is in " .. path else ""
+	local diags = middle_diagnostics(text, #head, #tail)
 	return head .. (head:sub(-1) == "\n" and "" or "\n")
-		.. ("[... %d bytes omitted%s ...]\n"):format(#text - #head - #tail, where) .. tail
+		.. ("[... %d bytes omitted%s ...]\n"):format(#text - #head - #tail, where) .. diags .. tail
 end
 
 M.printable = host.printable :: (string) -> string
@@ -956,6 +1037,188 @@ function M.document(path: string, data: string): Part?
 	return nil
 end
 
+local function nearby_entries(path: string): string
+	local dir = path:gsub("/+$", "")
+	for _ = 1, 6 do
+		local parent = dir:match("^(.*)/[^/]+$")
+		if parent == nil then
+			if dir == "" or dir == "." or dir == "/" then
+				break
+			end
+			dir = "."
+		elseif parent == "" then
+			dir = "/"
+		else
+			dir = parent
+		end
+		local entries = host.list(dir)
+		if entries and #entries > 0 then
+			local shown = {}
+			local total = 0
+			for _, name in entries do
+				if name ~= ".git" then
+					total += 1
+					if #shown < 20 then
+						table.insert(shown, name)
+					end
+				end
+			end
+			if total > 0 then
+				local suffix = if total > #shown then (", ... (+" .. tostring(total - #shown) .. " more)") else ""
+				return ("\n[nearby entries in %s: %s%s]"):format(dir, table.concat(shown, ", "), suffix)
+			end
+		end
+		if dir == "." or dir == "/" then
+			break
+		end
+	end
+	return ""
+end
+
+local function read_or_raise(path: string): string
+	local text: string?, err: string? = host.read(path)
+	if text then
+		return text
+	end
+	local msg = err or ("cannot read " .. path)
+	if msg:find("No such file", 1, true) then
+		msg ..= nearby_entries(path)
+	end
+	error(msg, 0)
+end
+
+local function split_lines(text: string): { string }
+	local lines: { string } = {}
+	local at = 1
+	while at <= #text do
+		local newline = text:find("\n", at, true) or #text + 1
+		local stop = newline - 1
+		if stop >= at and text:byte(stop) == 13 then
+			stop -= 1
+		end
+		table.insert(lines, text:sub(at, stop))
+		at = newline + 1
+	end
+	return lines
+end
+
+local function count_lines(text: string): number
+	if text == "" then
+		return 0
+	end
+	local _, newlines = text:gsub("\n", "")
+	return newlines + (if text:byte(#text) == 10 then 0 else 1)
+end
+
+local function find_anchor_line(lines: { string }, old_text: string): number?
+	local candidates: { string } = {}
+	for _, raw in split_lines(old_text) do
+		local cleaned = trim(raw)
+		if cleaned ~= "" then
+			table.insert(candidates, cleaned)
+		end
+	end
+	if #candidates == 0 then
+		return nil
+	end
+	for ci, candidate in candidates do
+		if ci == 1 or #candidate >= 4 then
+			for i, line in lines do
+				if trim(line) == candidate then
+					return i
+				end
+			end
+			for i, line in lines do
+				if line:find(candidate, 1, true) then
+					return i
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function edit_mismatch_excerpt(text: string, old_text: string): string
+	local lines = split_lines(text)
+	if #lines == 0 then
+		return ""
+	end
+	local anchor = find_anchor_line(lines, old_text)
+	local start_line = if anchor then math.max(1, anchor - 15) else 1
+	local end_line = if anchor then math.min(#lines, anchor + 15) else math.min(#lines, 30)
+	local shown: { string } = {}
+	local total_bytes = 0
+	for i = start_line, end_line do
+		local line = lines[i]
+		local clipped = if #line > 300 then utf8_prefix(line, 297) .. "..." else line
+		local entry = ("%d: %s"):format(i, clipped)
+		if total_bytes + #entry + 1 > 4000 and #shown > 0 then
+			table.insert(shown, "... (truncated)")
+			break
+		end
+		table.insert(shown, entry)
+		total_bytes += #entry + 1
+	end
+	return ("\n[current file excerpt around line %d:\n%s\n]"):format(anchor or 1, table.concat(shown, "\n"))
+end
+
+local function edit_ambiguous_locations(text: string, needle: string): string
+	local items: { string } = {}
+	local line_no, pos, total = 1, 1, 0
+	while true do
+		local from, to = text:find(needle, pos, true)
+		if not from or not to then
+			break
+		end
+		local _, newlines = text:sub(pos, from - 1):gsub("\n", "")
+		line_no += newlines
+		total += 1
+		if #items < 10 then
+			local line_start = from
+			while line_start > 1 and text:byte(line_start - 1) ~= 10 do
+				line_start -= 1
+			end
+			local line_end = (text:find("\n", from, true) or #text + 1) - 1
+			if line_end >= line_start and text:byte(line_end) == 13 then
+				line_end -= 1
+			end
+			local preview = trim(text:sub(line_start, line_end))
+			if #preview > 80 then
+				preview = utf8_prefix(preview, 77) .. "..."
+			end
+			table.insert(items, ("L%d: %s"):format(line_no, preview))
+		end
+		local _, spanned = text:sub(from, to):gsub("\n", "")
+		line_no += spanned
+		pos = to + 1
+	end
+	if #items == 0 then
+		return ""
+	end
+	local suffix = if total > #items then (", ... (+" .. tostring(total - #items) .. " more)") else ""
+	return ("\n[matches: %s%s]"):format(table.concat(items, "; "), suffix)
+end
+
+local function is_shell_source_patch(command: string): boolean
+	if command:find("%f[%a]sed%s+%-[a-zA-Z]*i%f[^%a]")
+		or command:find("%f[%a]perl%s+%-[a-zA-Z]*i%f[^%a]")
+		or command:find("%f[%a]ruby%s+%-[a-zA-Z]*i%f[^%a]")
+	then
+		return true
+	end
+	if (command:find("%f[%a]python3?%s+%-c") or command:find("%f[%a]python3?%s+[^;\n]*<<"))
+		and (command:find("open%s*%([^)]*['\"][wa]") or command:find("write_text%s*%(") or command:find("writelines%s*%("))
+	then
+		return true
+	end
+	if (command:find("%f[%a]node%s+%-e") or command:find("%f[%a]node%s+[^;\n]*<<"))
+		and (command:find("writeFileSync%s*%(") or command:find("writeFile%s*%("))
+	then
+		return true
+	end
+	return false
+end
+
 local function command_status(result: any): string
 	if result.timed_out then
 		return "timed out and was killed"
@@ -1010,7 +1273,12 @@ M.functions = {
 			if out ~= "" and out:sub(-1) ~= "\n" then
 				out ..= "\n"
 			end
-			return out .. "[" .. status .. "]"
+			local suffix = ""
+			if live.shell_patch_nudges < 2 and is_shell_source_patch(command) then
+				live.shell_patch_nudges += 1
+				suffix = "\n[note: use edit() or write() directly instead of patching files through bash]"
+			end
+			return out .. "[" .. status .. "]" .. suffix
 		end,
 	},
 	{
@@ -1028,13 +1296,30 @@ M.functions = {
 				error(("read: limit must be 1 or more, not %d"):format(limit), 0)
 			end
 			progress("  read " .. M.printable(path))
-			local text: string = or_raise(host.read(path))
+			local text: string = read_or_raise(path)
 			saw(path)
 			if text == "" then
 				return "[empty file]"
 			end
 			local first = math.max(1, offset or 1)
 			local until_line = first + (limit or 2000) - 1
+			local widened = false
+			if limit ~= nil and limit <= 120 and M.output_limit >= 4000 then
+				local key = tracked(path)
+				if not live.widened_reads[key] then
+					local count = (live.narrow_reads[key] or 0) + 1
+					live.narrow_reads[key] = count
+					if count >= 2 then
+						local line_count = count_lines(text)
+						if line_count <= 400 then
+							first = 1
+							until_line = line_count
+							live.widened_reads[key] = true
+							widened = true
+						end
+					end
+				end
+			end
 			local budget = math.max(0, M.output_limit - 200)
 			local shown = {}
 			local at, total, last, size = 1, 0, first - 1, 0
@@ -1068,6 +1353,8 @@ M.functions = {
 			end
 			if last < total then
 				table.insert(shown, ("[lines %d-%d of %d; offset=%d goes on]"):format(first, last, total, last + 1))
+			elseif widened then
+				table.insert(shown, ("[widened to full file: lines 1-%d of %d]"):format(total, total))
 			elseif first > 1 then
 				table.insert(shown, ("[lines %d-%d of %d]"):format(first, last, total))
 			end
@@ -1133,7 +1420,7 @@ M.functions = {
 					error(("edit: %sold and new are the same, so this edit would change nothing"):format(which(i)), 0)
 				end
 			end
-			local text: string = or_raise(host.read(path))
+			local text: string = read_or_raise(path)
 			local function replace(from_text: string, to_text: string): ({ string }, number)
 				local pieces, count, at = {}, 0, 1
 				while true do
@@ -1161,18 +1448,22 @@ M.functions = {
 					replacement = to_text
 					crlf_file = false
 				end
+				local matched_from = from_text
 				local pieces, count = replace(from_text, replacement)
 				if count == 0 and text:find("\r\n", 1, true) and from_text:find("\n", 1, true) then
-					pieces, count = replace(crlf(from_text), crlf(to_text))
+					matched_from = crlf(from_text)
+					pieces, count = replace(matched_from, crlf(to_text))
 				end
 				if count == 0 then
 					local hint = from_text:match("^%s*%d+: ") and " without the line numbers read adds" or ""
-					error(("edit: %sold text not found in %s: read the file again and copy the text exactly%s"):format(
-						which(i), path, hint), 0)
+					local excerpt = edit_mismatch_excerpt(text, from_text)
+					error(("edit: %sold text not found in %s: read the file again and copy the text exactly%s%s"):format(
+						which(i), path, hint, excerpt), 0)
 				end
 				if count > 1 and not change.all then
-					error(("edit: %sold text occurs %d times in %s: add surrounding lines to make it unique, or pass all = true")
-						:format(which(i), count, path), 0)
+					local locations = edit_ambiguous_locations(text, matched_from)
+					error(("edit: %sold text occurs %d times in %s: add surrounding lines to make it unique, or pass all = true%s")
+						:format(which(i), count, path, locations), 0)
 				end
 				text = table.concat(pieces)
 				total += count

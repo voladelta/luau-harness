@@ -13,10 +13,10 @@ call to the next. The code acts through these functions:
 | Function | Does |
 |---|---|
 | `run(command, opts?)` | returns stdout unchanged. Accepts a shell string or argument list and the options of `host.sh`, always separating stderr. Raises on failure with status and stderr (or stdout if stderr is empty), and on stdout over 16 MiB. |
-| `bash(command, timeout?)` | returns combined output and a status line even on failure. Use `host.sh` to inspect the status programmatically. |
-| `read(path, offset?, limit?)` | returns a range of lines of a file, numbered, and where to go on; `\r\n` line ends are shown as plain ones |
+| `bash(command, timeout?)` | returns combined output and a status line even on failure, and appends a brief note (at most twice per session) when a command patches files inline via `sed -i`, `perl -i`, `ruby -i`, or inline `python`/`node` writes instead of `edit`/`write`. Use `host.sh` to inspect the status programmatically. |
+| `read(path, offset?, limit?)` | returns a range of lines of a file, numbered, and where to go on; `\r\n` line ends are shown as plain ones. Missing paths list nearby entries from the nearest existing directory, and a second narrow slice (`limit <= 120`) of a small file (at most 400 lines) widens once to the whole file |
 | `write(path, content)` | creates or overwrites a file. It refuses one that changed since the conversation last read or wrote it, and says to read it again (see [Agents](agents.md)) |
-| `edit(path, old, new, all?)` | replaces an exact piece of text that occurs once; in a file with `\r\n` line ends, text written with `\n` ends is found too, and what goes in gets `\r\n` ends. A list `{{old = ..., new = ..., all = true?}, ...}` in place of `old` makes several changes in order and writes the file only when every one applies |
+| `edit(path, old, new, all?)` | replaces an exact piece of text that occurs once; in a file with `\r\n` line ends, text written with `\n` ends is found too, and what goes in gets `\r\n` ends. A list `{{old = ..., new = ..., all = true?}, ...}` in place of `old` makes several changes in order and writes the file only when every one applies. On a missing path it lists nearby entries; on a mismatch it appends a numbered excerpt around the closest matching line; on an ambiguous match it lists the matching line numbers |
 | `see(path)` | puts a file into the call's result, after the text, for the model to look at: a PNG, JPEG or WebP image, at most `M.image_bytes` (5 MiB, as base64), or a PDF, Word, PowerPoint, Excel or OpenDocument file, at most `M.document_bytes` (20 MiB, as base64), which Gemini reads itself, text, tables and pictures. One call shows `M.images_per_call` (8) files and `M.call_image_bytes` (20 MiB, as base64) at most; past `M.session_image_bytes` (60 MiB, as base64) across a conversation, the oldest earlier files are dropped from history so stateless requests stay within the API's size limit. `M.vision = false` turns it away for a model that takes none |
 | `skill(name?)` | a skill's instructions, by name; with no name, or a name no skill has, the list of skills to pick from (see [Skills](skills.md)) |
 | `ext(name)` | an extension's table of functions |
@@ -42,8 +42,9 @@ and preserves earlier printed output.
 Printed and returned tables share the same display. Custom `__tostring` takes precedence, followed by JSON.
 Numeric count and group maps and tables that JSON cannot encode display explicit keys. This fallback shows
 up to 2,000 entries and 16 levels, marks omissions with `...` and cycles with `<cycle>`. Only
-the result is clipped, once: past `M.output_limit` it keeps the start and the end, and the whole of it goes to a
-file in `$TMPDIR` whose path it names. A function returns everything, so code can work on an output of any size.
+the result is clipped, once: past `M.output_limit` it keeps the start, error and failure lines found in the
+omitted middle, and the end, and the whole of it goes to a file in `$TMPDIR` whose path it names. A function
+returns everything, so code can work on an output of any size.
 
 Code from the model and from extensions sees `host`, `json` and the standard libraries through read-only views:
 an assignment such as `host.sh = nil` raises "host is read-only" instead of breaking every later call, and the
