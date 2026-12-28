@@ -1528,6 +1528,68 @@ end
         self.assertEqual(done.returncode, 1)
         self.assertIn("hx: the workflow missing needs a skill of that name, and there is none", done.stderr)
 
+    def test_climb_workflow_leads_init_run_and_isolates_workers(self):
+        with open(os.path.join(self.project, "eval.py"), "w") as f:
+            f.write("import os, solution\nassert os.environ.get('CLIMB_VERIFY') == '1'\nprint('SCORE:', solution.val())\n")
+        with open(os.path.join(self.project, "solution.py"), "w") as f:
+            f.write("def val():\n    return 100\n")
+        project_plan = os.path.join(self.project, ".hx", "climb", "plan.json")
+        lead_turns = [
+            call("lua", {"code": (
+                'climb.init({ goal = "Minimize val", keep = { "solution.py" }, '
+                'eval = "python3 eval.py", direction = "minimize", unit = "pts" })\n'
+                'return climb.run({ workers = 1, max_legs = 2, referee = false, apply = true })'
+            )}, "c1"),
+            call("lua", {"code": 'return climb.eval("workspace")'}, "c2"),
+            say("climbed to 42"),
+        ]
+        leg_state = {"calls": 0}
+
+        def answer(request):
+            system = request.get("system_instruction", "")
+            task = task_of(request)
+            if system == "Respond with ONLY valid JSON.":
+                return say('{"target": 50, "direction": "below", "hint": "Go below 50."}')
+            if task == "climb it":
+                return lead_turns.pop(0)
+            leg_state["calls"] += 1
+            if "current verified score: 100" in task:
+                if leg_state["calls"] == 1:
+                    code = (
+                        f'assert(agents == nil and climb == nil, "lead controls leaked")\n'
+                        f'assert(host.read({json.dumps(project_plan)}) == nil, "worker escaped sandbox")\n'
+                        f'write("scratch.py", "x=1")\n'
+                        f'write("solution.py", "def val():\\n    return 70\\n")\n'
+                        f'return climb_eval()\n'
+                    )
+                    return call("lua", {"code": code}, "w1")
+                return say("leg 1 done")
+            if "current verified score: 70" in task and "below 50" in task:
+                if leg_state["calls"] == 3:
+                    code = (
+                        'assert(host.stat("scratch.py") == nil, "scratch leaked across reset")\n'
+                        'write("solution.py", "def val():\\n    return 42\\n")\n'
+                        'return climb_eval()\n'
+                    )
+                    return call("lua", {"code": code}, "w2")
+                return say("leg 2 done")
+            return say("done")
+
+        self.model.answer = answer
+        done = self.run_hx("--workflow", "climb", "climb it")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("climbed to 42", done.stdout)
+        with open(os.path.join(self.project, "solution.py")) as f:
+            self.assertIn("42", f.read())
+        self.assertFalse(os.path.exists(os.path.join(self.project, "scratch.py")))
+        self.assertTrue(os.path.exists(project_plan))
+        lead_reqs = [r for r in self.model.requests if task_of(r) == "climb it"]
+        self.assertIn("follows the climb workflow", lead_reqs[0]["system_instruction"])
+        worker_reqs = [r for r in self.model.requests if "Submission file(s):" in task_of(r)]
+        self.assertGreaterEqual(len(worker_reqs), 2)
+        for req in worker_reqs:
+            self.assertNotIn("follows the climb workflow", req["system_instruction"])
+
     def test_the_model_is_helium_unless_another_is_named(self):
         show = ["--run", "-"]
         script = "print(host.model)"

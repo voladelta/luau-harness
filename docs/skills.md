@@ -33,9 +33,9 @@ written by the model, and a skill in a repository you cloned is text from whoeve
 
 ## Built-in skills
 
-The built-in skills are `hx`, `rpi` and `review`. A project skill of the same name replaces the entire
+The built-in skills are `hx`, `rpi`, `review`, `context` and `climb`. A project skill of the same name replaces the entire
 built-in skill, including its initializer. The build embeds `lua/skills/NAME/SKILL.md` and its optional
-`init.luau`. See [Agents](agents.md) for the RPI workflow.
+`init.luau`. See [Agents](agents.md) for the RPI workflow and [Climb](climb.md) for the hill-climbing workflow.
 
 ## Workflows
 

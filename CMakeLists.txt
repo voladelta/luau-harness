@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 project(
   hx
-  VERSION 0.4.2
+  VERSION 0.5.0
   DESCRIPTION "A small coding-agent host: a Luau VM, one tool that runs Luau, one sandbox"
   LANGUAGES CXX)
 
