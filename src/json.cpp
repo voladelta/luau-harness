@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <new>
@@ -46,13 +48,12 @@ void mark_array(lua_State* L) {
     lua_setmetatable(L, -2);
 }
 
-bool is_marked_array(lua_State* L, int idx) {
+bool is_marked_array(lua_State* L, int idx, int meta_slot) {
     if (lua_getmetatable(L, idx) == 0) {
         return false;
     }
-    luaL_getmetatable(L, kArrayMeta);
-    const bool same = lua_rawequal(L, -1, -2) != 0;
-    lua_pop(L, 2);
+    const bool same = lua_rawequal(L, -1, meta_slot) != 0;
+    lua_pop(L, 1);
     return same;
 }
 
@@ -95,7 +96,11 @@ int l_decode(lua_State* L) {
         return 2;
     }
 
+    luaL_getmetatable(L, kArrayMeta);
+    const int array_meta = lua_gettop(L);
+
     std::vector<Frame> frames;
+    frames.reserve(16);
     const auto attach = [&] {
         if (frames.empty()) {
             return;
@@ -121,7 +126,8 @@ int l_decode(lua_State* L) {
             luaL_checkstack(L, 3, "json nesting");
             lua_createtable(L, array ? reserve : 0, array ? 0 : reserve);
             if (array) {
-                mark_array(L);
+                lua_pushvalue(L, array_meta);
+                lua_setmetatable(L, -2);
             }
             frames.push_back({.next = unsafe_yyjson_get_first(value), .left = count, .array = array, .index = 1});
         } else {
@@ -221,7 +227,103 @@ std::string_view escape(unsigned char c, std::array<char, 6>& buffer) {
 }
 
 constexpr int kValues = 2;
+constexpr int kArrayMetaSlot = 3;
 constexpr int kMaxIndent = 16;
+
+constexpr bool swar_all_plain(std::uint64_t w) noexcept {
+    constexpr std::uint64_t kHigh = 0x8080808080808080ULL;
+    constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
+    if ((w & kHigh) != 0) {
+        return false;
+    }
+    if (((w + 0x6060606060606060ULL) & kHigh) != kHigh) {
+        return false;
+    }
+    const std::uint64_t q = w ^ 0x2222222222222222ULL;
+    if (((q - kOnes) & ~q & kHigh) != 0) {
+        return false;
+    }
+    const std::uint64_t b = w ^ 0x5C5C5C5C5C5C5C5CULL;
+    return ((b - kOnes) & ~b & kHigh) == 0;
+}
+
+class VmBuffer {
+  public:
+    explicit VmBuffer(lua_State* L) : alloc_(lua_getallocf(L, &user_)) {}
+    VmBuffer(const VmBuffer&) = delete;
+    VmBuffer& operator=(const VmBuffer&) = delete;
+    ~VmBuffer() {
+        if (data_ != nullptr) {
+            alloc_(user_, data_, cap_, 0);
+        }
+    }
+
+    void reserve(std::size_t need) {
+        if (need > cap_) {
+            grow(need);
+        }
+    }
+
+    void push_back(char c) {
+        if (size_ == cap_) {
+            grow(size_ + 1);
+        }
+        data_[size_++] = c;
+    }
+
+    void append(const char* src, std::size_t n) {
+        if (n == 0) {
+            return;
+        }
+        if (n > cap_ - size_) {
+            grow(size_ + n);
+        }
+        std::memcpy(data_ + size_, src, n);
+        size_ += n;
+    }
+
+    void append(const char* first, const char* last) { append(first, static_cast<std::size_t>(last - first)); }
+
+    void append(std::string_view sv) { append(sv.data(), sv.size()); }
+
+    void append(std::size_t n, char c) {
+        if (n == 0) {
+            return;
+        }
+        if (n > cap_ - size_) {
+            grow(size_ + n);
+        }
+        std::memset(data_ + size_, static_cast<unsigned char>(c), n);
+        size_ += n;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] std::string_view view() const noexcept { return {data_, size_}; }
+
+  private:
+    void grow(std::size_t need) {
+        std::size_t next = cap_ == 0 ? std::size_t{4096} : cap_;
+        while (next < need) {
+            if (next > std::numeric_limits<std::size_t>::max() / 2) {
+                next = need;
+                break;
+            }
+            next *= 2;
+        }
+        void* grown = alloc_(user_, data_, cap_, next);
+        if (grown == nullptr) {
+            throw std::bad_alloc();
+        }
+        data_ = static_cast<char*>(grown);
+        cap_ = next;
+    }
+
+    void* user_ = nullptr;
+    lua_Alloc alloc_;
+    char* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t cap_ = 0;
+};
 
 class VmResource final : public std::pmr::memory_resource {
   public:
@@ -253,15 +355,15 @@ class VmResource final : public std::pmr::memory_resource {
 
 class Encoder {
   public:
-    Encoder(lua_State* L, std::size_t indent) : L_(L), indent_(indent) {}
+    Encoder(lua_State* L, std::size_t indent) : L_(L), indent_(indent) { members_.reserve(16); }
 
     void value(int idx, std::size_t depth) {
         switch (lua_type(L_, idx)) {
             case LUA_TNIL:
-                out_ += "null";
+                out_.append("null");
                 return;
             case LUA_TBOOLEAN:
-                out_ += lua_toboolean(L_, idx) != 0 ? "true" : "false";
+                out_.append(lua_toboolean(L_, idx) != 0 ? "true" : "false");
                 return;
             case LUA_TNUMBER:
                 number(lua_tonumber(L_, idx));
@@ -277,7 +379,7 @@ class Encoder {
                 return;
             case LUA_TLIGHTUSERDATA:
                 if (is_null(L_, idx)) {
-                    out_ += "null";
+                    out_.append("null");
                     return;
                 }
                 [[fallthrough]];
@@ -286,7 +388,7 @@ class Encoder {
         }
     }
 
-    [[nodiscard]] std::string_view text() const { return out_; }
+    [[nodiscard]] std::string_view text() const noexcept { return out_.view(); }
 
   private:
     void number(double n) {
@@ -305,13 +407,22 @@ class Encoder {
     }
 
     void string(std::string_view s) {
-        out_ += '"';
+        out_.reserve(out_.size() + s.size() + 2);
+        out_.push_back('"');
         std::array<char, 6> buffer{};
         const char* run = s.data();
         const char* p = run;
         const char* const end = p + s.size();
         while (true) {
-            while (p != end && kPlain.at(static_cast<unsigned char>(*p))) {
+            while (end - p >= 8) {
+                std::uint64_t word = 0;
+                std::memcpy(&word, p, sizeof(word));
+                if (!swar_all_plain(word)) {
+                    break;
+                }
+                p += 8;
+            }
+            while (p != end && kPlain[static_cast<unsigned char>(*p)]) {
                 ++p;
             }
             if (p == end) {
@@ -324,13 +435,16 @@ class Encoder {
                     p += length;
                     continue;
                 }
-                out_.append(run, p).append(kReplacement);
+                out_.append(run, p);
+                out_.append(kReplacement);
             } else {
-                out_.append(run, p).append(escape(c, buffer));
+                out_.append(run, p);
+                out_.append(escape(c, buffer));
             }
             run = ++p;
         }
-        out_.append(run, end) += '"';
+        out_.append(run, end);
+        out_.push_back('"');
     }
 
     void table(int idx, std::size_t depth) {
@@ -364,14 +478,14 @@ class Encoder {
         }
 
         const bool array = indices == count && count == length;
-        if (is_marked_array(L_, idx) || (length > 0 && array)) {
+        if (is_marked_array(L_, idx, kArrayMetaSlot) || (length > 0 && array)) {
             if (!array) {
                 luaL_error(L_, "json.encode: a json.array may only have the keys 1..n");
             }
-            out_ += '[';
+            out_.push_back('[');
             for (std::size_t i = 1; i <= length; ++i) {
                 if (i > 1) {
-                    out_ += ',';
+                    out_.push_back(',');
                 }
                 newline(depth + 1);
                 lua_rawgeti(L_, idx, static_cast<int>(i));
@@ -381,7 +495,7 @@ class Encoder {
             if (length > 0) {
                 newline(depth);
             }
-            out_ += ']';
+            out_.push_back(']');
             return;
         }
 
@@ -389,15 +503,15 @@ class Encoder {
             luaL_error(L_, "json.encode: a table is neither an array (keys 1..n) nor an object (string keys)");
         }
         std::ranges::sort(std::span(members_).subspan(base), {}, &Member::key);
-        out_ += '{';
+        out_.push_back('{');
         for (std::size_t i = base; i < members_.size(); ++i) {
             const Member member = members_[i];
             if (i > base) {
-                out_ += ',';
+                out_.push_back(',');
             }
             newline(depth + 1);
             string(member.key);
-            out_ += indent_ > 0 ? ": " : ":";
+            out_.append(indent_ > 0 ? ": " : ":");
             lua_rawgeti(L_, kValues, member.slot);
             value(lua_gettop(L_), depth + 1);
             lua_pop(L_, 1);
@@ -406,12 +520,12 @@ class Encoder {
             newline(depth);
         }
         members_.resize(base);
-        out_ += '}';
+        out_.push_back('}');
     }
 
     void newline(std::size_t depth) {
         if (indent_ > 0) {
-            out_ += '\n';
+            out_.push_back('\n');
             out_.append(depth * indent_, ' ');
         }
     }
@@ -423,8 +537,8 @@ class Encoder {
 
     lua_State* L_;
     std::size_t indent_;
+    VmBuffer out_{L_};
     VmResource memory_{L_};
-    std::pmr::string out_{&memory_};
     std::pmr::vector<Member> members_{&memory_};
 };
 
@@ -447,6 +561,7 @@ int l_encode(lua_State* L) {
     }
     lua_settop(L, 1);
     lua_newtable(L);
+    luaL_getmetatable(L, kArrayMeta);
     try {
         Encoder encoder(L, static_cast<std::size_t>(indent));
         encoder.value(1, 0);

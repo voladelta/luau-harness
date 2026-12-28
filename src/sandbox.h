@@ -82,6 +82,7 @@ class WallPolicy {
     std::vector<std::string> read_paths_;
     std::vector<std::string> write_paths_;
     bool unix_sockets_;
+    mutable std::optional<std::vector<Rule>> cached_system_rules_;
 };
 
 [[nodiscard]] std::vector<std::filesystem::path> writable_roots(const std::filesystem::path& project,

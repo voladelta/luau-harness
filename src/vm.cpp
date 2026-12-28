@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "embedded.h"
+#include "host_internal.h"
 #include "lua.h"
 #include "luacode.h"
 #include "lualib.h"
@@ -100,6 +101,7 @@ void* limited_alloc(void* user, void* block, std::size_t old_size, std::size_t n
     }
     if (new_size > old_size && !grant(memory, new_size - old_size)) {
         memory.refused = true;
+        g_memory_refused = true;
         return nullptr;
     }
     void* const grown = std::realloc(block, new_size);  // NOLINT(misc-const-correctness)
@@ -118,7 +120,10 @@ using Bytecode = std::unique_ptr<char, FreeDeleter>;
 
 bool load_chunk(lua_State* L, std::string_view source, const std::string& name) {
     std::size_t size = 0;
-    const Bytecode bytecode(luau_compile(source.data(), source.size(), nullptr, &size));
+    lua_CompileOptions options{};
+    options.optimizationLevel = 2;
+    options.debugLevel = 1;
+    const Bytecode bytecode(luau_compile(source.data(), source.size(), &options, &size));
     if (!bytecode) {
         lua_pushstring(L, "out of memory");
         return false;

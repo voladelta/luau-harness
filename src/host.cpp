@@ -251,11 +251,17 @@ class DeadlineScope {
   public:
     DeadlineScope(double& s, double limit) noexcept : slot_(s), outer_(s) {
         slot_ = limit <= 0 || (outer_ > 0 && outer_ < limit) ? outer_ : limit;
+        if (slot_ > 0 && outer_ <= 0) {
+            ++g_active_deadlines;
+        }
         arm_limit(slot_);
     }
     DeadlineScope(const DeadlineScope&) = delete;
     DeadlineScope& operator=(const DeadlineScope&) = delete;
     ~DeadlineScope() {
+        if (slot_ > 0 && outer_ <= 0) {
+            --g_active_deadlines;
+        }
         slot_ = outer_;
         arm_limit(slot_);
     }
@@ -274,7 +280,10 @@ int l_load(lua_State* L) {
         luaL_checktype(L, 3, LUA_TTABLE);
     }
     std::size_t bytecode_size = 0;
-    const std::unique_ptr<char, FreeDeleter> bytecode(luau_compile(source, length, nullptr, &bytecode_size));
+    lua_CompileOptions options{};
+    options.optimizationLevel = 2;
+    options.debugLevel = 1;
+    const std::unique_ptr<char, FreeDeleter> bytecode(luau_compile(source, length, &options, &bytecode_size));
     if (!bytecode) {
         luaL_error(L, "out of memory compiling %s", name);
     }
@@ -324,32 +333,51 @@ int l_clip(lua_State* L) {
     return 2;
 }
 
-std::size_t mark_at_end(std::string_view text) {
-    const auto back = [&](std::size_t i) { return static_cast<unsigned char>(text[text.size() - i]); };
-    if (text.size() >= 3 && back(3) == 0xE2 &&
+std::size_t mark_at_end(const char* data, std::size_t size) noexcept {
+    const auto back = [&](std::size_t i) { return static_cast<unsigned char>(data[size - i]); };
+    if (size >= 3 && back(3) == 0xE2 &&
         ((back(2) == 0x80 && back(1) >= 0xAA && back(1) <= 0xAE) ||
          (back(2) == 0x81 && back(1) >= 0xA6 && back(1) <= 0xA9))) {
         return 3;
     }
-    if (text.size() >= 2 && back(2) == 0xC2 && (back(1) & 0xE0U) == 0x80U) {
+    if (size >= 2 && back(2) == 0xC2 && (back(1) & 0xE0U) == 0x80U) {
         return 2;
     }
     return 0;
 }
 
+constexpr bool is_plain_printable_ascii(unsigned char c) noexcept {
+    return (c >= 0x20 && c < 0x7F) || c == '\t' || c == '\n';
+}
+
 int l_printable(lua_State* L) {
     std::size_t length = 0;
     const char* raw = luaL_checklstring(L, 1, &length);
-    std::string kept;
-    kept.reserve(length);
-    for (const char byte : std::string_view(raw, length)) {
+    std::size_t i = 0;
+    while (i < length && is_plain_printable_ascii(static_cast<unsigned char>(raw[i]))) {
+        ++i;
+    }
+    if (i == length) {
+        lua_settop(L, 1);
+        return 1;
+    }
+    std::string kept(length, '\0');
+    char* const out = kept.data();
+    if (i > 0) {
+        std::memcpy(out, raw, i);
+    }
+    std::size_t n = i;
+    for (; i < length; ++i) {
+        const char byte = raw[i];
         const auto c = static_cast<unsigned char>(byte);
-        if (c == '\t' || c == '\n' || (c >= 0x20 && c != 0x7F)) {
-            kept.push_back(byte);
-            kept.resize(kept.size() - mark_at_end(kept));
+        if (is_plain_printable_ascii(c)) {
+            out[n++] = byte;
+        } else if (c >= 0x80) {
+            out[n++] = byte;
+            n -= mark_at_end(out, n);
         }
     }
-    lua_pushlstring(L, kept.data(), kept.size());
+    lua_pushlstring(L, out, n);
     return 1;
 }
 
@@ -465,20 +493,30 @@ Host& Host::of(lua_State* L) {
     return *static_cast<Host*>(lua_callbacks(L)->userdata);
 }
 
+void Host::on_interrupt_slow(lua_State* L) {
+    const Host& host = of(L);
+    if (g_memory_refused) {
+        g_memory_refused = false;
+        if (host.memory_refused_ != nullptr && *host.memory_refused_) {
+            *host.memory_refused_ = false;
+            lua_gc(L, LUA_GCCOLLECT, 0);
+        }
+    }
+    raise_if_signaled(L);
+    if (host.deadline_ > 0 && take_limit_check() && now() >= host.deadline_) {
+        keep_limit_check();
+        raise_error(L, "timeout");
+    }
+}
+
 void Host::on_interrupt(lua_State* L, int gc) {
     if (gc >= 0) {
         return;
     }
-    const Host& host = of(L);
-    if (host.memory_refused_ != nullptr && *host.memory_refused_) {
-        *host.memory_refused_ = false;
-        lua_gc(L, LUA_GCCOLLECT, 0);
+    if (g_pending_signal == 0 && !g_memory_refused && (g_active_deadlines == 0 || g_limit_expired == 0)) [[likely]] {
+        return;
     }
-    raise_if_signaled(L);
-    if (take_limit_check() && host.deadline_ > 0 && now() >= host.deadline_) {
-        keep_limit_check();
-        raise_error(L, "timeout");
-    }
+    on_interrupt_slow(L);
 }
 
 void Host::check_deadline(lua_State* L) {
@@ -909,7 +947,10 @@ int Host::l_spawn(lua_State* L) {
 namespace {
 
 void drain_spawned(UniqueFd& result, std::string& data, bool& ended) {
-    std::array<char, kBufferSize> buffer{};
+    if (ended) {
+        return;
+    }
+    std::array<char, kBufferSize> buffer;
     while (!ended) {
         const ssize_t n = read(result.get(), buffer.data(), buffer.size());
         if (n > 0 && data.size() + static_cast<std::size_t>(n) <= kHeaderSize + kMaxResponse) {

@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <linux/openat2.h>
@@ -13,9 +14,10 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
-#include <iterator>
+#include <memory>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -145,6 +147,39 @@ bool replace_file(const std::filesystem::path& target, mode_t mode, std::string_
     return true;
 }
 
+struct DirCloser {
+    void operator()(DIR* dir) const noexcept {
+        if (dir != nullptr) {
+            closedir(dir);
+        }
+    }
+};
+
+using UniqueDir = std::unique_ptr<DIR, DirCloser>;
+
+ReadAll read_regular(int fd, std::string& data, std::size_t size_hint, std::size_t limit) {
+    if (size_hint > 0) {
+        const std::size_t initial = std::min(size_hint, limit);
+        data.resize(initial);
+        std::size_t got = 0;
+        while (got < initial) {
+            const ssize_t n = ::read(fd, data.data() + got, initial - got);
+            if (n == 0) {
+                data.resize(got);
+                return ReadAll::Done;
+            }
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return ReadAll::Failed;
+            }
+            got += static_cast<std::size_t>(n);
+        }
+    }
+    return read_all(fd, data, limit);
+}
+
 class PathGlob {
   public:
     explicit PathGlob(std::string_view glob) {
@@ -155,8 +190,8 @@ class PathGlob {
         }
     }
 
-    bool matches(const std::filesystem::path& path, std::size_t count) {
-        const auto first = std::prev(path.end(), static_cast<std::ptrdiff_t>(count));
+    bool matches(const std::vector<std::string>& ancestors, const char* leaf) {
+        const std::size_t count = ancestors.size() + 1;
         row_.assign(count + 1, 0);
         row_.back() = 1;
         for (const auto& segment : std::views::reverse(pattern_)) {
@@ -165,9 +200,9 @@ class PathGlob {
                     row_[j] |= row_[j + 1];
                 }
             } else {
-                auto part = first;
-                for (std::size_t j = 0; j < count; ++j, ++part) {
-                    row_[j] = row_[j + 1] != 0 && fnmatch(segment.c_str(), part->c_str(), 0) == 0 ? 1 : 0;
+                for (std::size_t j = 0; j < count; ++j) {
+                    const char* part = j < ancestors.size() ? ancestors[j].c_str() : leaf;
+                    row_[j] = row_[j + 1] != 0 && fnmatch(segment.c_str(), part, 0) == 0 ? 1 : 0;
                 }
             }
             row_.back() = 0;
@@ -247,7 +282,8 @@ int read_file_lua(lua_State* L, double deadline) {
     ReadAll read = ReadAll::Done;
     if (S_ISREG(st.st_mode)) {
         block(file.get());
-        read = read_all(file.get(), data, limit);
+        const std::size_t hint = st.st_size > 0 ? static_cast<std::size_t>(st.st_size) : 0;
+        read = read_regular(file.get(), data, hint, limit);
     } else {
         read = read_waiting(L, file.get(), data, until, limit);
     }
@@ -380,49 +416,110 @@ int l_walk(lua_State* L) {
     const bool by_name = !glob.contains('/');
     PathGlob pattern(glob);
 
-    std::error_code ec;
-    std::vector<std::string> paths;
-    const std::filesystem::path base(root);
-    using Options = std::filesystem::directory_options;
-    std::filesystem::recursive_directory_iterator it(base, Options::skip_permission_denied, ec);
-    const std::filesystem::recursive_directory_iterator end;
-    if (!ec && it == end) {
-        std::error_code root_error;
-        const std::filesystem::directory_iterator root_check(base, root_error);
-        if (Host::file_denied(L, root, Access::Read, root_error.value())) {
-            return fail(L, std::format("{}: {}", root, root_error.message()));
-        }
-    }
-    for (; !ec && it != end; it.increment(ec)) {
-        Host::check_deadline(L);
-        std::error_code type_ec;
-        const bool dir = it->is_directory(type_ec) && !it->is_symlink(type_ec);
-        const auto& path = it->path();
-        if (dir && path.filename() == ".git") {
-            it.disable_recursion_pending();
-            continue;
-        }
-        if (dir && static_cast<double>(it.depth() + 1) >= depth) {
-            it.disable_recursion_pending();
-        }
-        if (by_name) {
-            if (!glob.empty() && fnmatch(glob.c_str(), path.filename().c_str(), 0) != 0) {
-                continue;
+    const int root_raw = ::open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root_raw < 0) {
+        const int error = errno;
+        if (error == EACCES || error == EPERM) {
+            if (Host::file_denied(L, root, Access::Read, error)) {
+                return fail(L, std::format("{}: {}", root, error_text(error)));
             }
-        } else if (!pattern.matches(path, static_cast<std::size_t>(it.depth()) + 1)) {
+            lua_createtable(L, 0, 0);
+            return 1;
+        }
+        return fail(L, std::format("{}: {}", root, error_text(error)));
+    }
+    UniqueDir root_dir(fdopendir(root_raw));
+    if (!root_dir) {
+        const int error = errno;
+        ::close(root_raw);
+        return fail(L, std::format("{}: {}", root, error_text(error)));
+    }
+
+    struct WalkFrame {
+        UniqueDir dir;
+        int fd;
+        std::size_t rel_len;
+    };
+
+    std::vector<WalkFrame> stack;
+    stack.reserve(16);
+    stack.push_back({.dir = std::move(root_dir), .fd = root_raw, .rel_len = 0});
+    std::vector<std::string> ancestors;
+    ancestors.reserve(16);
+    std::string rel;
+    rel.reserve(256);
+    std::vector<std::string> paths;
+
+    while (!stack.empty()) {
+        WalkFrame& frame = stack.back();
+        errno = 0;
+        const dirent* entry = readdir(frame.dir.get());
+        if (entry == nullptr) {
+            const int error = errno;
+            if (error != 0) {
+                return fail(L, std::format("{}: {}", root, error_text(error)));
+            }
+            rel.resize(frame.rel_len);
+            if (!ancestors.empty()) {
+                ancestors.pop_back();
+            }
+            stack.pop_back();
             continue;
         }
-        if (paths.size() == kMaxWalk) {
-            return fail(L, std::format("{}: more than {} entries; narrow it with depth or glob", root, kMaxWalk));
+        const char* name = entry->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
         }
-        std::string relative = path.lexically_relative(base).generic_string();
-        if (dir) {
-            relative.push_back('/');
+        Host::check_deadline(L);
+
+        bool dir = false;
+        if (entry->d_type == DT_DIR) {
+            dir = true;
+        } else if (entry->d_type == DT_UNKNOWN) {
+            struct stat st{};
+            dir = fstatat(frame.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
         }
-        paths.push_back(std::move(relative));
-    }
-    if (ec) {
-        return fail(L, std::format("{}: {}", root, ec.message()));
+        if (dir && std::strcmp(name, ".git") == 0) {
+            continue;
+        }
+
+        const bool matched =
+            by_name ? (glob.empty() || fnmatch(glob.c_str(), name, 0) == 0) : pattern.matches(ancestors, name);
+        if (matched) {
+            if (paths.size() == kMaxWalk) {
+                return fail(L, std::format("{}: more than {} entries; narrow it with depth or glob", root, kMaxWalk));
+            }
+            const std::size_t name_len = std::strlen(name);
+            std::string relative;
+            relative.reserve(rel.size() + name_len + (dir ? 1 : 0));
+            relative.append(rel);
+            relative.append(name, name_len);
+            if (dir) {
+                relative.push_back('/');
+            }
+            paths.push_back(std::move(relative));
+        }
+
+        if (dir && static_cast<double>(stack.size()) < depth) {
+            const int sub_fd = openat(frame.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub_fd < 0) {
+                if (errno == EACCES || errno == EPERM || errno == ENOENT || errno == ENOTDIR || errno == ELOOP) {
+                    continue;
+                }
+                return fail(L, std::format("{}: {}", root, error_text()));
+            }
+            UniqueDir sub_dir(fdopendir(sub_fd));
+            if (!sub_dir) {
+                const int error = errno;
+                ::close(sub_fd);
+                return fail(L, std::format("{}: {}", root, error_text(error)));
+            }
+            const std::size_t prev_len = rel.size();
+            rel.append(name);
+            rel.push_back('/');
+            ancestors.emplace_back(name);
+            stack.push_back({.dir = std::move(sub_dir), .fd = sub_fd, .rel_len = prev_len});
+        }
     }
     std::sort(paths.begin(), paths.end());
     push_strings(L, paths);

@@ -84,6 +84,7 @@ class Host {
 
     static Host& of(lua_State* L);
     static void on_interrupt(lua_State* L, int gc);
+    [[gnu::noinline]] static void on_interrupt_slow(lua_State* L);
     static int protect(lua_State* L, int fn, double deadline);
     static int l_post(lua_State* L);
     static int l_sh(lua_State* L);

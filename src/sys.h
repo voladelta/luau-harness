@@ -88,7 +88,35 @@ struct FreeDeleter {
     return std::nullopt;
 }
 
+[[nodiscard]] inline bool is_clean_absolute(std::string_view text) noexcept {
+    if (text.empty() || text.front() != '/') {
+        return false;
+    }
+    if (text.size() == 1) {
+        return true;
+    }
+    if (text.back() == '/') {
+        return false;
+    }
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '/') {
+            if (i + 1 < text.size() && (text[i + 1] == '/' || text[i + 1] == '.')) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] inline bool beneath(const std::filesystem::path& path, const std::filesystem::path& dir) {
+    const std::string_view p = path.native();
+    const std::string_view d = dir.native();
+    if (is_clean_absolute(p) && is_clean_absolute(d)) {
+        if (d.size() == 1) {
+            return true;
+        }
+        return p.size() >= d.size() && p.starts_with(d) && (p.size() == d.size() || p[d.size()] == '/');
+    }
     const std::filesystem::path inside = path.lexically_relative(dir);
     return !inside.empty() && *inside.begin() != "..";
 }

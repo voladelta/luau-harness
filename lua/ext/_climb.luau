@@ -165,6 +165,9 @@ type ActiveLeg = {
 	eval_children: { [number]: boolean },
 	pending_finish: boolean,
 	last_finish_steps: number,
+	last_ipc_rev: string?,
+	last_tel_rev: string?,
+	last_ipc_poll: number,
 	stop_reason: StopReason?,
 }
 
@@ -1740,6 +1743,9 @@ function climb.bind(M: any)
 				eval_children = {},
 				pending_finish = false,
 				last_finish_steps = -1,
+				last_ipc_rev = nil,
+				last_tel_rev = nil,
+				last_ipc_poll = 0,
 				stop_reason = nil,
 			}
 			slots[slot_idx] = { phase = "running", leg = leg, failures = failures }
@@ -1834,8 +1840,13 @@ function climb.bind(M: any)
 			}
 		end
 
-		local function poll_eval_requests(leg: ActiveLeg, ipc: string)
-			for _, name in host.list(ipc) or {} do
+		local function poll_eval_requests(leg: ActiveLeg, ipc: string, entries: { string }): boolean
+			local has_finish = false
+			for _, name in entries do
+				if name == "finish-req.json" then
+					has_finish = true
+					continue
+				end
 				local req_id: string? = name:match("^req%-(.+)%.json$")
 				if not req_id or active_spawns >= MAX_ACTIVE_SPAWNS then
 					continue
@@ -1874,11 +1885,12 @@ function climb.bind(M: any)
 				leg.eval_children[eval_child] = true
 				children[eval_child] = { kind = "eval", leg = leg, req_id = req_id, stage_dir = stage_copy }
 			end
+			return has_finish
 		end
 
-		local function poll_finish_request(leg: ActiveLeg, ipc: string)
+		local function poll_finish_request(leg: ActiveLeg, ipc: string, has_finish: boolean)
 			local finish_req = ipc .. "/finish-req.json"
-			if leg.pending_finish or not host.stat(finish_req) then
+			if leg.pending_finish or not has_finish then
 				return
 			end
 			rm_f(finish_req)
@@ -1904,39 +1916,60 @@ function climb.bind(M: any)
 				local ptr = leg.work_dir .. "/.climb-ipc-ptr"
 				local raw = host.read(ptr)
 				if not raw or trim(raw) == "" then
+					if leg.stop_reason == nil and leg_budget_exceeded(leg) then
+						leg.stop_reason = if (os.clock() - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
+						host.stop(leg.worker_child)
+					end
 					return
 				end
 				leg.ipc_dir = trim(raw)
 				rm_f(ptr)
 			end
 			local ipc = leg.ipc_dir :: string
+			local now = os.clock()
+			local dir_stat = host.stat(ipc)
+			local dir_rev = if dir_stat then dir_stat.revision else nil
+			local ipc_changed = dir_rev == nil or dir_rev ~= leg.last_ipc_rev or (now - leg.last_ipc_poll) >= 0.25
 
-			local tel_raw = host.read(ipc .. "/telemetry.json")
-			local tel = if tel_raw then decode_table(tel_raw) else nil
-			if tel then
-				if type(tel.live_context_tokens) == "number" then
-					leg.live_ctx = tel.live_context_tokens
-					leg.peak_ctx = math.max(leg.peak_ctx, leg.live_ctx)
-				end
-				if type(tel.usage) == "table" then
-					leg.worker_usage = tel.usage
-				end
-				if type(tel.steps) == "table" then
-					leg.steps = tel.steps
-				end
-				if type(tel.turns) == "number" then
-					leg.turns = tel.turns
+			if ipc_changed then
+				leg.last_ipc_rev = dir_rev
+				leg.last_ipc_poll = now
+				local tel_path = ipc .. "/telemetry.json"
+				local tel_stat = host.stat(tel_path)
+				local tel_rev = if tel_stat then tel_stat.revision else nil
+				if tel_rev and tel_rev ~= leg.last_tel_rev then
+					leg.last_tel_rev = tel_rev
+					local tel_raw = host.read(tel_path)
+					local tel = if tel_raw then decode_table(tel_raw) else nil
+					if tel then
+						if type(tel.live_context_tokens) == "number" then
+							leg.live_ctx = tel.live_context_tokens
+							leg.peak_ctx = math.max(leg.peak_ctx, leg.live_ctx)
+						end
+						if type(tel.usage) == "table" then
+							leg.worker_usage = tel.usage
+						end
+						if type(tel.steps) == "table" then
+							leg.steps = tel.steps
+						end
+						if type(tel.turns) == "number" then
+							leg.turns = tel.turns
+						end
+					end
 				end
 			end
 
 			if leg.stop_reason == nil and leg_budget_exceeded(leg) then
-				leg.stop_reason = if (os.clock() - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
+				leg.stop_reason = if (now - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
 				host.stop(leg.worker_child)
 				return
 			end
 
-			poll_eval_requests(leg, ipc)
-			poll_finish_request(leg, ipc)
+			if ipc_changed then
+				local entries = host.list(ipc) or {}
+				local has_finish = poll_eval_requests(leg, ipc, entries)
+				poll_finish_request(leg, ipc, has_finish)
+			end
 
 			if referee_enabled and leg.stop_reason == nil and leg.referee_inflight == nil and not leg.pending_finish
 				and #leg.steps >= min_calls_referee then

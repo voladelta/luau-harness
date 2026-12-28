@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <sys/types.h>
 
+#include <csignal>
 #include <span>
 #include <string>
 #include <string_view>
@@ -24,6 +25,13 @@ namespace hx {
 inline constexpr double kReapSeconds = 1.0;
 inline constexpr double kLongest = 1e9;
 inline constexpr double kDeadlineSlack = 2.0;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
+inline volatile std::sig_atomic_t g_pending_signal = 0;
+inline volatile std::sig_atomic_t g_limit_expired = 1;
+inline int g_active_deadlines = 0;
+inline bool g_memory_refused = false;
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 int fail(lua_State* L, std::string_view message);
 int fail_errno(lua_State* L, std::string_view path);

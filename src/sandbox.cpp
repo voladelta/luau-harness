@@ -1,5 +1,6 @@
 #include "sandbox.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -20,6 +21,7 @@
 #include <deque>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -27,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -364,31 +367,131 @@ bool within(const fs::path& path, const std::vector<fs::path>& roots) {
     return std::ranges::any_of(roots, [&](const fs::path& root) { return beneath(path, root); });
 }
 
+enum class LinkKind : std::uint8_t { Plain, Symlink, Error };
+
+struct LinkEntry {
+    LinkKind kind = LinkKind::Plain;
+    fs::path target;
+};
+
+using LinkCache = std::unordered_map<std::string, LinkEntry>;
+
+LinkEntry probe_link(const fs::path& path) {
+    std::array<char, 256> small{};
+    ssize_t n = readlink(path.c_str(), small.data(), small.size());
+    if (n < 0) {
+        if (errno == EINVAL || errno == ENOENT || errno == ENOTDIR) {
+            return {};
+        }
+        std::error_code ec;
+        return fs::is_symlink(path, ec) ? LinkEntry{.kind = LinkKind::Error, .target = {}} : LinkEntry{};
+    }
+    if (static_cast<std::size_t>(n) < small.size()) {
+        return {.kind = LinkKind::Symlink,
+                .target = fs::path(std::string_view(small.data(), static_cast<std::size_t>(n)))};
+    }
+    std::string large(1024, '\0');
+    for (;;) {
+        n = readlink(path.c_str(), large.data(), large.size());
+        if (n < 0) {
+            return {.kind = LinkKind::Error, .target = {}};
+        }
+        if (static_cast<std::size_t>(n) < large.size()) {
+            large.resize(static_cast<std::size_t>(n));
+            return {.kind = LinkKind::Symlink, .target = fs::path(std::move(large))};
+        }
+        large.resize(large.size() * 2);
+    }
+}
+
+struct DirCloser {
+    void operator()(DIR* dir) const noexcept { closedir(dir); }
+};
+
+std::optional<fs::path> resolve_trusted_from(fs::path resolved, const fs::path& tail,
+                                             const std::vector<fs::path>& writable, LinkCache* cache = nullptr) {
+    constexpr int kMaxLinks = 40;
+    std::deque<fs::path> pending(std::from_range, tail);
+    int links = 0;
+    while (!pending.empty()) {
+        const fs::path part = std::move(pending.front());
+        pending.pop_front();
+        if (part.empty() || part == "/" || part == ".") {
+            continue;
+        }
+        if (part == "..") {
+            std::error_code ec;
+            if (within(resolved, writable) || !fs::is_directory(resolved, ec)) {
+                return std::nullopt;
+            }
+            resolved = resolved.parent_path();
+            continue;
+        }
+        fs::path next = resolved / part;
+        LinkEntry entry;
+        if (cache != nullptr) {
+            const auto [it, inserted] = cache->try_emplace(next.native());
+            if (inserted) {
+                it->second = probe_link(next);
+            }
+            entry = it->second;
+        } else {
+            entry = probe_link(next);
+        }
+        if (entry.kind == LinkKind::Plain) {
+            resolved = std::move(next);
+            continue;
+        }
+        if (entry.kind == LinkKind::Error || within(resolved, writable) || ++links > kMaxLinks) {
+            return std::nullopt;
+        }
+        if (entry.target.is_absolute()) {
+            resolved = "/";
+        }
+        pending.prepend_range(entry.target);
+    }
+    return resolved;
+}
+
 void add_path_rules(std::vector<Rule>& rules, const std::vector<fs::path>& writable) {
     std::vector<fs::path> readable = writable;
+    readable.reserve(writable.size() + rules.size());
     for (const Rule& rule : rules) {
         std::error_code ec;
         if (fs::path whole = fs::canonical(rule.path, ec); !ec) {
             readable.push_back(std::move(whole));
         }
     }
+    std::error_code home_ec;
+    const fs::path home_dir = fs::canonical(env_or("HOME", ""), home_ec);
+    const bool has_home = !home_ec && !home_dir.empty();
+    const auto dir_holds_home = [&](const fs::path& dir) { return has_home && beneath(home_dir, dir); };
+
+    LinkCache link_cache;
+    link_cache.reserve(512);
     std::set<fs::path> opened;
+    std::set<fs::path> checked_dirs;
     const auto trusted_dir = [&](const fs::path& dir) -> std::optional<fs::path> {
-        std::optional<fs::path> whole = resolve_trusted(dir, writable);
+        std::optional<fs::path> whole = resolve_trusted_from("/", dir, writable, &link_cache);
         std::error_code ec;
-        if (!whole || !fs::is_directory(*whole, ec) || *whole == "/" || holds_home(*whole)) {
+        if (!whole || !fs::is_directory(*whole, ec) || *whole == "/" || dir_holds_home(*whole)) {
             return std::nullopt;
         }
         return whole;
     };
     const auto open_dir = [&](const fs::path& dir) {
+        if (!checked_dirs.insert(dir).second) {
+            return;
+        }
         if (const std::optional<fs::path> whole = trusted_dir(dir); whole && !within(*whole, readable)) {
             opened.insert(*whole);
         }
     };
     std::set<fs::path> listed;
-    for (const auto part : std::views::split(env_or("PATH", ""), ':')) {
-        if (const std::string_view entry(part); entry.starts_with('/')) {
+    std::set<std::string_view> seen_entries;
+    const std::string path_env = env_or("PATH", "");
+    for (const auto part : std::views::split(path_env, ':')) {
+        if (const std::string_view entry(part); entry.starts_with('/') && seen_entries.insert(entry).second) {
             if (const std::optional<fs::path> whole = trusted_dir(entry); whole && !within(*whole, writable)) {
                 listed.insert(*whole);
                 if (!within(*whole, readable)) {
@@ -397,18 +500,41 @@ void add_path_rules(std::vector<Rule>& rules, const std::vector<fs::path>& writa
             }
         }
     }
+    std::set<fs::path> checked_homes;
     for (const fs::path& dir : listed) {
-        std::error_code ec;
-        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-            std::error_code link_ec;
-            if (!it->is_symlink(link_ec)) {
+        const std::unique_ptr<DIR, DirCloser> handle(opendir(dir.c_str()));
+        if (!handle) {
+            continue;
+        }
+        for (const dirent* item = readdir(handle.get()); item != nullptr; item = readdir(handle.get())) {
+            const std::string_view name(item->d_name);
+            if (name == "." || name == "..") {
                 continue;
             }
-            const std::optional<fs::path> target = resolve_trusted(it->path(), writable);
-            if (!target || !fs::exists(*target, link_ec)) {
+            if (item->d_type != DT_LNK && item->d_type != DT_UNKNOWN) {
+                continue;
+            }
+            const fs::path entry_path = dir / name;
+            const auto [it, inserted] = link_cache.try_emplace(entry_path.native());
+            if (inserted) {
+                it->second = probe_link(entry_path);
+            }
+            if (it->second.kind != LinkKind::Symlink) {
+                continue;
+            }
+            const std::optional<fs::path> target = resolve_trusted_from(dir, name, writable, &link_cache);
+            if (!target) {
                 continue;
             }
             const fs::path home = target->parent_path();
+            if (checked_homes.contains(home)) {
+                continue;
+            }
+            std::error_code link_ec;
+            if (!fs::exists(*target, link_ec)) {
+                continue;
+            }
+            checked_homes.insert(home);
             open_dir(home);
             if (home.filename() == "bin") {
                 for (const char* sibling : {"lib", "lib64", "libexec"}) {
@@ -454,40 +580,7 @@ bool holds_home(const fs::path& project) {
 }
 
 std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<fs::path>& writable) {
-    constexpr int kMaxLinks = 40;
-    std::deque<fs::path> pending(std::from_range, path);
-    fs::path resolved = "/";
-    int links = 0;
-    while (!pending.empty()) {
-        const fs::path part = std::move(pending.front());
-        pending.pop_front();
-        if (part.empty() || part == "/" || part == ".") {
-            continue;
-        }
-        if (part == "..") {
-            std::error_code ec;
-            if (within(resolved, writable) || !fs::is_directory(resolved, ec)) {
-                return std::nullopt;
-            }
-            resolved = resolved.parent_path();
-            continue;
-        }
-        fs::path next = resolved / part;
-        std::error_code ec;
-        if (!fs::is_symlink(next, ec)) {
-            resolved = std::move(next);
-            continue;
-        }
-        const fs::path target = fs::read_symlink(next, ec);
-        if (ec || within(resolved, writable) || ++links > kMaxLinks) {
-            return std::nullopt;
-        }
-        if (target.is_absolute()) {
-            resolved = "/";
-        }
-        pending.prepend_range(target);
-    }
-    return resolved;
+    return resolve_trusted_from("/", path, writable);
 }
 
 std::vector<fs::path> writable_roots(const fs::path& project, const std::vector<std::string>& write_paths) {
@@ -533,6 +626,9 @@ void WallPolicy::check() const {
 }
 
 std::vector<Rule> WallPolicy::system_rules() const {
+    if (cached_system_rules_) {
+        return *cached_system_rules_;
+    }
     std::vector<Rule> rules;
     for (const char* path : {
              "/usr",
@@ -594,6 +690,7 @@ std::vector<Rule> WallPolicy::system_rules() const {
         }
     }
     add_path_rules(settled, writable);
+    cached_system_rules_ = settled;
     return settled;
 }
 

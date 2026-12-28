@@ -232,8 +232,11 @@ local private_host_keys = { file_permission = true, permission_resume = true }
 local function read_only(name: string, real: { [any]: any }, own: { [string]: any }?): any
 	local view = {}
 	is_view[view] = true
-	setmetatable(view, table.freeze({
-		__index = function(_, key: any): any
+	local index_handler: any
+	if name ~= "host" and own == nil then
+		index_handler = real
+	else
+		index_handler = function(_, key: any): any
 			if name == "host" and private_host_keys[key] then
 				return nil
 			end
@@ -242,7 +245,10 @@ local function read_only(name: string, real: { [any]: any }, own: { [string]: an
 				return mine
 			end
 			return real[key]
-		end,
+		end
+	end
+	setmetatable(view, table.freeze({
+		__index = index_handler,
 		__newindex = function(_, key: any)
 			error(("%s is read-only: %s.%s cannot be assigned"):format(name, name, tostring(key)), 2)
 		end,
@@ -408,6 +414,13 @@ local function offered(fn: Function): boolean
 	return not (fn.lead and live.agent)
 end
 
+local function view_pairs(value: any): ...any
+	if is_view[value] then
+		return getmetatable(value).__iter(value)
+	end
+	return pairs(value)
+end
+
 local function make_lookup(trace: boolean): (any, string) -> any
 	local function resolve(env: any, name: string): any
 		if name == "wait" and not live.agent then
@@ -425,12 +438,7 @@ local function make_lookup(trace: boolean): (any, string) -> any
 		if name == "print" then
 			return capture_print
 		elseif name == "pairs" then
-			return function(value: any): ...any
-				if is_view[value] then
-					return getmetatable(value).__iter(value)
-				end
-				return pairs(value)
-			end
+			return view_pairs
 		elseif name == "_G" then
 			return env
 		elseif name == "getfenv" or name == "setfenv" then
@@ -2182,8 +2190,8 @@ local function ask(system: string, talk: Conversation, effort: string?): Reply
 		error("this conversation cannot be sent: " .. problem, 0)
 	end
 	local specs = tool_specs()
-	local payload_bytes = context.payload_bytes(system, specs, talk.steps)
-	context.record_prefix(talk.prefix, system, specs, talk.steps)
+	local _, prefix_total = context.record_prefix(talk.prefix, system, specs, talk.steps)
+	local payload_bytes = prefix_total - 1
 	local reply = M.request(system, talk.steps, talk.model, effort, talk.prompt_cache_key)
 	if reply.usage then
 		context.observe_usage(talk.budget, reply.usage.initial_input_tokens, payload_bytes)

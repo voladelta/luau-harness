@@ -3,6 +3,10 @@
 
 local M = {}
 
+local val_type, to_number, to_string = type, tonumber, tostring
+local tbl_create, tbl_sort, tbl_concat, tbl_insert = table.create, table.sort, table.concat, table.insert
+local str_find, math_huge, json_null = string.find, math.huge, json.null
+
 local check = ext("_check")
 
 local function make_extractor(fname: string, key: any, optional: boolean?): (any, number) -> any
@@ -26,7 +30,7 @@ local function make_extractor(fname: string, key: any, optional: boolean?): (any
 end
 
 local function is_missing(value: any): boolean
-	return value == nil or value == json.null or value ~= value
+	return value == nil or value == json_null or value ~= value
 end
 
 local function is_record(value: any): boolean
@@ -173,11 +177,13 @@ function M.filter(rows: { any }, pred: any): { any }
 		error(("data.filter: argument 2 (pred) must be a function or table, not %s"):format(ptype), 0)
 	end
 	local out: { any } = {}
+	local out_count = 0
 	if ptype == "function" then
 		for i = 1, #rows do
 			local row = rows[i]
 			if pred(row, i) then
-				table.insert(out, row)
+				out_count += 1
+				out[out_count] = row
 			end
 		end
 	else
@@ -192,7 +198,8 @@ function M.filter(rows: { any }, pred: any): { any }
 					end
 				end
 				if ok then
-					table.insert(out, row)
+					out_count += 1
+					out[out_count] = row
 				end
 			end
 		end
@@ -206,20 +213,21 @@ function M.map(rows: { any }, fn: any): { any }
 	if ftype ~= "function" and ftype ~= "string" and ftype ~= "number" and ftype ~= "table" then
 		error(("data.map: argument 2 (fn) must be a function, string, number or table, not %s"):format(ftype), 0)
 	end
-	local out: { any } = {}
+	local row_count = #rows
+	local out: { any } = table.create(row_count)
 	if ftype == "function" then
-		for i = 1, #rows do
+		for i = 1, row_count do
 			local v = fn(rows[i], i)
 			out[i] = if v == nil then json.null else v
 		end
 	elseif ftype == "string" or ftype == "number" then
-		for i = 1, #rows do
+		for i = 1, row_count do
 			local row = rows[i]
 			local v = if type(row) == "table" then row[fn] else nil
 			out[i] = if v == nil then json.null else v
 		end
 	else
-		for i = 1, #rows do
+		for i = 1, row_count do
 			local row = rows[i]
 			local projected: { [any]: any } = {}
 			if type(row) == "table" then
@@ -249,16 +257,35 @@ function M.group_by(rows: { any }, key: any): { [any]: { any } }
 	check("data.group_by", rows, 1, "rows", "table")
 	local extract = make_extractor("group_by", key, false)
 	local groups: { [any]: { any } } = {}
-	for i = 1, #rows do
-		local row = rows[i]
-		local k = extract(row, i)
-		if not is_missing(k) then
-			local bucket = groups[k]
-			if not bucket then
-				bucket = {}
-				groups[k] = bucket
+	local row_count = #rows
+	local key_type = val_type(key)
+	if key_type == "string" or key_type == "number" or key_type == "boolean" then
+		for i = 1, row_count do
+			local row = rows[i]
+			local k = if val_type(row) == "table" then row[key] else nil
+			if k ~= nil and k ~= json_null and k == k then
+				local bucket = groups[k]
+				if not bucket then
+					bucket = { row }
+					groups[k] = bucket
+				else
+					bucket[#bucket + 1] = row
+				end
 			end
-			table.insert(bucket, row)
+		end
+	else
+		for i = 1, row_count do
+			local row = rows[i]
+			local k = extract(row, i)
+			if k ~= nil and k ~= json_null and k == k then
+				local bucket = groups[k]
+				if not bucket then
+					bucket = { row }
+					groups[k] = bucket
+				else
+					bucket[#bucket + 1] = row
+				end
+			end
 		end
 	end
 	return setmetatable(groups, map_mt)
@@ -270,7 +297,7 @@ function M.count_by(rows: { any }, key: any?): { [any]: number }
 	local counts: { [any]: number } = {}
 	for i = 1, #rows do
 		local k = extract(rows[i], i)
-		if not is_missing(k) then
+		if k ~= nil and k ~= json_null and k == k then
 			counts[k] = (counts[k] or 0) + 1
 		end
 	end
@@ -278,7 +305,7 @@ function M.count_by(rows: { any }, key: any?): { [any]: number }
 end
 
 local function less_than(a: any, b: any): boolean
-	local ta, tb = type(a), type(b)
+	local ta, tb = val_type(a), val_type(b)
 	if ta == tb then
 		if ta == "number" or ta == "string" then
 			return a < b
@@ -286,7 +313,7 @@ local function less_than(a: any, b: any): boolean
 		if ta == "boolean" then
 			return not a and b
 		end
-		return tostring(a) < tostring(b)
+		return to_string(a) < to_string(b)
 	end
 	return ta < tb
 end
@@ -296,30 +323,74 @@ function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
 	check("data.sort_by", desc, 3, "desc", "boolean", true)
 	local extract = make_extractor("sort_by", key, true)
 	local reverse = desc == true
+	local row_count = #rows
 	type Entry = { row: any, key: any, index: number }
-	local decorated: { Entry } = {}
-	for i = 1, #rows do
-		local row = rows[i]
-		local k = extract(row, i)
-		decorated[i] = { row = row, key = if is_missing(k) then nil else k, index = i }
+	local decorated: { Entry } = tbl_create(row_count)
+	local key_type = val_type(key)
+	if key_type == "string" or key_type == "number" or key_type == "boolean" then
+		for i = 1, row_count do
+			local row = rows[i]
+			local k = if val_type(row) == "table" then row[key] else nil
+			if k == json_null or k ~= k then
+				k = nil
+			end
+			decorated[i] = { row = row, key = k, index = i }
+		end
+	elseif key == nil then
+		for i = 1, row_count do
+			local row = rows[i]
+			local k = if row == json_null or row ~= row then nil else row
+			decorated[i] = { row = row, key = k, index = i }
+		end
+	else
+		for i = 1, row_count do
+			local row = rows[i]
+			local k = extract(row, i)
+			if k == json_null or k ~= k then
+				k = nil
+			end
+			decorated[i] = { row = row, key = k, index = i }
+		end
 	end
-	table.sort(decorated, function(a: Entry, b: Entry)
-		if a.key == b.key then
-			return a.index < b.index
-		end
-		if a.key == nil then
-			return false
-		end
-		if b.key == nil then
-			return true
-		end
-		if reverse then
-			return less_than(b.key, a.key)
-		end
-		return less_than(a.key, b.key)
-	end)
-	local out: { any } = {}
-	for i = 1, #decorated do
+	if reverse then
+		tbl_sort(decorated, function(a: Entry, b: Entry)
+			local ak, bk = a.key, b.key
+			if ak == bk then
+				return a.index < b.index
+			end
+			if ak == nil then
+				return false
+			end
+			if bk == nil then
+				return true
+			end
+			local ta, tb = val_type(ak), val_type(bk)
+			if ta == tb and (ta == "number" or ta == "string") then
+				return bk < ak
+			end
+			return less_than(bk, ak)
+		end)
+	else
+		tbl_sort(decorated, function(a: Entry, b: Entry)
+			local ak, bk = a.key, b.key
+			if ak == bk then
+				return a.index < b.index
+			end
+			if ak == nil then
+				return false
+			end
+			if bk == nil then
+				return true
+			end
+			local ta, tb = val_type(ak), val_type(bk)
+			if ta == tb and (ta == "number" or ta == "string") then
+				return ak < bk
+			end
+			return less_than(ak, bk)
+		end)
+	end
+	local out: { any } = tbl_create(row_count)
+	for i = 1, row_count do
 		out[i] = decorated[i].row
 	end
 	return out
@@ -331,17 +402,20 @@ function M.unique(rows: { any }, key: any?): { any }
 	local seen: { [any]: boolean } = {}
 	local seen_nil = false
 	local out: { any } = {}
+	local out_count = 0
 	for i = 1, #rows do
 		local row = rows[i]
 		local k = extract(row, i)
 		if is_missing(k) then
 			if not seen_nil then
 				seen_nil = true
-				table.insert(out, row)
+				out_count += 1
+				out[out_count] = row
 			end
 		elseif not seen[k] then
 			seen[k] = true
-			table.insert(out, row)
+			out_count += 1
+			out[out_count] = row
 		end
 	end
 	return out

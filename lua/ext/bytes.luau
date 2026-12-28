@@ -4,7 +4,8 @@
 local M = {}
 
 local band, bnot, bor, bxor = bit32.band, bit32.bnot, bit32.bor, bit32.bxor
-local lshift, rshift, lrotate, rrotate = bit32.lshift, bit32.rshift, bit32.lrotate, bit32.rrotate
+local lshift, rshift, lrotate, rrotate, byteswap = bit32.lshift, bit32.rshift, bit32.lrotate, bit32.rrotate, bit32.byteswap
+local readu8, writeu8, writeu16, readu32, writeu32 = buffer.readu8, buffer.writeu8, buffer.writeu16, buffer.readu32, buffer.writeu32
 
 local check = ext("_check")
 
@@ -21,6 +22,10 @@ for i = 0, 15 do
 		hex_decode[byte - 32] = i
 	end
 end
+local hex_pair_u16: { [number]: number } = table.create(256, 0)
+for b = 0, 255 do
+	hex_pair_u16[b] = hex_encode[rshift(b, 4)] + hex_encode[band(b, 15)] * 256
+end
 
 function M.hex(data: string): string
 	check("bytes.hex", data, 1, "data")
@@ -28,12 +33,11 @@ function M.hex(data: string): string
 	if len == 0 then
 		return ""
 	end
+	local src = buffer.fromstring(data)
 	local out = buffer.create(len * 2)
 	local o = 0
-	for i = 1, len do
-		local b = string.byte(data, i)
-		buffer.writeu8(out, o, hex_encode[rshift(b, 4)])
-		buffer.writeu8(out, o + 1, hex_encode[band(b, 15)])
+	for i = 0, len - 1 do
+		writeu16(out, o, hex_pair_u16[readu8(src, i)])
 		o += 2
 	end
 	return buffer.tostring(out)
@@ -49,15 +53,16 @@ function M.unhex(text: string): string
 	if len == 0 then
 		return ""
 	end
+	local src = buffer.fromstring(digits)
 	local out = buffer.create(len // 2)
 	local o = 0
-	for i = 1, len, 2 do
-		local hi = hex_decode[string.byte(digits, i)]
-		local lo = hex_decode[string.byte(digits, i + 1)]
+	for i = 0, len - 1, 2 do
+		local hi = hex_decode[readu8(src, i)]
+		local lo = hex_decode[readu8(src, i + 1)]
 		if not hi or not lo then
 			error("bytes.unhex: the text is not an even number of hex digits", 0)
 		end
-		buffer.writeu8(out, o, hi * 16 + lo)
+		writeu8(out, o, hi * 16 + lo)
 		o += 1
 	end
 	return buffer.tostring(out)
@@ -78,18 +83,31 @@ function M.base64(data: string): string
 	if len == 0 then
 		return ""
 	end
+	local src = buffer.fromstring(data)
 	local out = buffer.create(((len + 2) // 3) * 4)
+	local full = (len // 3) * 3
 	local o = 0
-	for i = 1, len, 3 do
-		local a = string.byte(data, i)
-		local b = string.byte(data, i + 1) or 0
-		local c = string.byte(data, i + 2) or 0
-		local n = a * 65536 + b * 256 + c
-		buffer.writeu8(out, o, encode64[rshift(n, 18)])
-		buffer.writeu8(out, o + 1, encode64[band(rshift(n, 12), 63)])
-		buffer.writeu8(out, o + 2, if i + 1 <= len then encode64[band(rshift(n, 6), 63)] else 61)
-		buffer.writeu8(out, o + 3, if i + 2 <= len then encode64[band(n, 63)] else 61)
+	for i = 0, full - 1, 3 do
+		local n = readu8(src, i) * 65536 + readu8(src, i + 1) * 256 + readu8(src, i + 2)
+		writeu8(out, o, encode64[rshift(n, 18)])
+		writeu8(out, o + 1, encode64[band(rshift(n, 12), 63)])
+		writeu8(out, o + 2, encode64[band(rshift(n, 6), 63)])
+		writeu8(out, o + 3, encode64[band(n, 63)])
 		o += 4
+	end
+	local remain = len - full
+	if remain == 1 then
+		local n = readu8(src, full) * 65536
+		writeu8(out, o, encode64[rshift(n, 18)])
+		writeu8(out, o + 1, encode64[band(rshift(n, 12), 63)])
+		writeu8(out, o + 2, 61)
+		writeu8(out, o + 3, 61)
+	elseif remain == 2 then
+		local n = readu8(src, full) * 65536 + readu8(src, full + 1) * 256
+		writeu8(out, o, encode64[rshift(n, 18)])
+		writeu8(out, o + 1, encode64[band(rshift(n, 12), 63)])
+		writeu8(out, o + 2, encode64[band(rshift(n, 6), 63)])
+		writeu8(out, o + 3, 61)
 	end
 	return buffer.tostring(out)
 end
@@ -104,31 +122,47 @@ function M.unbase64(text: string): string
 	if len == 0 then
 		return ""
 	end
+	local src = buffer.fromstring(symbols)
 	local out = buffer.create((len * 3) // 4)
+	local full = (len // 4) * 4
 	local o = 0
-	for i = 1, len, 4 do
-		local remain = math.min(4, len - i + 1)
+	for i = 0, full - 1, 4 do
+		local b0, b1, b2, b3 = readu8(src, i), readu8(src, i + 1), readu8(src, i + 2), readu8(src, i + 3)
+		local d0, d1, d2, d3 = decode64[b0], decode64[b1], decode64[b2], decode64[b3]
+		if not d0 then
+			error(("bytes.unbase64: %q at %d is not base64"):format(string.char(b0), i + 1), 0)
+		elseif not d1 then
+			error(("bytes.unbase64: %q at %d is not base64"):format(string.char(b1), i + 2), 0)
+		elseif not d2 then
+			error(("bytes.unbase64: %q at %d is not base64"):format(string.char(b2), i + 3), 0)
+		elseif not d3 then
+			error(("bytes.unbase64: %q at %d is not base64"):format(string.char(b3), i + 4), 0)
+		end
+		local n = d0 * 262144 + d1 * 4096 + d2 * 64 + d3
+		writeu8(out, o, rshift(n, 16))
+		writeu8(out, o + 1, band(rshift(n, 8), 255))
+		writeu8(out, o + 2, band(n, 255))
+		o += 3
+	end
+	local remain = len - full
+	if remain > 0 then
 		local n = 0
 		for j = 0, 3 do
 			local value = 0
 			if j < remain then
-				local b = string.byte(symbols, i + j)
+				local b = readu8(src, full + j)
 				local decoded = decode64[b]
 				if not decoded then
-					error(("bytes.unbase64: %q at %d is not base64"):format(string.char(b), i + j), 0)
+					error(("bytes.unbase64: %q at %d is not base64"):format(string.char(b), full + j + 1), 0)
 				end
 				value = decoded
 			end
 			n = n * 64 + value
 		end
-		buffer.writeu8(out, o, rshift(n, 16))
-		if remain >= 3 then
-			buffer.writeu8(out, o + 1, band(rshift(n, 8), 255))
+		writeu8(out, o, rshift(n, 16))
+		if remain == 3 then
+			writeu8(out, o + 1, band(rshift(n, 8), 255))
 		end
-		if remain == 4 then
-			buffer.writeu8(out, o + 2, band(n, 255))
-		end
-		o += remain - 1
 	end
 	return buffer.tostring(out)
 end
@@ -156,56 +190,78 @@ local K512 = {
 	0x4cc5d4be, 0xcb3e42b6, 0x597f299c, 0xfc657e2a, 0x5fcb6fab, 0x3ad6faec, 0x6c44198c, 0x4a475817,
 }
 
-local function pad64(data: string, fmt: string): string
-	return data .. "\128" .. string.rep("\0", (55 - #data) % 64) .. string.pack(fmt .. "I8", #data * 8)
+local K256 = table.create(64, 0)
+for i = 1, 64 do
+	K256[i] = K512[2 * i - 1]
 end
 
-local function load_words(buf: string, offset: number, fmt: string, count: number, out: { number })
+local function pad64(data: string, fmt: string): buffer
+	local padded = data .. "\128" .. string.rep("\0", (55 - #data) % 64) .. string.pack(fmt .. "I8", #data * 8)
+	return buffer.fromstring(padded)
+end
+
+local function read_be_words(buf: buffer, offset: number, count: number, out: { number })
 	for i = 1, count do
-		out[i] = string.unpack(fmt .. "I4", buf, offset + (i - 1) * 4) :: number
+		out[i] = byteswap(readu32(buf, offset + (i - 1) * 4))
 	end
 end
 
-local function pack_words(words: { number }, fmt: string): string
-	return string.pack(fmt .. string.rep("I4", #words), table.unpack(words))
+local function read_le_words(buf: buffer, offset: number, count: number, out: { number })
+	for i = 1, count do
+		out[i] = readu32(buf, offset + (i - 1) * 4)
+	end
+end
+
+local function pack_words(words: { number }, big_endian: boolean): string
+	local count = #words
+	local out = buffer.create(count * 4)
+	for i = 1, count do
+		local word = words[i]
+		writeu32(out, (i - 1) * 4, if big_endian then byteswap(word) else word)
+	end
+	return buffer.tostring(out)
 end
 
 function M.sha256(data: string): string
 	check("bytes.sha256", data, 1, "data")
-	local padded = pad64(data, ">")
-	local h = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 }
+	local buf = pad64(data, ">")
+	local total = buffer.len(buf)
+	local h1, h2, h3, h4 = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
+	local h5, h6, h7, h8 = 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
 	local w = table.create(64, 0)
-	for block = 1, #padded, 64 do
-		load_words(padded, block, ">", 16, w)
+	for block = 0, total - 1, 64 do
+		read_be_words(buf, block, 16, w)
 		for i = 17, 64 do
-			local s0 = bxor(rrotate(w[i - 15], 7), rrotate(w[i - 15], 18), rshift(w[i - 15], 3))
-			local s1 = bxor(rrotate(w[i - 2], 17), rrotate(w[i - 2], 19), rshift(w[i - 2], 10))
-			w[i] = (w[i - 16] + s0 + w[i - 7] + s1) % TWO32
+			local w15 = w[i - 15]
+			local w2 = w[i - 2]
+			local s0 = bxor(rrotate(w15, 7), rrotate(w15, 18), rshift(w15, 3))
+			local s1 = bxor(rrotate(w2, 17), rrotate(w2, 19), rshift(w2, 10))
+			w[i] = band(w[i - 16] + s0 + w[i - 7] + s1, 0xFFFFFFFF)
 		end
-		local a, b, c, d, e, f, g, hh = h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]
+		local a, b, c, d, e, f, g, hh = h1, h2, h3, h4, h5, h6, h7, h8
 		for i = 1, 64 do
 			local s1 = bxor(rrotate(e, 6), rrotate(e, 11), rrotate(e, 25))
 			local choice = bxor(band(e, f), band(bnot(e), g))
-			local t1 = hh + s1 + choice + K512[2 * i - 1] + w[i]
+			local t1 = hh + s1 + choice + K256[i] + w[i]
 			local s0 = bxor(rrotate(a, 2), rrotate(a, 13), rrotate(a, 22))
 			local majority = bxor(band(a, b), band(a, c), band(b, c))
-			hh, g, f, e, d, c, b, a = g, f, e, (d + t1) % TWO32, c, b, a, (t1 + s0 + majority) % TWO32
+			hh, g, f, e, d, c, b, a = g, f, e, band(d + t1, 0xFFFFFFFF), c, b, a, band(t1 + s0 + majority, 0xFFFFFFFF)
 		end
-		h[1] = (h[1] + a) % TWO32
-		h[2] = (h[2] + b) % TWO32
-		h[3] = (h[3] + c) % TWO32
-		h[4] = (h[4] + d) % TWO32
-		h[5] = (h[5] + e) % TWO32
-		h[6] = (h[6] + f) % TWO32
-		h[7] = (h[7] + g) % TWO32
-		h[8] = (h[8] + hh) % TWO32
+		h1 = band(h1 + a, 0xFFFFFFFF)
+		h2 = band(h2 + b, 0xFFFFFFFF)
+		h3 = band(h3 + c, 0xFFFFFFFF)
+		h4 = band(h4 + d, 0xFFFFFFFF)
+		h5 = band(h5 + e, 0xFFFFFFFF)
+		h6 = band(h6 + f, 0xFFFFFFFF)
+		h7 = band(h7 + g, 0xFFFFFFFF)
+		h8 = band(h8 + hh, 0xFFFFFFFF)
 	end
-	return pack_words(h, ">")
+	return pack_words({ h1, h2, h3, h4, h5, h6, h7, h8 }, true)
 end
 
 local function add64_2(ah: number, al: number, bh: number, bl: number): (number, number)
 	local lo = al + bl
-	return (ah + bh + lo // TWO32) % TWO32, lo % TWO32
+	return band(ah + bh + lo // TWO32, 0xFFFFFFFF), band(lo, 0xFFFFFFFF)
 end
 
 local function add64_4(
@@ -213,7 +269,7 @@ local function add64_4(
 	ch: number, cl: number, dh: number, dl: number
 ): (number, number)
 	local lo = al + bl + cl + dl
-	return (ah + bh + ch + dh + lo // TWO32) % TWO32, lo % TWO32
+	return band(ah + bh + ch + dh + lo // TWO32, 0xFFFFFFFF), band(lo, 0xFFFFFFFF)
 end
 
 local function add64_5(
@@ -222,7 +278,7 @@ local function add64_5(
 	eh: number, el: number
 ): (number, number)
 	local lo = al + bl + cl + dl + el
-	return (ah + bh + ch + dh + eh + lo // TWO32) % TWO32, lo % TWO32
+	return band(ah + bh + ch + dh + eh + lo // TWO32, 0xFFFFFFFF), band(lo, 0xFFFFFFFF)
 end
 
 local function rotr64(hi: number, lo: number, n: number): (number, number)
@@ -249,61 +305,76 @@ end
 
 function M.sha512(data: string): string
 	check("bytes.sha512", data, 1, "data")
-	local padded = data
-		.. "\128"
-		.. string.rep("\0", (111 - #data) % 128)
-		.. string.pack(">I8I8", 0, #data * 8)
+	local buf = buffer.fromstring(
+		data
+			.. "\128"
+			.. string.rep("\0", (111 - #data) % 128)
+			.. string.pack(">I8I8", 0, #data * 8)
+	)
+	local total = buffer.len(buf)
 	local h = {
 		0x6a09e667, 0xf3bcc908, 0xbb67ae85, 0x84caa73b, 0x3c6ef372, 0xfe94f82b, 0xa54ff53a, 0x5f1d36f1,
 		0x510e527f, 0xade682d1, 0x9b05688c, 0x2b3e6c1f, 0x1f83d9ab, 0xfb41bd6b, 0x5be0cd19, 0x137e2179,
 	}
 	local w = table.create(160, 0)
-	for block = 1, #padded, 128 do
-		load_words(padded, block, ">", 32, w)
+	for block = 0, total - 1, 128 do
+		read_be_words(buf, block, 32, w)
 		for t = 17, 80 do
-			local s0h, s0l = sigma64(w[2 * t - 31], w[2 * t - 30], 1, 8, 7, true)
-			local s1h, s1l = sigma64(w[2 * t - 5], w[2 * t - 4], 19, 61, 6, true)
-			w[2 * t - 1], w[2 * t] = add64_4(
-				w[2 * t - 33], w[2 * t - 32], s0h, s0l,
-				w[2 * t - 15], w[2 * t - 14], s1h, s1l
+			local idx = 2 * t
+			local s0h, s0l = sigma64(w[idx - 31], w[idx - 30], 1, 8, 7, true)
+			local s1h, s1l = sigma64(w[idx - 5], w[idx - 4], 19, 61, 6, true)
+			w[idx - 1], w[idx] = add64_4(
+				w[idx - 33], w[idx - 32], s0h, s0l,
+				w[idx - 15], w[idx - 14], s1h, s1l
 			)
 		end
-		local v = table.clone(h)
+		local ah, al, bh, bl = h[1], h[2], h[3], h[4]
+		local ch, cl, dh, dl = h[5], h[6], h[7], h[8]
+		local eh, el, fh, fl = h[9], h[10], h[11], h[12]
+		local gh, gl, hh, hl = h[13], h[14], h[15], h[16]
 		for t = 1, 80 do
-			local eh, el = v[9], v[10]
+			local idx = 2 * t
 			local s1h, s1l = sigma64(eh, el, 14, 18, 41)
-			local chh = bxor(band(eh, v[11]), band(bnot(eh), v[13]))
-			local chl = bxor(band(el, v[12]), band(bnot(el), v[14]))
-			local t1h, t1l = add64_5(v[15], v[16], s1h, s1l, chh, chl, K512[2 * t - 1], K512[2 * t], w[2 * t - 1], w[2 * t])
-			local ah, al = v[1], v[2]
+			local chh = bxor(band(eh, fh), band(bnot(eh), gh))
+			local chl = bxor(band(el, fl), band(bnot(el), gl))
+			local t1h, t1l = add64_5(hh, hl, s1h, s1l, chh, chl, K512[idx - 1], K512[idx], w[idx - 1], w[idx])
 			local s0h, s0l = sigma64(ah, al, 28, 34, 39)
-			local mah = bxor(band(ah, v[3]), band(ah, v[5]), band(v[3], v[5]))
-			local mal = bxor(band(al, v[4]), band(al, v[6]), band(v[4], v[6]))
+			local mah = bxor(band(ah, bh), band(ah, ch), band(bh, ch))
+			local mal = bxor(band(al, bl), band(al, cl), band(bl, cl))
 			local t2h, t2l = add64_2(s0h, s0l, mah, mal)
-			for i = 15, 3, -2 do
-				v[i], v[i + 1] = v[i - 2], v[i - 1]
-			end
-			v[9], v[10] = add64_2(v[9], v[10], t1h, t1l)
-			v[1], v[2] = add64_2(t1h, t1l, t2h, t2l)
+			hh, hl = gh, gl
+			gh, gl = fh, fl
+			fh, fl = eh, el
+			eh, el = add64_2(dh, dl, t1h, t1l)
+			dh, dl = ch, cl
+			ch, cl = bh, bl
+			bh, bl = ah, al
+			ah, al = add64_2(t1h, t1l, t2h, t2l)
 		end
-		for i = 1, 16, 2 do
-			h[i], h[i + 1] = add64_2(h[i], h[i + 1], v[i], v[i + 1])
-		end
+		h[1], h[2] = add64_2(h[1], h[2], ah, al)
+		h[3], h[4] = add64_2(h[3], h[4], bh, bl)
+		h[5], h[6] = add64_2(h[5], h[6], ch, cl)
+		h[7], h[8] = add64_2(h[7], h[8], dh, dl)
+		h[9], h[10] = add64_2(h[9], h[10], eh, el)
+		h[11], h[12] = add64_2(h[11], h[12], fh, fl)
+		h[13], h[14] = add64_2(h[13], h[14], gh, gl)
+		h[15], h[16] = add64_2(h[15], h[16], hh, hl)
 	end
-	return pack_words(h, ">")
+	return pack_words(h, true)
 end
 
 function M.sha1(data: string): string
 	check("bytes.sha1", data, 1, "data")
-	local padded = pad64(data, ">")
-	local h = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 }
+	local buf = pad64(data, ">")
+	local total = buffer.len(buf)
+	local h1, h2, h3, h4, h5 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0
 	local w = table.create(80, 0)
-	for block = 1, #padded, 64 do
-		load_words(padded, block, ">", 16, w)
+	for block = 0, total - 1, 64 do
+		read_be_words(buf, block, 16, w)
 		for i = 17, 80 do
 			w[i] = lrotate(bxor(w[i - 3], w[i - 8], w[i - 14], w[i - 16]), 1)
 		end
-		local a, b, c, d, e = h[1], h[2], h[3], h[4], h[5]
+		local a, b, c, d, e = h1, h2, h3, h4, h5
 		for i = 1, 80 do
 			local f, k
 			if i <= 20 then
@@ -315,15 +386,15 @@ function M.sha1(data: string): string
 			else
 				f, k = bxor(b, c, d), 0xca62c1d6
 			end
-			a, b, c, d, e = (lrotate(a, 5) + f + e + k + w[i]) % TWO32, a, lrotate(b, 30), c, d
+			a, b, c, d, e = band(lrotate(a, 5) + f + e + k + w[i], 0xFFFFFFFF), a, lrotate(b, 30), c, d
 		end
-		h[1] = (h[1] + a) % TWO32
-		h[2] = (h[2] + b) % TWO32
-		h[3] = (h[3] + c) % TWO32
-		h[4] = (h[4] + d) % TWO32
-		h[5] = (h[5] + e) % TWO32
+		h1 = band(h1 + a, 0xFFFFFFFF)
+		h2 = band(h2 + b, 0xFFFFFFFF)
+		h3 = band(h3 + c, 0xFFFFFFFF)
+		h4 = band(h4 + d, 0xFFFFFFFF)
+		h5 = band(h5 + e, 0xFFFFFFFF)
 	end
-	return pack_words(h, ">")
+	return pack_words({ h1, h2, h3, h4, h5 }, true)
 end
 
 local MD5_K = table.create(64, 0)
@@ -331,15 +402,20 @@ for i = 1, 64 do
 	MD5_K[i] = math.floor(math.abs(math.sin(i)) * TWO32)
 end
 local MD5_S = { { 7, 12, 17, 22 }, { 5, 9, 14, 20 }, { 4, 11, 16, 23 }, { 6, 10, 15, 21 } }
+local MD5_SHIFT = table.create(64, 0)
+for i = 0, 63 do
+	MD5_SHIFT[i + 1] = MD5_S[i // 16 + 1][i % 4 + 1]
+end
 
 function M.md5(data: string): string
 	check("bytes.md5", data, 1, "data")
-	local padded = pad64(data, "<")
-	local h = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 }
+	local buf = pad64(data, "<")
+	local total = buffer.len(buf)
+	local h1, h2, h3, h4 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
 	local m = table.create(16, 0)
-	for block = 1, #padded, 64 do
-		load_words(padded, block, "<", 16, m)
-		local a, b, c, d = h[1], h[2], h[3], h[4]
+	for block = 0, total - 1, 64 do
+		read_le_words(buf, block, 16, m)
+		local a, b, c, d = h1, h2, h3, h4
 		for i = 0, 63 do
 			local f, g
 			if i < 16 then
@@ -351,15 +427,15 @@ function M.md5(data: string): string
 			else
 				f, g = bxor(c, bor(b, bnot(d))), (7 * i) % 16
 			end
-			local sum = (a + f + MD5_K[i + 1] + m[g + 1]) % TWO32
-			a, b, c, d = d, (b + lrotate(sum, MD5_S[i // 16 + 1][i % 4 + 1])) % TWO32, b, c
+			local sum = band(a + f + MD5_K[i + 1] + m[g + 1], 0xFFFFFFFF)
+			a, b, c, d = d, band(b + lrotate(sum, MD5_SHIFT[i + 1]), 0xFFFFFFFF), b, c
 		end
-		h[1] = (h[1] + a) % TWO32
-		h[2] = (h[2] + b) % TWO32
-		h[3] = (h[3] + c) % TWO32
-		h[4] = (h[4] + d) % TWO32
+		h1 = band(h1 + a, 0xFFFFFFFF)
+		h2 = band(h2 + b, 0xFFFFFFFF)
+		h3 = band(h3 + c, 0xFFFFFFFF)
+		h4 = band(h4 + d, 0xFFFFFFFF)
 	end
-	return pack_words(h, "<")
+	return pack_words({ h1, h2, h3, h4 }, false)
 end
 
 local HASHES: { [string]: { hash: (string) -> string, block: number } } = {

@@ -84,7 +84,7 @@ type BudgetState = {
 }
 
 type PrefixState = {
-	prev_hashes: { string }?,
+	prev_encoded: { string }?,
 	requests: number,
 	reused_bytes: number,
 	total_bytes: number,
@@ -103,32 +103,86 @@ type StageSnapshot = {
 
 local M = {}
 
+local str_find, str_sub = string.find, string.sub
+local tbl_create, tbl_concat = table.create, table.concat
+local math_min, val_type, json_encode = math.min, type, json.encode
+
 local function said_to_model(step: Step): boolean
 	return step.type == "user_input" or step.type == "function_result"
 end
 
 local function step_bytes(step: Step): number
-	return #json.encode(step)
+	return #json_encode(step)
 end
 
 local function parts_text(parts: { Part }?): string
 	if not parts then
 		return ""
 	end
-	local chunks: { string } = {}
-	for _, part in parts do
-		if part.type == "text" and type(part.text) == "string" and part.text ~= "" then
-			table.insert(chunks, part.text)
+	local count = #parts
+	if count == 0 then
+		return ""
+	end
+	if count == 1 then
+		local part = parts[1]
+		if part.type == "text" and val_type(part.text) == "string" then
+			return part.text
 		elseif part.type == "image" or part.type == "document" then
-			table.insert(chunks, ("[%s %s]"):format(part.type, part.mime_type or ""))
+			return ("[%s %s]"):format(part.type, part.mime_type or "")
+		end
+		return ""
+	end
+	local chunks: { string } = {}
+	local n = 0
+	for i = 1, count do
+		local part = parts[i]
+		if part.type == "text" and val_type(part.text) == "string" and part.text ~= "" then
+			n += 1
+			chunks[n] = part.text
+		elseif part.type == "image" or part.type == "document" then
+			n += 1
+			chunks[n] = ("[%s %s]"):format(part.type, part.mime_type or "")
 		end
 	end
-	return table.concat(chunks, "\n")
+	if n == 0 then
+		return ""
+	end
+	if n == 1 then
+		return chunks[1]
+	end
+	return tbl_concat(chunks, "\n")
 end
 
 local function preview_text(text: string, limit: number): string
-	local compact = (text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
-	return if #compact <= limit then compact else compact:sub(1, limit) .. "..."
+	local parts: { string } = {}
+	local count = 0
+	local total = 0
+	local pos = 1
+	while true do
+		local s, e = str_find(text, "%S+", pos)
+		if not s or not e then
+			break
+		end
+		if count > 0 then
+			if total >= limit then
+				return str_sub(tbl_concat(parts), 1, limit) .. "..."
+			end
+			count += 1
+			parts[count] = " "
+			total += 1
+		end
+		local token_len = e - s + 1
+		if total + token_len > limit then
+			count += 1
+			parts[count] = str_sub(text, s, s + (limit - total) - 1)
+			return tbl_concat(parts) .. "..."
+		end
+		count += 1
+		parts[count] = str_sub(text, s, e)
+		total += token_len
+		pos = e + 1
+	end
+	return tbl_concat(parts)
 end
 
 local function assign_id(ids: IdState, step: Step): number
@@ -622,42 +676,32 @@ function M.drop_oldest_turns(steps: { Step }, ids: IdState): ({ Step }?, number)
 	return updated, saved or 0
 end
 
-local function hash_text(text: string): string
-	local h1, h2 = 2166136261, 5381
-	for i = 1, #text do
-		local b = string.byte(text, i)
-		h1 = bit32.band(h1 * 65599 + b, 0xFFFFFFFF)
-		h2 = bit32.band(bit32.lrotate(h2, 5) + h2 + b, 0xFFFFFFFF)
-	end
-	return ("%d:%08x:%08x"):format(#text, h1, h2)
-end
-
 function M.new_prefix(): PrefixState
-	return { prev_hashes = nil, requests = 0, reused_bytes = 0, total_bytes = 0 }
+	return { prev_encoded = nil, requests = 0, reused_bytes = 0, total_bytes = 0 }
 end
 
 function M.record_prefix(state: PrefixState, system: string, tools: { any }, steps: { Step }): (number, number)
-	local header = system .. "\0" .. json.encode(tools)
-	local hashes: { string } = { hash_text(header) }
-	local sizes: { number } = { #header }
+	local header = system .. "\0" .. json_encode(tools)
+	local count = #steps
+	local encoded_list: { string } = tbl_create(count + 1)
+	encoded_list[1] = header
 	local total = #header
-	for _, step in steps do
-		local encoded = json.encode(step)
-		table.insert(hashes, hash_text(encoded))
-		table.insert(sizes, #encoded)
+	for i = 1, count do
+		local encoded = json_encode(steps[i])
+		encoded_list[i + 1] = encoded
 		total += #encoded
 	end
 	local reused = 0
-	local prev = state.prev_hashes
+	local prev = state.prev_encoded
 	if prev then
-		for i = 1, math.min(#prev, #hashes) do
-			if prev[i] ~= hashes[i] then
+		for i = 1, math_min(#prev, count + 1) do
+			if prev[i] ~= encoded_list[i] then
 				break
 			end
-			reused += sizes[i]
+			reused += #encoded_list[i]
 		end
 	end
-	state.prev_hashes = hashes
+	state.prev_encoded = encoded_list
 	state.requests += 1
 	state.reused_bytes += reused
 	state.total_bytes += total
@@ -825,6 +869,14 @@ function M.snapshot(
 	upto: number?
 ): BudgetSnapshot
 	local turns = M.index_turns(steps, ids, upto)
+	local history_bytes = 0
+	for _, turn in turns do
+		history_bytes += turn.bytes
+	end
+	local indexed_end = if #turns > 0 then turns[#turns].stop else 0
+	for i = indexed_end + 1, #steps do
+		history_bytes += step_bytes(steps[i])
+	end
 	local summary = M.prefix_summary(prefix)
 	local obs = budget.observation
 	local out: BudgetSnapshot = {
@@ -835,7 +887,7 @@ function M.snapshot(
 		bytes_per_token = budget.bytes_per_token,
 		max_turn_growth = M.growth_margin(budget, compact_at),
 		turns = #turns,
-		history_bytes = M.steps_bytes(steps),
+		history_bytes = history_bytes,
 		prefix_requests = summary.requests,
 		prefix_reused_bytes = summary.reused_bytes,
 		prefix_total_bytes = summary.total_bytes,

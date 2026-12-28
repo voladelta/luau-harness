@@ -42,11 +42,6 @@ constexpr double kNoPidfdPoll = 0.05;
 constexpr int kKillRounds = 100;
 constexpr std::size_t kMaxKilled = 4096;
 
-// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
-volatile std::sig_atomic_t g_signal = 0;
-volatile std::sig_atomic_t g_expired = 1;
-// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
-
 struct LimitTimer {
     timer_t timer{};
     bool made = false;
@@ -119,15 +114,15 @@ bool for_each_process(const Fn& fn) noexcept {
 }
 
 void on_signal(int sig) {
-    if (g_signal != 0) {
+    if (g_pending_signal != 0) {
         kill_descendants();
         _exit(128 + sig);
     }
-    g_signal = sig;
+    g_pending_signal = sig;
 }
 
 void on_alarm(int /*sig*/) {
-    g_expired = 1;
+    g_limit_expired = 1;
 }
 
 std::vector<pid_t> descendants_now() {
@@ -161,8 +156,11 @@ class OutputPipe {
     }
 
     void drain() {
-        std::array<char, kBufferSize> buffer{};
-        while (pipe_.valid() && !at_end_) {
+        if (!pipe_.valid() || at_end_) {
+            return;
+        }
+        std::array<char, kBufferSize> buffer;
+        while (!at_end_) {
             const ssize_t n = read(pipe_.get(), buffer.data(), buffer.size());
             if (n > 0) {
                 std::string_view data(buffer.data(), static_cast<std::size_t>(n));
@@ -452,11 +450,11 @@ double now() noexcept {
 }
 
 int pending_signal() noexcept {
-    return g_signal;
+    return g_pending_signal;
 }
 
 void forget_signal() noexcept {
-    g_signal = 0;
+    g_pending_signal = 0;
 }
 
 void arm_limit(double deadline) noexcept {
@@ -469,15 +467,15 @@ void arm_limit(double deadline) noexcept {
 }
 
 bool take_limit_check() noexcept {
-    if (g_expired == 0) {
+    if (g_limit_expired == 0) {
         return false;
     }
-    g_expired = limit_timer().made ? 0 : 1;
+    g_limit_expired = limit_timer().made ? 0 : 1;
     return true;
 }
 
 void keep_limit_check() noexcept {
-    g_expired = 1;
+    g_limit_expired = 1;
 }
 
 void renew_limit_timer() noexcept {
@@ -493,7 +491,7 @@ void wait_for(std::span<pollfd> fds, double seconds) noexcept {
         sigaddset(&stops, sig);
     }
     pthread_sigmask(SIG_BLOCK, &stops, &before);
-    if (g_signal == 0) {
+    if (g_pending_signal == 0) {
         seconds = std::min(seconds, kLongest);
         const timespec limit = timespec_of(seconds);
         ppoll(fds.data(), fds.size(), seconds < 0 ? nullptr : &limit, &before);
@@ -669,9 +667,9 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
         }
         outcome.ended = now();
     };
+    output.drain();
+    errors.drain();
     for (;;) {
-        output.drain();
-        errors.drain();
         if (waitpid(pid, &outcome.status, WNOHANG) == pid) {
             outcome.ended = now();
             break;
@@ -689,6 +687,12 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
         };
         const double left = std::max(limit - now(), 0.0);
         wait_for(waiters, exited.valid() ? left : std::min(left, kNoPidfdPoll));
+        if (waiters[2].revents != 0) {
+            output.drain();
+        }
+        if (waiters[4].revents != 0) {
+            errors.drain();
+        }
         if ((waiters[1].revents & (POLLRDHUP | POLLHUP)) != 0) {
             give_up(Ending::HungUp);
             break;
