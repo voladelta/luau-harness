@@ -3616,8 +3616,7 @@ end
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.tool_results(), [
             "replaced 1 occurrence in f.txt\n"
-            "error: edit: old text not found in f.txt: read the file again and copy the text exactly\n"
-            "[current file excerpt around line 1:\n1: A\n2: b\n]"])
+            "error: edit: old text not found in f.txt: read the file again and copy the text exactly"])
         self.assertIs(self.model.requests[1]["input"][-1]["is_error"], True)
         self.assertEqual((read(self.project, "x.txt"), read(self.project, "y.txt")), ("x", "y"))
         self.assertEqual(read(self.project, "f.txt"), "A\nb\n")

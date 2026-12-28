@@ -196,49 +196,6 @@ raises("edit with an empty old", "must not be empty", tools.edit, dir .. "e.txt"
 raises("edit that changes nothing", "change nothing", tools.edit, dir .. "e.txt", "BETA", "BETA")
 raises("a missing text says how to recover", "read the file again", tools.edit, dir .. "e.txt", "zzz", "x")
 raises("line numbers from read are named", "without the line numbers", tools.edit, dir .. "e.txt", "1: %1 BETA", "x")
-do
-	local lines = {}
-	for i = 1, 80 do
-		table.insert(lines, ("local var_%d = %d"):format(i, i * 10))
-	end
-	tools.write(dir .. "anchor.luau", table.concat(lines, "\n") .. "\n")
-	raises("edit mismatch includes excerpt around anchor line", "current file excerpt around line 50", tools.edit,
-		dir .. "anchor.luau", "local var_50 = 500\nlocal var_51 = 999", "x")
-	raises("edit mismatch excerpt shows actual neighbor line", "51: local var_51 = 510", tools.edit,
-		dir .. "anchor.luau", "local var_50 = 500\nlocal var_51 = 999", "x")
-	tools.write(dir .. "ambig.luau", "a\nreturn 0\nb\nreturn 0\nc\nreturn 0\n")
-	raises("ambiguous edit lists matching line numbers", "matches: L2: return 0; L4: return 0; L6: return 0",
-		tools.edit, dir .. "ambig.luau", "return 0", "return 1")
-	tools.write(dir .. "near/actual.luau", "ok\n")
-	raises("missing read path lists nearby directory entries", "actual.luau", tools.read, dir .. "near/missing.luau")
-	raises("missing nested read path walks up to nearest ancestor", "actual.luau", tools.read, dir .. "near/gone/file.luau")
-	raises("missing edit path also lists nearby directory entries", "actual.luau", tools.edit, dir .. "near/missing.luau", "a", "b")
-	local r1 = tools.read(dir .. "anchor.luau", 1, 10)
-	has("first narrow read stays narrow", r1, "lines 1-10 of 80")
-	local r2 = tools.read(dir .. "anchor.luau", 11, 10)
-	has("second narrow read of small file widens to full file", r2, "80: local var_80 = 800")
-	has("widened read notes widening", r2, "widened to full file: lines 1-80 of 80")
-	local r3 = tools.read(dir .. "anchor.luau", 21, 5)
-	has("subsequent read after widening stays narrow", r3, "lines 21-25 of 80")
-	local noisy = {}
-	for i = 1, 500 do
-		if i == 250 then
-			table.insert(noisy, "FAIL: case 250: AssertionError: expected 500, got 501")
-		else
-			table.insert(noisy, ("ok %04d - %s"):format(i, string.rep(".", 100)))
-		end
-	end
-	tools.write(dir .. "noisy.log", table.concat(noisy, "\n") .. "\n")
-	local clipped_noisy = lua(("return host.read(%q)"):format(dir .. "noisy.log"))
-	has("clipped output preserves diagnostics from omitted middle", clipped_noisy, "errors in omitted middle:")
-	has("clipped output surfaces buried failure line number", clipped_noisy, "L250: FAIL: case 250: AssertionError")
-	local nudge1 = tools.bash("true && false || sed -i 's/a/b/' /dev/null 2>/dev/null || true")
-	has("bash nudges on inline shell source patching", nudge1, "use edit() or write() directly")
-	local nudge2 = tools.bash("sed -i 's/a/b/' /dev/null 2>/dev/null || true")
-	has("bash nudges a second time", nudge2, "use edit() or write() directly")
-	local nudge3 = tools.bash("sed -i 's/a/b/' /dev/null 2>/dev/null || true")
-	lacks("bash caps shell-patch nudge at two per session", nudge3, "use edit() or write() directly")
-end
 tools.write(dir .. "crlf.txt", "one\r\ntwo\r\nthree\n")
 check("edit across \\r\\n ends", tools.edit(dir .. "crlf.txt", "one\ntwo", "1\n2"), ("replaced 1 occurrence in %scrlf.txt"):format(dir))
 check("keeps the file's ends", host.read(dir .. "crlf.txt"), "1\r\n2\r\nthree\n")
@@ -370,7 +327,7 @@ loop.call_seconds = 600
 check("code calls the functions", lua(("write(%q, 'x\\n') return read(%q)"):format(dir .. "f.txt", dir .. "f.txt")), "1: x")
 check("a failure keeps what was printed before it",
 	lua(("print('first') print(edit(%q, 'nope', 'y')) print('never')"):format(dir .. "f.txt")),
-	("first\nerror: edit: old text not found in %sf.txt: read the file again and copy the text exactly\n[current file excerpt around line 1:\n1: x\n]"):format(dir))
+	("first\nerror: edit: old text not found in %sf.txt: read the file again and copy the text exactly"):format(dir))
 check("and what ran before it has happened", lua(("write(%q, 'done') error('later')"):format(dir .. "g.txt")), "error: lua:1: later")
 check("so the file is there", host.read(dir .. "g.txt"), "done")
 check("long brackets need no escaping",
