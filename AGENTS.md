@@ -12,9 +12,10 @@ Allowed only when a tool or hx itself parses them:
 
 ## Tests
 
-Unit tests are removed in favor of Deterministic Simulation Tests.
+Unit tests are replaced by Deterministic Simulation Tests (`tests/dst/`).
 
-- While working: run one end-to-end test with `python3 tests/agent_test.py build/hx AgentTest.test_name`.
+- While working: run DST with `build/hx --run tests/dst/run.luau` (or `--suite NAME --seed N`), or one end-to-end test
+  with `python3 tests/agent_test.py build/hx AgentTest.test_name`.
 - Once, before push: the full `ctest --preset release`.
 - Before/after probes for a change are fine to write and delete. Do not delete or weaken an existing end-to-end test
   to get green or save time; the wall fails open quietly, and only a kept test catches it.

@@ -75,7 +75,13 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 			if ok ~= 0 then
 				return false
 			end
-			id, ok, text = next(children), false, "another host.wait collected the child result"
+			local lowest: number? = nil
+			for child_id in children do
+				if lowest == nil or child_id < lowest then
+					lowest = child_id
+				end
+			end
+			id, ok, text = lowest :: number, false, "another host.wait collected the child result"
 		end
 		local job = running[id]
 		running[id] = nil
@@ -181,10 +187,13 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 	return {
 		send = send,
 		pending = function(): { Handle }
-			local handles = {}
+			local handles: { Handle } = {}
 			for _, job in active do
 				table.insert(handles, job.handle)
 			end
+			table.sort(handles, function(a: Handle, b: Handle): boolean
+				return a.id < b.id
+			end)
 			return handles
 		end,
 		current = function(name: string): Handle?

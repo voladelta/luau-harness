@@ -88,7 +88,7 @@ M.effort = host.effort :: string?
 type Count = { model: string, replies: number, input: number, cached: number, output: number }
 type Allowance = { requests: number?, output_tokens: number?, seconds: number? }
 type Meter = { limit: Allowance, requests: number, output: number, known: number, reason: string? }
-local live: {
+type LiveState = {
 	meter: Meter?,
 	usage: { Count },
 	spills: number,
@@ -104,23 +104,48 @@ local live: {
 	talk: any,
 	system: string?,
 	stage: any,
-} = {
-	meter = nil,
-	usage = {},
-	spills = 0,
-	subs = 0,
-	turns = 0,
-	ext_cache = {},
-	printed = nil,
-	agent = nil,
-	seen = {},
-	wrote = {},
-	shared_since = nil,
-	images = nil,
-	talk = nil,
-	system = nil,
-	stage = nil,
+	scratch: { [any]: any },
+	host_views: { [boolean]: any },
+	effort: string?,
+	skill_dirs: { string }?,
 }
+local function make_live(scratch_table: { [any]: any }?): LiveState
+	return {
+		meter = nil,
+		usage = {},
+		spills = 0,
+		subs = 0,
+		turns = 0,
+		ext_cache = {},
+		printed = nil,
+		agent = nil,
+		seen = {},
+		wrote = {},
+		shared_since = nil,
+		images = nil,
+		talk = nil,
+		system = nil,
+		stage = nil,
+		scratch = scratch_table or {},
+		host_views = {},
+		effort = nil,
+		skill_dirs = nil,
+	}
+end
+local live_threads: { [thread]: LiveState } = setmetatable({}, { __mode = "k" }) :: any
+local root_live: LiveState = make_live()
+local function active_live(): LiveState
+	local thread = coroutine.running()
+	return (if thread then live_threads[thread] else nil) or root_live
+end
+local live: LiveState = setmetatable({}, {
+	__index = function(_: any, key: any): any
+		return (active_live() :: any)[key]
+	end,
+	__newindex = function(_: any, key: any, value: any)
+		(active_live() :: any)[key] = value
+	end,
+}) :: any
 
 local function prefix_agent(text: string): string
 	local agent = live.agent
@@ -408,7 +433,6 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 end
 
 local views: { [any]: any } = {}
-local host_views: { [boolean]: any } = {}
 
 local function offered(fn: Function): boolean
 	return not (fn.lead and live.agent)
@@ -449,12 +473,12 @@ local function make_lookup(trace: boolean): (any, string) -> any
 			return value
 		end
 		if name == "host" then
-			local view = host_views[trace]
+			local view = live.host_views[trace]
 			if not view then
 				view = read_only(name, value, host_view_parts(value, function(): any
 					return setmetatable({}, { __index = resolve })
 				end, trace))
-				host_views[trace] = view
+				live.host_views[trace] = view
 			end
 			return view
 		end
@@ -582,7 +606,7 @@ function M.skills(): { Skill }
 			})
 		end
 	end
-	for _, dir in M.skill_dirs do
+	for _, dir in live.skill_dirs or M.skill_dirs do
 		for _, entry in host.list(dir) or {} do
 			local dir_name: string? = entry:match("^(.+)/$")
 			if dir_name then
@@ -689,7 +713,7 @@ function M.skill(name: string?): string
 	local skills = M.skills()
 	if #skills == 0 then
 		return "There are no skills. A skill is a directory with a SKILL.md, looked for in "
-			.. table.concat(M.skill_dirs, ", ") .. "."
+			.. table.concat(live.skill_dirs or M.skill_dirs, ", ") .. "."
 	end
 	local found = if name then match_skills(skills, name) else {}
 	if #found == 1 then
@@ -1277,7 +1301,10 @@ if host.file_permission then
 	})
 end
 
-local scratch = setmetatable({}, { __index = lookup })
+local function make_scratch(): { [any]: any }
+	return setmetatable({}, { __index = lookup })
+end
+root_live.scratch = make_scratch()
 
 local function lua_description(): string
 	local lines = {
@@ -1334,6 +1361,7 @@ local tools: { Tool } = {
 			end
 			local lines: { string } = {}
 			local images: { Part } = {}
+			local scratch = live.scratch
 			scratch.print = capture_print
 			local chunk: (() -> ...any)?, err: string? = host.load(args.code, "=lua", scratch)
 			if not chunk then
@@ -1670,7 +1698,7 @@ end
 
 function M.request(system: string, steps: { Step }, model: string?, effort: string?, cache_key: string?): Reply
 	local name = model or M.model
-	local requested = effort or M.effort
+	local requested = effort or live.effort or M.effort
 	local xhigh = M.xhigh
 	local request: Request = {
 		prompt_cache_key = cache_key,
@@ -2244,7 +2272,7 @@ end
 function M.resume_text(kept: boolean?): string
 	local prompt = if kept then M.resume_kept_prompt else M.resume_prompt
 	local names = {}
-	for name in pairs(scratch :: { [any]: any }) do
+	for name in pairs(live.scratch :: { [any]: any }) do
 		if type(name) == "string" and name ~= "print" then
 			table.insert(names, name)
 		end
@@ -2841,14 +2869,37 @@ end
 
 local function work(agent: Agent, system: string, task: string): string
 	local began = os.clock()
+	local parent_live = active_live()
+	local child_scratch = make_scratch()
+	if not agent.fresh then
+		for k, v in parent_live.scratch do
+			child_scratch[k] = v
+		end
+	end
+	local child_live = make_live(child_scratch)
+	child_live.spills = parent_live.spills
+	child_live.subs = parent_live.subs
+	child_live.turns = parent_live.turns
+	if not agent.fresh then
+		child_live.ext_cache = table.clone(parent_live.ext_cache)
+	end
+	local thread = coroutine.running()
+	if thread then
+		live_threads[thread] = child_live
+	else
+		root_live = child_live
+	end
 	local isolated = agent.mode ~= "shared"
 	live.agent = { name = agent.name, run = agent.runs, isolated = isolated }
 	live.usage = {}
-	live.seen = if isolated then moved(agent.seen, "", host.cwd) else agent.seen
+	live.seen = if isolated then moved(agent.seen, "", host.cwd) else table.clone(agent.seen)
 	live.wrote, live.shared_since = {}, if isolated then nil else file_clock()
-	agent.talk.model = agent.model or M.agent_model or M.model
-	M.effort = agent.effort or M.effort
-	agent.talk:say(task)
+	live.effort = agent.effort
+	local talk = Conversation.new(agent.model or M.agent_model or M.model)
+	talk.prompt_cache_key = agent.talk.prompt_cache_key
+	talk.steps = table.clone(agent.talk.steps)
+	sub_logs[talk] = sub_logs[agent.talk] or sub_log(agent.talk)
+	talk:say(task)
 	local limit: Allowance = agent.allowance or {}
 	local meter: Meter = { limit = limit, requests = 0, output = 0, known = 0 }
 	live.meter = meter
@@ -2856,33 +2907,28 @@ local function work(agent: Agent, system: string, task: string): string
 	local submission: string? = nil
 	local seconds = agent.allowance and agent.allowance.seconds or M.agent_seconds
 	local ok, err = host.timed(math.min(seconds, M.agent_seconds), function()
-		if agent.fresh then
-			table.clear(scratch)
-			table.clear(host_views)
-			live.ext_cache = {}
-		end
 		if agent.mode == "workspace" then
-			M.skill_dirs = { ".hx/skills/", ".agents/skills/", ".claude/skills/" }
+			live.skill_dirs = { ".hx/skills/", ".agents/skills/", ".claude/skills/" }
 			system = M.system_prompt() .. "\n\nWork only in this temporary workspace. Return your results to the lead."
 			if agent.artifacts then
 				system ..= " Write these UTF-8 files before finishing: " .. table.concat(agent.artifacts, ", ")
 			end
 		end
-		submission = M.turn(system, agent.talk)
+		submission = M.turn(system, talk)
 		if agent.artifacts then
 			artifacts = workspace.collect(agent.artifacts)
 		end
 	end)
 	if not ok then
-		local was_owing = agent.talk:state() == "owing"
-		agent.talk:abandon("the turn ended: " .. tostring(err))
+		local was_owing = talk:state() == "owing"
+		talk:abandon("the turn ended: " .. tostring(err))
 		if not was_owing then
-			save(system, agent.talk, sub_log(agent.talk))
+			save(system, talk, sub_log(talk))
 		end
 	end
-	local words = submission or last_words(agent.talk.steps)
+	local words = submission or last_words(talk.steps)
 	return json.encode({
-		steps = agent.talk.steps,
+		steps = talk.steps,
 		words = words,
 		usage = live.usage,
 		requests = meter.requests,
