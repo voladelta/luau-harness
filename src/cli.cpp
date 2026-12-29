@@ -35,7 +35,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kUsage = R"(hx: a coding agent for the project in the current directory, confined by Landlock
+constexpr std::string_view kUsage =
+    R"(hx: a coding agent for the project in the current directory, confined by Landlock
 
 usage:
   hx [options] [TASK...]              run the agent on TASK; with no task, read it from stdin, or
@@ -205,7 +206,8 @@ std::size_t distance(std::string_view a, std::string_view b) {
         row[0] = i;
         for (std::size_t j = 1; j <= b.size(); ++j) {
             const std::size_t above = row[j];
-            row[j] = std::min({row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1)});
+            row[j] =
+                std::min({row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1)});
             diagonal = above;
         }
     }
@@ -241,13 +243,16 @@ UsageError unknown_option(std::string_view arg) {
 }
 
 UsageError unknown_config_option(std::string_view arg) {
-    return unknown_option_from(arg, kConfigOnlyOptionNames, "\nRun 'hx config --help' for the config options.");
+    return unknown_option_from(arg, kConfigOnlyOptionNames,
+                               "\nRun 'hx config --help' for the config options.");
 }
 
 class OptionWord {
   public:
-    OptionWord(const std::vector<std::string_view>& argv, std::size_t& at) : argv_(argv), at_(at), name_(argv[at]) {
-        if (const std::size_t equals = name_.find('='); name_.starts_with("--") && equals != std::string_view::npos) {
+    OptionWord(const std::vector<std::string_view>& argv, std::size_t& at)
+        : argv_(argv), at_(at), name_(argv[at]) {
+        if (const std::size_t equals = name_.find('=');
+            name_.starts_with("--") && equals != std::string_view::npos) {
             inline_value_ = name_.substr(equals + 1);
             name_ = name_.substr(0, equals);
         }
@@ -285,27 +290,33 @@ bool is_built_in_endpoint(std::string_view name) {
 Endpoint named_endpoint(std::string_view pair, const std::vector<Endpoint>& taken) {
     const std::size_t equals = pair.find('=');
     const std::string_view name = pair.substr(0, equals);
-    const std::string_view url = equals == std::string_view::npos ? std::string_view() : pair.substr(equals + 1);
-    const bool well_named = equals != std::string_view::npos && !name.empty() && name.size() <= 40 &&
-                            std::islower(static_cast<unsigned char>(name[0])) != 0 &&
-                            std::ranges::all_of(name, [](unsigned char c) {
-                                return std::islower(c) != 0 || std::isdigit(c) != 0 || c == '_' || c == '-';
-                            });
+    const std::string_view url =
+        equals == std::string_view::npos ? std::string_view() : pair.substr(equals + 1);
+    const bool well_named =
+        equals != std::string_view::npos && !name.empty() && name.size() <= 40 &&
+        std::islower(static_cast<unsigned char>(name[0])) != 0 &&
+        std::ranges::all_of(name, [](unsigned char c) {
+            return std::islower(c) != 0 || std::isdigit(c) != 0 || c == '_' || c == '-';
+        });
     if (!well_named) {
         throw UsageError(
-            std::format("--endpoint {}: it takes NAME=URL, and a name is up to 40 lower-case letters, digits, _ and -, "
+            std::format("--endpoint {}: it takes NAME=URL, and a name is up to 40 lower-case "
+                        "letters, digits, _ and -, "
                         "starting with a letter",
                         pair));
     }
     if (!url.starts_with("https://") && !url.starts_with("http://")) {
-        throw UsageError(std::format("--endpoint {}: the URL starts with https:// or http://", pair));
+        throw UsageError(
+            std::format("--endpoint {}: the URL starts with https:// or http://", pair));
     }
     if (is_built_in_endpoint(name) || std::ranges::contains(taken, name, &Endpoint::name)) {
-        throw UsageError(std::format("--endpoint {}: there is an endpoint named {} already", pair, name));
+        throw UsageError(
+            std::format("--endpoint {}: there is an endpoint named {} already", pair, name));
     }
     std::string key_env(name);
-    std::ranges::transform(key_env, key_env.begin(),
-                           [](unsigned char c) { return c == '-' ? '_' : static_cast<char>(std::toupper(c)); });
+    std::ranges::transform(key_env, key_env.begin(), [](unsigned char c) {
+        return c == '-' ? '_' : static_cast<char>(std::toupper(c));
+    });
     return {
         .name = std::string(name),
         .url = std::string(url),
@@ -318,7 +329,9 @@ Endpoint named_endpoint(std::string_view pair, const std::vector<Endpoint>& take
 
 void check_combinations(const Options& options) {
     if (options.resume && options.mode != Mode::Agent) {
-        throw UsageError("--resume goes on with the agent's conversation: it goes with neither --run nor --init");
+        throw UsageError(
+            "--resume goes on with the agent's conversation: it goes with neither --run nor "
+            "--init");
     }
     if (options.full && options.mode != Mode::Init) {
         throw UsageError("--full goes with --init");
@@ -327,17 +340,20 @@ void check_combinations(const Options& options) {
         throw UsageError("--init takes no task");
     }
     if (options.workflow && !options.workflow->empty() && options.mode != Mode::Agent) {
-        throw UsageError("--workflow leads the agent on a task: it goes with neither --run nor --init");
+        throw UsageError(
+            "--workflow leads the agent on a task: it goes with neither --run nor --init");
     }
     if (options.built_in_loop && options.mode != Mode::Agent) {
-        throw UsageError("--built-in-loop picks the agent's loop: it goes with neither --run nor --init");
+        throw UsageError(
+            "--built-in-loop picks the agent's loop: it goes with neither --run nor --init");
     }
 }
 
 bool looks_secret(std::string name) {
     std::transform(name.begin(), name.end(), name.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    for (const std::string_view mark : {"KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIALS"}) {
+    for (const std::string_view mark :
+         {"KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIALS"}) {
         if (name.ends_with(mark)) {
             return true;
         }
@@ -347,7 +363,8 @@ bool looks_secret(std::string name) {
 
 using Secrets = std::map<std::string, std::string, std::less<>>;
 
-Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector<std::string>& keep) {
+Secrets take_secrets(const std::vector<std::string>& key_envs,
+                     const std::vector<std::string>& keep) {
     Secrets secrets;
     std::vector<std::pair<std::string, char*>> doomed;
     for (char* const* entry = environ; *entry != nullptr; ++entry) {
@@ -375,7 +392,8 @@ Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector
 
 void check_priority(std::string_view priority) {
     if (priority != "fast" && priority != "normal") {
-        throw UsageError("ChatGPT priority must be normal or fast (--priority or HX_CHATSUB_PRIORITY)");
+        throw UsageError(
+            "ChatGPT priority must be normal or fast (--priority or HX_CHATSUB_PRIORITY)");
     }
 }
 
@@ -387,8 +405,10 @@ void check_effort(std::string_view effort, std::string_view provider = {}) {
     if (deepseek && (effort == "minimal" || effort == "max" || effort == "ultra")) {
         return;
     }
-    const auto suffix = deepseek ? ", plus minimal, max and ultra for DeepSeek" : std::format(" for {}", provider);
-    throw UsageError(std::format("--effort {}: the efforts are low, medium, high and xhigh{}", effort, suffix));
+    const auto suffix =
+        deepseek ? ", plus minimal, max and ultra for DeepSeek" : std::format(" for {}", provider);
+    throw UsageError(
+        std::format("--effort {}: the efforts are low, medium, high and xhigh{}", effort, suffix));
 }
 
 std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
@@ -402,7 +422,8 @@ std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
     return names;
 }
 
-std::vector<Endpoint> resolve_endpoints(const Options& options, const Secrets& secrets, const Provider& provider) {
+std::vector<Endpoint> resolve_endpoints(const Options& options, const Secrets& secrets,
+                                        const Provider& provider) {
     const auto key = [&](std::string_view name) {
         const auto found = secrets.find(name);
         return found != secrets.end() ? found->second : std::string();
@@ -454,15 +475,19 @@ std::string canonical_grant(std::string_view flag, std::string_view path) {
     return resolved.string();
 }
 
-std::vector<std::string> trusted_saved_grants(std::string_view flag, const std::vector<std::string>& paths,
+std::vector<std::string> trusted_saved_grants(std::string_view flag,
+                                              const std::vector<std::string>& paths,
                                               const std::vector<fs::path>& writable) {
     std::vector<std::string> resolved;
     resolved.reserve(paths.size());
     for (const std::string& path : paths) {
-        const std::optional<fs::path> trusted = path.starts_with('/') ? resolve_trusted(path, writable) : std::nullopt;
+        const std::optional<fs::path> trusted =
+            path.starts_with('/') ? resolve_trusted(path, writable) : std::nullopt;
         if (!trusted) {
-            throw UsageError(std::format(
-                "saved {} {:?} must be an absolute path that does not traverse a writable directory", flag, path));
+            throw UsageError(
+                std::format("saved {} {:?} must be an absolute path that does not traverse a "
+                            "writable directory",
+                            flag, path));
         }
         resolved.push_back(trusted->string());
     }
@@ -528,7 +553,9 @@ bool parse_shared_option(OptionWord& option, ConfigLayer& layer, bool for_config
 void apply_layer_scalars(Options& options, const ConfigLayer& cli_set, const ConfigLayer& local,
                          const ConfigLayer& global, bool agent_only) {
     const auto pick = [&](auto field) {
-        return (cli_set.*field).or_else([&] { return local.*field; }).or_else([&] { return global.*field; });
+        return (cli_set.*field).or_else([&] { return local.*field; }).or_else([&] {
+            return global.*field;
+        });
     };
     if (auto model = pick(&ConfigLayer::model)) {
         options.model = std::move(model);
@@ -603,7 +630,8 @@ Options parse_config_args(const std::vector<std::string_view>& argv) {
                 action.set.endpoints.emplace();
             }
             action.set.endpoints->push_back(std::move(pair));
-        } else if (arg == "--run" || arg == "--init" || arg == "--full" || arg == "--resume" || arg == "--version") {
+        } else if (arg == "--run" || arg == "--init" || arg == "--full" || arg == "--resume" ||
+                   arg == "--version") {
             throw UsageError(std::format("{} cannot be saved in config", arg));
         } else {
             throw unknown_config_option(arg);
@@ -626,7 +654,8 @@ void merge_unique(std::vector<std::string>& dest, const std::vector<std::string>
 
 void merge_endpoints(std::vector<Endpoint>& dest, const std::vector<Endpoint>& src) {
     for (const Endpoint& endpoint : src) {
-        if (const auto found = std::ranges::find(dest, endpoint.name, &Endpoint::name); found != dest.end()) {
+        if (const auto found = std::ranges::find(dest, endpoint.name, &Endpoint::name);
+            found != dest.end()) {
             *found = endpoint;
         } else {
             dest.push_back(endpoint);
@@ -673,7 +702,8 @@ Options parse_args(const std::vector<std::string_view>& argv) {
         } else if (arg == "--keep-env") {
             options.keep_env.push_back(option.value("NAME"));
         } else if (arg == "--endpoint") {
-            options.endpoints.push_back(named_endpoint(option.value("NAME=URL"), options.endpoints));
+            options.endpoints.push_back(
+                named_endpoint(option.value("NAME=URL"), options.endpoints));
         } else if (arg == "--resume") {
             options.resume = option.value("LOG");
         } else if (parse_shared_option(option, options.cli_set, false)) {
@@ -745,7 +775,9 @@ void apply_config(Options& options, const ConfigStore& store, const fs::path& pr
     const auto local_rw = local.write_paths.transform(trust_write_paths);
     merge_list(global_rw, local_rw, options.write_paths);
 
-    const auto trust_read_paths = [&](const auto& paths) { return trusted_saved_grants("--ro", paths, writable); };
+    const auto trust_read_paths = [&](const auto& paths) {
+        return trusted_saved_grants("--ro", paths, writable);
+    };
     const auto global_ro = global.read_paths.transform(trust_read_paths);
     const auto local_ro = local.read_paths.transform(trust_read_paths);
     merge_list(global_ro, local_ro, options.read_paths);
@@ -780,9 +812,13 @@ int init_project(bool full) {
         throw UsageError(std::format("cannot write {}", kProjectLoop));
     }
     if (full) {
-        std::println("wrote {}: a copy of the whole built-in loop, which is this project's harness now", kProjectLoop);
+        std::println(
+            "wrote {}: a copy of the whole built-in loop, which is this project's harness now",
+            kProjectLoop);
     } else {
-        std::println("wrote {}: it starts from the built-in loop; change there what this project needs", kProjectLoop);
+        std::println(
+            "wrote {}: it starts from the built-in loop; change there what this project needs",
+            kProjectLoop);
     }
     return 0;
 }
@@ -790,7 +826,8 @@ int init_project(bool full) {
 HostConfig build_host_config(const Options& options) {
     const bool stdin_tty = isatty(STDIN_FILENO) != 0;
     if (options.no_input && options.mode == Mode::Agent && options.args.empty() && stdin_tty) {
-        throw UsageError("no task, and --no-input forbids the prompt: give the task as arguments or on stdin");
+        throw UsageError(
+            "no task, and --no-input forbids the prompt: give the task as arguments or on stdin");
     }
 
     HostConfig config;
@@ -809,7 +846,8 @@ HostConfig build_host_config(const Options& options) {
     config.model_explicit = options.model.has_value();
     config.effort = options.effort;
     config.args = options.args;
-    config.interactive = options.mode == Mode::Agent && options.args.empty() && stdin_tty && !options.no_input;
+    config.interactive =
+        options.mode == Mode::Agent && options.args.empty() && stdin_tty && !options.no_input;
     config.quiet = options.quiet;
     config.default_loop = kDefaultLoop;
     for (const auto& [name, source] : kExtensions) {
@@ -838,13 +876,16 @@ std::optional<std::string> read_script(const Options& options) {
     }
     if (options.script == "-") {
         if (isatty(STDIN_FILENO) != 0) {
-            throw UsageError("--run - reads the script from stdin, which is a terminal; pipe the script in");
+            throw UsageError(
+                "--run - reads the script from stdin, which is a terminal; pipe the script in");
         }
-        return std::string(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+        return std::string(std::istreambuf_iterator<char>(std::cin),
+                           std::istreambuf_iterator<char>());
     }
     auto script = read_file(options.script);
     if (!script) {
-        throw UsageError(std::format("cannot read {}: {}", options.script, script.error().message()));
+        throw UsageError(
+            std::format("cannot read {}: {}", options.script, script.error().message()));
     }
     return std::move(*script);
 }

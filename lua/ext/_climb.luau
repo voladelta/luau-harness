@@ -1218,6 +1218,62 @@ local function cleanup_eval_dirs(verify_dir: string?, eval_tmp: string?)
 	host.sh(("chmod -R u+rwX -- %s 2>/dev/null || true; rm -rf -- %s"):format(joined, joined), { timeout = 60 })
 end
 
+local function build_eval_env(verify_dir: string, eval_tmp: string, eval_opts: EvalOptions?): { [string]: string }
+	local env: { [string]: string } = {}
+	if eval_opts ~= nil and eval_opts.env ~= nil then
+		for k, v in eval_opts.env do
+			env[k] = v
+		end
+	end
+	env.CLIMB_VERIFY = "1"
+	env.GIT_CEILING_DIRECTORIES = verify_dir
+	env.TMPDIR = eval_tmp
+	env.TMP = eval_tmp
+	env.TEMP = eval_tmp
+	return env
+end
+
+local function interpret_eval_result(
+	res: any,
+	duration_ms: number,
+	timeout_secs: number,
+	min_score: number?,
+	max_score: number?
+): EvalOutcome
+	local out_txt = trim(res.out or "")
+	local err_txt = trim(res.err or "")
+	local combined = if out_txt ~= "" and err_txt ~= "" then err_txt .. "\n" .. out_txt
+		elseif out_txt ~= "" then out_txt else err_txt
+	local tail = tail_chars(combined, OUTPUT_TAIL_MAX)
+	local err_msg: string? = if res.timed_out
+		then ("evaluator timed out after %ds\n%s"):format(timeout_secs, tail)
+		elseif res.code ~= 0 then ("evaluator exited %s\n%s"):format(tostring(res.code), tail)
+		else nil
+	if err_msg then
+		return { ok = false, duration_ms = duration_ms, output_tail = tail, error = err_msg }
+	end
+	local score = climb.parse_score(res.out or "")
+	if score == nil then
+		return {
+			ok = false,
+			duration_ms = duration_ms,
+			output_tail = tail,
+			error = "evaluator exited 0 but printed no finite numeric score\n" .. tail,
+		}
+	end
+	if not climb.score_in_bounds(score, min_score, max_score) then
+		local lo = if min_score ~= nil then climb.format_score(min_score) else "-1e100"
+		local hi = if max_score ~= nil then climb.format_score(max_score) else "1e100"
+		return {
+			ok = false,
+			duration_ms = duration_ms,
+			output_tail = tail,
+			error = ("score %s outside valid bounds [%s, %s]\n%s"):format(climb.format_score(score), lo, hi, tail),
+		}
+	end
+	return { ok = true, score = score, duration_ms = duration_ms, output_tail = tail }
+end
+
 function climb.evaluate_clean(
 	base_dir: string,
 	candidate_dir: string,
@@ -1247,7 +1303,6 @@ function climb.evaluate_clean(
 		end
 		verify_dir = vdir
 		eval_tmp = etmp
-
 		local overlaid, overlay_err = pcall(climb.overlay_keep_files, candidate_dir, vdir, keep, "stage")
 		if not overlaid then
 			return {
@@ -1257,59 +1312,14 @@ function climb.evaluate_clean(
 				error = tostring(overlay_err),
 			}
 		end
-
-		local env: { [string]: string } = {}
-		if eval_opts ~= nil and eval_opts.env ~= nil then
-			for k, v in eval_opts.env do
-				env[k] = v
-			end
-		end
-		env.CLIMB_VERIFY = "1"
-		env.GIT_CEILING_DIRECTORIES = vdir
-		env.TMPDIR = etmp
-		env.TMP = etmp
-		env.TEMP = etmp
-
 		local res = host.sh(eval_command, {
 			cwd = vdir,
 			timeout = timeout_secs,
 			split = true,
 			network = network,
-			env = env,
+			env = build_eval_env(vdir, etmp, eval_opts),
 		})
-		local duration_ms = math.floor((os.clock() - started) * 1000)
-		local out_txt = trim(res.out or "")
-		local err_txt = trim(res.err or "")
-		local combined = if out_txt ~= "" and err_txt ~= "" then err_txt .. "\n" .. out_txt
-			elseif out_txt ~= "" then out_txt else err_txt
-		local tail = tail_chars(combined, OUTPUT_TAIL_MAX)
-		local err_msg: string? = if res.timed_out
-			then ("evaluator timed out after %ds\n%s"):format(timeout_secs, tail)
-			elseif res.code ~= 0 then ("evaluator exited %s\n%s"):format(tostring(res.code), tail)
-			else nil
-		if err_msg then
-			return { ok = false, duration_ms = duration_ms, output_tail = tail, error = err_msg }
-		end
-		local score = climb.parse_score(res.out or "")
-		if score == nil then
-			return {
-				ok = false,
-				duration_ms = duration_ms,
-				output_tail = tail,
-				error = "evaluator exited 0 but printed no finite numeric score\n" .. tail,
-			}
-		end
-		if not climb.score_in_bounds(score, min_score, max_score) then
-			local lo = if min_score ~= nil then climb.format_score(min_score) else "-1e100"
-			local hi = if max_score ~= nil then climb.format_score(max_score) else "1e100"
-			return {
-				ok = false,
-				duration_ms = duration_ms,
-				output_tail = tail,
-				error = ("score %s outside valid bounds [%s, %s]\n%s"):format(climb.format_score(score), lo, hi, tail),
-			}
-		end
-		return { ok = true, score = score, duration_ms = duration_ms, output_tail = tail }
+		return interpret_eval_result(res, math.floor((os.clock() - started) * 1000), timeout_secs, min_score, max_score)
 	end)
 	cleanup_eval_dirs(verify_dir, eval_tmp)
 	if not ok_all then
@@ -1514,6 +1524,135 @@ local function run_stateless_call(M: any, prompt: string, model: string, effort:
 	})
 end
 
+type WorkerTelemetry = {
+	ipc_dir: string,
+	leg_started: number,
+	total_usage: UsageCounts,
+	live_ctx: number,
+	steps: { StepDigest },
+	pending_note: string,
+	turns: number,
+}
+
+local function flush_worker_telemetry(tel: WorkerTelemetry)
+	write_json_atomic(tel.ipc_dir .. "/telemetry.json", {
+		live_context_tokens = tel.live_ctx,
+		usage = tel.total_usage,
+		steps = tel.steps,
+		elapsed_secs = os.clock() - tel.leg_started,
+		turns = tel.turns,
+	})
+end
+
+local function make_worker_eval_fn(ipc_dir: string, keep_list: { string }, eval_wait_secs: number): (string?) -> any
+	local req_seq = 0
+	return function(candidate_path: string?): any
+		req_seq += 1
+		local req_id = ("%d-%d"):format(now_ms(), req_seq)
+		local staged_rel = "stage-" .. req_id
+		local stage_dir = ipc_dir .. "/" .. staged_rel
+		stage_candidate(candidate_path, host.cwd, stage_dir, keep_list)
+		write_json_atomic(ipc_dir .. "/req-" .. req_id .. ".json", {
+			req_id = req_id,
+			staged_rel = staged_rel,
+		})
+		local resp = wait_json_file(ipc_dir .. "/resp-" .. req_id .. ".json", eval_wait_secs, 0.02)
+		remove_tree(stage_dir)
+		if not resp then
+			error("climb_eval timed out waiting for host evaluator", 0)
+		end
+		if not resp.ok then
+			error("climb_eval failed: " .. tostring(resp.error or resp.output_tail), 0)
+		end
+		return resp
+	end
+end
+
+local function install_worker_hooks(M: any, tel: WorkerTelemetry, rates: TokenRates?)
+	local orig_request = M.request
+	M.request = function(system: string, req_steps: { any }, req_model: string?, req_effort: string?, cache_key: string?)
+		local reply = orig_request(system, req_steps, req_model, req_effort, cache_key)
+		local u = reply.usage or {}
+		local ctx_tok = u.initial_input_tokens or u.total_input_tokens or 0
+		if ctx_tok > 0 then
+			tel.live_ctx = ctx_tok
+		end
+		add_usage(tel.total_usage, reply_usage(u, rates), rates)
+		local txt = text_from_reply(reply)
+		if txt ~= "" then
+			tel.pending_note = sanitize_snippet(txt, 220)
+		end
+		flush_worker_telemetry(tel)
+		return reply
+	end
+
+	for _, tool in M.tools do
+		if tool.name == "lua" then
+			tool.run({ code = "for k in pairs(_G) do _G[k] = nil end" })
+		end
+		local orig_tool_run = tool.run
+		local tool_name = tool.name
+		tool.run = function(args: { [string]: any })
+			local summary_src = if tool_name == "lua" and type(args) == "table" and type(args.code) == "string"
+				then args.code
+				else json.encode(args)
+			local started = os.clock()
+			local digest: StepDigest = {
+				note = tel.pending_note,
+				tool = tool_name,
+				command_summary = sanitize_snippet(summary_src, COMMAND_SUMMARY_MAX),
+				output_summary = "",
+				is_code_write = if tool_name == "lua" then climb.is_code_write_lua(summary_src) else false,
+				at_secs = started - tel.leg_started,
+				duration_secs = nil,
+			}
+			tel.pending_note = ""
+			table.insert(tel.steps, digest)
+			flush_worker_telemetry(tel)
+			local out, is_err, extra = orig_tool_run(args)
+			digest.duration_secs = os.clock() - started
+			digest.output_summary = sanitize_snippet(tostring(out or ""), OUTPUT_SUMMARY_MAX)
+			flush_worker_telemetry(tel)
+			return out, is_err, extra
+		end
+	end
+end
+
+local function filter_worker_functions(M: any, ipc_dir: string, keep: { string }, eval_wait_secs: number)
+	local filtered = {}
+	for _, fn in M.functions do
+		if fn.name ~= "climb" and fn.name ~= "agents" and fn.name ~= "agent" and not fn.lead then
+			table.insert(filtered, fn)
+		end
+	end
+	table.insert(filtered, {
+		name = "climb_eval",
+		usage = "climb_eval(path?) -> {ok, score, improved, duration_ms, output}: validates submission files in a clean host checkout and checkpoints any new session best.",
+		run = make_worker_eval_fn(ipc_dir, keep, eval_wait_secs),
+	})
+	M.functions = filtered
+end
+
+local function run_worker_turns(M: any, worker_system: string, talk: any, tel: WorkerTelemetry, ipc_dir: string)
+	while true do
+		tel.turns += 1
+		M.turn(worker_system, talk)
+		flush_worker_telemetry(tel)
+		local finish_resp = ipc_dir .. "/finish-resp.json"
+		rm_f(finish_resp)
+		write_json_atomic(ipc_dir .. "/finish-req.json", {
+			turns = tel.turns,
+			live_context_tokens = tel.live_ctx,
+			elapsed_secs = os.clock() - tel.leg_started,
+		})
+		local decided = wait_json_file(finish_resp, 180, 0.05)
+		if not decided or decided.action ~= "continue" then
+			break
+		end
+		talk:say(decided.message or CONTINUATION_PROMPT)
+	end
+end
+
 local function run_worker_process(
 	M: any,
 	leg_number: number,
@@ -1539,1372 +1678,1431 @@ local function run_worker_process(
 
 	local ipc_dir = (host.env("TMPDIR") :: string? or "/tmp") .. "/climb-ipc"
 	mkdir_p(ipc_dir)
-
-	local keep_list = plan.keep
-	local req_seq = 0
-
-	local function climb_eval_fn(candidate_path: string?): any
-		req_seq += 1
-		local req_id = ("%d-%d"):format(now_ms(), req_seq)
-		local staged_rel = "stage-" .. req_id
-		local stage_dir = ipc_dir .. "/" .. staged_rel
-		stage_candidate(candidate_path, host.cwd, stage_dir, keep_list)
-		write_json_atomic(ipc_dir .. "/req-" .. req_id .. ".json", {
-			req_id = req_id,
-			staged_rel = staged_rel,
-		})
-		local resp = wait_json_file(ipc_dir .. "/resp-" .. req_id .. ".json", eval_wait_secs, 0.02)
-		remove_tree(stage_dir)
-		if not resp then
-			error("climb_eval timed out waiting for host evaluator", 0)
-		end
-		if not resp.ok then
-			error("climb_eval failed: " .. tostring(resp.error or resp.output_tail), 0)
-		end
-		return resp
-	end
-
-	local filtered = {}
-	for _, fn in M.functions do
-		if fn.name ~= "climb" and fn.name ~= "agents" and fn.name ~= "agent" and not fn.lead then
-			table.insert(filtered, fn)
-		end
-	end
-	table.insert(filtered, {
-		name = "climb_eval",
-		usage = "climb_eval(path?) -> {ok, score, improved, duration_ms, output}: validates submission files in a clean host checkout and checkpoints any new session best.",
-		run = climb_eval_fn,
-	})
-	M.functions = filtered
+	filter_worker_functions(M, ipc_dir, plan.keep, eval_wait_secs)
 
 	local worker_system = M.system_prompt()
 	assert(host.write(host.cwd .. "/.climb-ipc-ptr", ipc_dir))
 
-	local leg_started = os.clock()
-	local total_usage = zero_usage()
-	local live_ctx = 0
-	local steps: { StepDigest } = {}
-	local pending_note = ""
-	local turns = 0
-
-	local function flush_telemetry()
-		write_json_atomic(ipc_dir .. "/telemetry.json", {
-			live_context_tokens = live_ctx,
-			usage = total_usage,
-			steps = steps,
-			elapsed_secs = os.clock() - leg_started,
-			turns = turns,
-		})
-	end
-
-	local orig_request = M.request
-	M.request = function(system: string, req_steps: { any }, req_model: string?, req_effort: string?, cache_key: string?)
-		local reply = orig_request(system, req_steps, req_model, req_effort, cache_key)
-		local u = reply.usage or {}
-		local ctx_tok = u.initial_input_tokens or u.total_input_tokens or 0
-		if ctx_tok > 0 then
-			live_ctx = ctx_tok
-		end
-		add_usage(total_usage, reply_usage(u, rates), rates)
-		local txt = text_from_reply(reply)
-		if txt ~= "" then
-			pending_note = sanitize_snippet(txt, 220)
-		end
-		flush_telemetry()
-		return reply
-	end
-
-	for _, tool in M.tools do
-		if tool.name == "lua" then
-			tool.run({ code = "for k in pairs(_G) do _G[k] = nil end" })
-		end
-		local orig_tool_run = tool.run
-		local tool_name = tool.name
-		tool.run = function(args: { [string]: any })
-			local summary_src = if tool_name == "lua" and type(args) == "table" and type(args.code) == "string"
-				then args.code
-				else json.encode(args)
-			local started = os.clock()
-			local digest: StepDigest = {
-				note = pending_note,
-				tool = tool_name,
-				command_summary = sanitize_snippet(summary_src, COMMAND_SUMMARY_MAX),
-				output_summary = "",
-				is_code_write = if tool_name == "lua" then climb.is_code_write_lua(summary_src) else false,
-				at_secs = started - leg_started,
-				duration_secs = nil,
-			}
-			pending_note = ""
-			table.insert(steps, digest)
-			flush_telemetry()
-			local out, is_err, extra = orig_tool_run(args)
-			digest.duration_secs = os.clock() - started
-			digest.output_summary = sanitize_snippet(tostring(out or ""), OUTPUT_SUMMARY_MAX)
-			flush_telemetry()
-			return out, is_err, extra
-		end
-	end
+	local tel: WorkerTelemetry = {
+		ipc_dir = ipc_dir,
+		leg_started = os.clock(),
+		total_usage = zero_usage(),
+		live_ctx = 0,
+		steps = {},
+		pending_note = "",
+		turns = 0,
+	}
+	install_worker_hooks(M, tel, rates)
 
 	local talk = M.Conversation.new(model)
 	talk:say(climb.build_worker_prompt(plan, starting_score, target_hint))
 
-	local ok, run_err = host.timed(leg_max_seconds, function()
-		while true do
-			turns += 1
-			M.turn(worker_system, talk)
-			flush_telemetry()
-			local finish_resp = ipc_dir .. "/finish-resp.json"
-			rm_f(finish_resp)
-			write_json_atomic(ipc_dir .. "/finish-req.json", {
-				turns = turns,
-				live_context_tokens = live_ctx,
-				elapsed_secs = os.clock() - leg_started,
-			})
-			local decided = wait_json_file(finish_resp, 180, 0.05)
-			if not decided or decided.action ~= "continue" then
-				break
-			end
-			talk:say(decided.message or CONTINUATION_PROMPT)
-		end
-	end)
-
+	local ok, run_err = host.timed(leg_max_seconds, run_worker_turns, M, worker_system, talk, tel, ipc_dir)
 	return json.encode({
 		ok = ok,
 		error = if ok then nil else tostring(run_err),
-		turns = turns,
-		usage = total_usage,
-		steps = steps,
-		live_context_tokens = live_ctx,
+		turns = tel.turns,
+		usage = tel.total_usage,
+		steps = tel.steps,
+		live_context_tokens = tel.live_ctx,
 		ipc_dir = ipc_dir,
 	})
 end
 
-function climb.bind(M: any)
-	local api = {}
+type VerifiedSeed = { dir: string, score: number, hash: string }
 
-	local function resolve_eval_opts(
-		plan_net: boolean?,
-		opt_net: boolean?,
-		plan_env: { [string]: string }?,
-		opt_env: { [string]: string }?
-	): EvalOptions
-		local network = if opt_net ~= nil then opt_net elseif plan_net ~= nil then plan_net else (M.shell_network ~= false)
-		return {
-			network = network,
-			env = merge_eval_env(plan_env, opt_env),
-		}
+type RunContext = {
+	M: any,
+	state_dir: string,
+	base_dir: string,
+	best_dir: string,
+	plan: Plan,
+	state: RunState,
+	workers: number,
+	swarm_mode: SwarmMode,
+	apply: boolean,
+	referee_enabled: boolean,
+	plateau_threshold: number,
+	referee_wall_secs: number,
+	min_calls_referee: number,
+	context_window_override: number?,
+	worker_effort: string?,
+	referee_effort: string,
+	referee_model_override: string?,
+	run_eval_opts: EvalOptions,
+	max_concurrent_evals: number?,
+	eval_wait_secs: number,
+	models: { string },
+	rates: TokenRates?,
+	leg_max_requests: number,
+	leg_max_output: number?,
+	leg_max_seconds: number,
+	leg_budget_usd: number?,
+	max_requests_opt: number?,
+	max_output_opt: number?,
+	max_seconds_opt: number?,
+	budget_usd_opt: number?,
+	max_legs: number?,
+	verified_seeds: { VerifiedSeed },
+	run_started: number,
+	next_leg_number: number,
+	legs_launched: number,
+	slots: { SlotState },
+	children: { [number]: ChildEntry },
+	active_spawns: number,
+	eval_queue: { PendingEval },
+	active_evals: number,
+}
+
+local function resolve_eval_opts(
+	M: any,
+	plan_net: boolean?,
+	opt_net: boolean?,
+	plan_env: { [string]: string }?,
+	opt_env: { [string]: string }?
+): EvalOptions
+	local network = if opt_net ~= nil then opt_net elseif plan_net ~= nil then plan_net else (M.shell_network ~= false)
+	return {
+		network = network,
+		env = merge_eval_env(plan_env, opt_env),
+	}
+end
+
+local function parse_init_keep(raw_keep: any): { string }
+	local keep: { string } = {}
+	if type(raw_keep) == "string" then
+		table.insert(keep, climb.validate_keep_path(raw_keep))
+	elseif type(raw_keep) == "table" then
+		for _, item in raw_keep do
+			table.insert(keep, climb.validate_keep_path(item))
+		end
+	else
+		error("climb.init: keep must be a file path or list of file paths", 0)
+	end
+	assert(#keep > 0, "climb.init: keep must list at least one file")
+	return keep
+end
+
+local function build_init_plan(opts: { [string]: any }, keep: { string }, direction: Direction, eval_timeout: number,
+	min_score: number?, max_score: number?, eval_network: boolean?, eval_env: { [string]: string }?,
+	baseline_score: number): Plan
+	local goal = if type(opts.goal) == "string" and trim(opts.goal) ~= ""
+		then trim(opts.goal)
+		else ("%s %s"):format(direction, table.concat(keep, ", "))
+	local targets: { number } = {}
+	if type(opts.targets) == "table" then
+		for _, v in opts.targets do
+			table.insert(targets, v)
+		end
+	end
+	local plan: Plan = {
+		goal = goal,
+		keep = keep,
+		eval_command = trim(opts.eval),
+		direction = direction,
+		unit = if type(opts.unit) == "string" then trim(opts.unit) else "",
+		baseline_score = baseline_score,
+		hint_first_leg = opts.hint_first_leg == true,
+		targets = targets,
+		min_score = min_score,
+		max_score = max_score,
+		eval_timeout_secs = eval_timeout,
+		eval_network = eval_network,
+		eval_env = eval_env,
+		leg_max_requests = opts.leg_max_requests,
+		max_requests = opts.max_requests,
+		leg_max_output_tokens = opts.leg_max_output_tokens,
+		max_output_tokens = opts.max_output_tokens,
+		leg_max_seconds = opts.leg_max_seconds,
+		max_seconds = opts.max_seconds,
+		leg_budget_usd = opts.leg_budget_usd,
+		budget_usd = opts.budget_usd,
+		rates = opts.rates,
+	}
+	validate_plan(plan)
+	return plan
+end
+
+local function climb_init(M: any, opts: { [string]: any })
+	assert(type(opts) == "table", "climb.init expects an options table")
+	local state_dir = normalize_state_dir(opts.state_dir)
+	local keep = parse_init_keep(opts.keep)
+	assert(type(opts.eval) == "string" and trim(opts.eval) ~= "", "climb.init: eval command is required")
+	assert(type(opts.direction) == "string", "climb.init: direction ('minimize' or 'maximize') is required")
+	local direction = climb.parse_direction(opts.direction)
+	local eval_timeout = if opts.eval_timeout_secs ~= nil then opts.eval_timeout_secs else DEFAULT_EVAL_TIMEOUT_SECS
+	assert(type(eval_timeout) == "number" and eval_timeout >= 1, "eval_timeout_secs must be >= 1")
+	local min_score: number? = opts.min_score
+	local max_score: number? = opts.max_score
+	validate_score_bounds(min_score, max_score)
+	local eval_network: boolean? = opts.eval_network
+	assert(eval_network == nil or type(eval_network) == "boolean", "eval_network must be a boolean")
+	local eval_env = normalize_eval_env(opts.eval_env)
+	local init_eval_opts = resolve_eval_opts(M, eval_network, nil, eval_env, nil)
+
+	local base_dir = state_dir .. "/base"
+	copy_clean_tree(host.cwd, base_dir, state_dir)
+
+	local baseline = climb.evaluate_clean(
+		base_dir, base_dir, keep, trim(opts.eval), host.copies, eval_timeout, min_score, max_score, init_eval_opts)
+	if not baseline.ok or baseline.score == nil then
+		remove_tree(base_dir)
+		error("climb.init baseline eval failed: " .. tostring(baseline.error), 0)
 	end
 
-	function api.init(opts: { [string]: any })
-		assert(type(opts) == "table", "climb.init expects an options table")
-		local state_dir = normalize_state_dir(opts.state_dir)
-		local keep: { string } = {}
-		if type(opts.keep) == "string" then
-			table.insert(keep, climb.validate_keep_path(opts.keep))
-		elseif type(opts.keep) == "table" then
-			for _, item in opts.keep do
-				table.insert(keep, climb.validate_keep_path(item))
-			end
+	local plan = build_init_plan(
+		opts, keep, direction, eval_timeout, min_score, max_score, eval_network, eval_env, baseline.score)
+	for _, sub in { "islands", "legs", "history.jsonl", "eval_events.jsonl", "best" } do
+		remove_tree(state_dir .. "/" .. sub)
+	end
+	local best_dir = state_dir .. "/best"
+	mkdir_p(best_dir)
+	climb.overlay_keep_files(base_dir, best_dir, keep, "checkpoint")
+	write_json_atomic(state_dir .. "/plan.json", plan)
+
+	local state: RunState = {
+		incumbent_score = baseline.score,
+		incumbent_leg = nil,
+		pool_consecutive_stalls = 0,
+		total_usage = zero_usage(),
+		islands = {},
+		completed_legs = {},
+	}
+	write_json_atomic(state_dir .. "/state.json", state)
+	host.log(("climb: initialized %s · baseline = %s%s (%dms)")
+		:format(state_dir, climb.format_score(baseline.score), unit_pad(plan.unit), baseline.duration_ms))
+	return { plan = plan, state = state, baseline_ms = baseline.duration_ms }
+end
+
+local function climb_eval(M: any, target: string?, state_dir_opt: string?)
+	local state_dir = normalize_state_dir(state_dir_opt)
+	local plan = load_plan(state_dir)
+	local which = if target == nil or target == "" then "best" else target
+	local cleanup_dir: string? = nil
+	local eval_opts = resolve_eval_opts(M, plan.eval_network, nil, plan.eval_env, nil)
+	local ok_ev, outcome_or_err = host.try(function(): EvalOutcome
+		local cand_dir: string
+		if which == "best" then
+			cand_dir = state_dir .. "/best"
+		elseif which == "workspace" then
+			cand_dir = host.cwd
 		else
-			error("climb.init: keep must be a file path or list of file paths", 0)
-		end
-		assert(#keep > 0, "climb.init: keep must list at least one file")
-		assert(type(opts.eval) == "string" and trim(opts.eval) ~= "", "climb.init: eval command is required")
-		assert(type(opts.direction) == "string", "climb.init: direction ('minimize' or 'maximize') is required")
-		local direction = climb.parse_direction(opts.direction)
-		local eval_timeout = if opts.eval_timeout_secs ~= nil then opts.eval_timeout_secs else DEFAULT_EVAL_TIMEOUT_SECS
-		assert(type(eval_timeout) == "number" and eval_timeout >= 1, "eval_timeout_secs must be >= 1")
-		local min_score: number? = if opts.min_score ~= nil then opts.min_score else nil
-		local max_score: number? = if opts.max_score ~= nil then opts.max_score else nil
-		validate_score_bounds(min_score, max_score)
-		local eval_network: boolean? = if opts.eval_network ~= nil then opts.eval_network else nil
-		assert(eval_network == nil or type(eval_network) == "boolean", "eval_network must be a boolean")
-		local eval_env = normalize_eval_env(opts.eval_env)
-		local init_eval_opts = resolve_eval_opts(eval_network, nil, eval_env, nil)
-
-		local base_dir = state_dir .. "/base"
-		copy_clean_tree(host.cwd, base_dir, state_dir)
-
-		local baseline = climb.evaluate_clean(base_dir, base_dir, keep, trim(opts.eval), host.copies, eval_timeout, min_score, max_score, init_eval_opts)
-		if not baseline.ok or baseline.score == nil then
-			remove_tree(base_dir)
-			error("climb.init baseline eval failed: " .. tostring(baseline.error), 0)
-		end
-
-		local goal = if type(opts.goal) == "string" and trim(opts.goal) ~= ""
-			then trim(opts.goal)
-			else ("%s %s"):format(direction, table.concat(keep, ", "))
-		local targets: { number } = {}
-		if type(opts.targets) == "table" then
-			for _, v in opts.targets do
-				table.insert(targets, v)
-			end
-		end
-
-		local plan: Plan = {
-			goal = goal,
-			keep = keep,
-			eval_command = trim(opts.eval),
-			direction = direction,
-			unit = if type(opts.unit) == "string" then trim(opts.unit) else "",
-			baseline_score = baseline.score,
-			hint_first_leg = opts.hint_first_leg == true,
-			targets = targets,
-			min_score = min_score,
-			max_score = max_score,
-			eval_timeout_secs = eval_timeout,
-			eval_network = eval_network,
-			eval_env = eval_env,
-			leg_max_requests = opts.leg_max_requests,
-			max_requests = opts.max_requests,
-			leg_max_output_tokens = opts.leg_max_output_tokens,
-			max_output_tokens = opts.max_output_tokens,
-			leg_max_seconds = opts.leg_max_seconds,
-			max_seconds = opts.max_seconds,
-			leg_budget_usd = opts.leg_budget_usd,
-			budget_usd = opts.budget_usd,
-			rates = opts.rates,
-		}
-		validate_plan(plan)
-
-		for _, sub in { "islands", "legs", "history.jsonl", "eval_events.jsonl", "best" } do
-			remove_tree(state_dir .. "/" .. sub)
-		end
-		local best_dir = state_dir .. "/best"
-		mkdir_p(best_dir)
-		climb.overlay_keep_files(base_dir, best_dir, keep, "checkpoint")
-		write_json_atomic(state_dir .. "/plan.json", plan)
-
-		local state: RunState = {
-			incumbent_score = baseline.score,
-			incumbent_leg = nil,
-			pool_consecutive_stalls = 0,
-			total_usage = zero_usage(),
-			islands = {},
-			completed_legs = {},
-		}
-		write_json_atomic(state_dir .. "/state.json", state)
-		host.log(("climb: initialized %s · baseline = %s%s (%dms)")
-			:format(state_dir, climb.format_score(baseline.score), unit_pad(plan.unit), baseline.duration_ms))
-		return { plan = plan, state = state, baseline_ms = baseline.duration_ms }
-	end
-
-	function api.eval(target: string?, state_dir_opt: string?)
-		local state_dir = normalize_state_dir(state_dir_opt)
-		local plan = load_plan(state_dir)
-		local which = if target == nil or target == "" then "best" else target
-		local cleanup_dir: string? = nil
-		local eval_opts = resolve_eval_opts(plan.eval_network, nil, plan.eval_env, nil)
-		local ok_ev, outcome_or_err = host.try(function(): EvalOutcome
-			local cand_dir: string
-			if which == "best" then
-				cand_dir = state_dir .. "/best"
-			elseif which == "workspace" then
-				cand_dir = host.cwd
+			local resolved = if which:sub(1, 1) == "/" then which else host.cwd .. "/" .. which
+			local st = host.stat(resolved)
+			assert(st, "candidate path not found: " .. which)
+			if st.type == "dir" then
+				cand_dir = resolved
 			else
-				local resolved = if which:sub(1, 1) == "/" then which else host.cwd .. "/" .. which
-				local st = host.stat(resolved)
-				assert(st, "candidate path not found: " .. which)
-				if st.type == "dir" then
-					cand_dir = resolved
-				else
-					local mk = host.sh(("mkdir -p -- %s && mktemp -d %s/climb-eval-stage-XXXXXX"):format(
-						quoted(host.copies), quoted(host.copies)), { timeout = 30, split = true })
-					assert(mk.code == 0, "mktemp failed for eval stage: " .. trim(mk.err or mk.out))
-					local stage = trim(mk.out or "")
-					assert(stage ~= "", "mktemp returned empty stage path")
-					cleanup_dir = stage
-					stage_candidate(which, host.cwd, stage, plan.keep)
-					cand_dir = stage
-				end
+				local mk = host.sh(("mkdir -p -- %s && mktemp -d %s/climb-eval-stage-XXXXXX"):format(
+					quoted(host.copies), quoted(host.copies)), { timeout = 30, split = true })
+				assert(mk.code == 0, "mktemp failed for eval stage: " .. trim(mk.err or mk.out))
+				local stage = trim(mk.out or "")
+				assert(stage ~= "", "mktemp returned empty stage path")
+				cleanup_dir = stage
+				stage_candidate(which, host.cwd, stage, plan.keep)
+				cand_dir = stage
 			end
-			return climb.evaluate_clean(
-				state_dir .. "/base", cand_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-				plan.min_score, plan.max_score, eval_opts)
+		end
+		return climb.evaluate_clean(
+			state_dir .. "/base", cand_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+			plan.min_score, plan.max_score, eval_opts)
+	end)
+	if cleanup_dir then
+		remove_tree(cleanup_dir)
+	end
+	if not ok_ev then
+		error(outcome_or_err, 0)
+	end
+	local outcome = outcome_or_err
+	return {
+		target = which,
+		ok = outcome.ok,
+		score = outcome.score,
+		duration_ms = outcome.duration_ms,
+		output_tail = outcome.output_tail,
+		error = outcome.error,
+	}
+end
+
+local function climb_status(state_dir_opt: string?)
+	local state_dir = normalize_state_dir(state_dir_opt)
+	local plan = load_plan(state_dir)
+	local state = load_state(state_dir)
+	return {
+		state_dir = state_dir,
+		goal = plan.goal,
+		keep = plan.keep,
+		direction = plan.direction,
+		unit = plan.unit,
+		baseline_score = plan.baseline_score,
+		incumbent_score = state.incumbent_score,
+		incumbent_leg = state.incumbent_leg,
+		pool_consecutive_stalls = state.pool_consecutive_stalls,
+		total_usage = state.total_usage,
+		islands = state.islands,
+		completed_legs = #state.completed_legs,
+	}
+end
+
+local function parse_run_models(M: any, raw_models: any): { string }
+	local models: { string } = {}
+	if type(raw_models) == "string" and raw_models ~= "" then
+		table.insert(models, raw_models)
+	elseif type(raw_models) == "table" then
+		for _, m in raw_models do
+			if type(m) == "string" and m ~= "" then
+				table.insert(models, m)
+			end
+		end
+	end
+	if #models == 0 then
+		table.insert(models, M.agent_model or M.model)
+	end
+	assert(#models > 0, "climb.run requires at least one model")
+	return models
+end
+
+local function verify_seed_dirs(
+	state_dir: string,
+	base_dir: string,
+	plan: Plan,
+	state: RunState,
+	run_eval_opts: EvalOptions,
+	apply: boolean,
+	seed_dirs: any
+): { VerifiedSeed }
+	local verified: { VerifiedSeed } = {}
+	if type(seed_dirs) ~= "table" then
+		return verified
+	end
+	for idx, seed_dir in seed_dirs do
+		local ev = climb.evaluate_clean(
+			base_dir, seed_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+			plan.min_score, plan.max_score, run_eval_opts)
+		assert(ev.ok and ev.score ~= nil, ("seed #%d (%s) failed eval: %s"):format(idx, tostring(seed_dir), tostring(ev.error)))
+		local h = climb.hash_keep_files(seed_dir, plan.keep)
+		host.log(("climb: verified seed #%d (%s) -> %s%s")
+			:format(idx, seed_dir, climb.format_score(ev.score), unit_pad(plan.unit)))
+		if climb.is_better(plan.direction, ev.score, state.incumbent_score) then
+			promote_incumbent(state_dir, seed_dir, plan.keep, apply)
+			state.incumbent_score = ev.score
+		end
+		table.insert(verified, { dir = seed_dir, score = ev.score, hash = h })
+	end
+	return verified
+end
+
+local function ensure_run_islands(
+	state_dir: string,
+	best_dir: string,
+	plan: Plan,
+	state: RunState,
+	workers: number,
+	verified_seeds: { VerifiedSeed }
+)
+	while #state.islands < workers do
+		local island_id = #state.islands + 1
+		local ibest = island_best_dir(state_dir, island_id)
+		mkdir_p(ibest)
+		local init_score, init_hash
+		if #verified_seeds == 0 then
+			climb.overlay_keep_files(best_dir, ibest, plan.keep, "checkpoint")
+			init_score = state.incumbent_score
+			init_hash = climb.hash_keep_files(ibest, plan.keep)
+		else
+			local seed = verified_seeds[((island_id - 1) % #verified_seeds) + 1]
+			climb.overlay_keep_files(seed.dir, ibest, plan.keep, "checkpoint")
+			init_score = seed.score
+			init_hash = seed.hash
+		end
+		table.insert(state.islands, {
+			island = island_id,
+			best_score = init_score,
+			best_hash = init_hash,
+			legs_completed = 0,
+			consecutive_stalls = 0,
+			usage = zero_usage(),
+			score_history = { init_score },
+		})
+	end
+	write_json_atomic(state_dir .. "/state.json", state)
+end
+
+local function initial_run_slots(state: RunState, workers: number): (number, { SlotState })
+	local next_leg_number = #state.completed_legs + 1
+	for _, rec in state.completed_legs do
+		next_leg_number = math.max(next_leg_number, rec.leg + 1)
+	end
+	local slots: { SlotState } = {}
+	for i = 1, workers do
+		slots[i] = { phase = "idle" :: "idle" }
+	end
+	return next_leg_number, slots
+end
+
+local function new_run_context(M: any, opts: { [string]: any }): RunContext
+	local state_dir = normalize_state_dir(opts.state_dir)
+	local plan, state = load_plan(state_dir), load_state(state_dir)
+	local base_dir, best_dir = state_dir .. "/base", state_dir .. "/best"
+	local workers: number = if type(opts.workers) == "number" then math.floor(opts.workers) else 1
+	assert(workers >= 1 and workers <= 16, "workers must be between 1 and 16")
+	local swarm_mode: SwarmMode = if type(opts.swarm_mode) == "string" then climb.parse_swarm_mode(opts.swarm_mode) else "greedy"
+	local apply = opts.apply ~= false
+	local run_eval_net: boolean? = opts.eval_network
+	assert(run_eval_net == nil or type(run_eval_net) == "boolean", "eval_network must be a boolean")
+	local run_eval_opts = resolve_eval_opts(M, plan.eval_network, run_eval_net, plan.eval_env, normalize_eval_env(opts.eval_env))
+	local max_concurrent_evals: number? = nil
+	if opts.max_concurrent_evals ~= nil then
+		assert(type(opts.max_concurrent_evals) == "number" and opts.max_concurrent_evals >= 1, "max_concurrent_evals must be >= 1")
+		max_concurrent_evals = math.floor(opts.max_concurrent_evals)
+	end
+	local eval_slots = if max_concurrent_evals ~= nil then math.min(workers, max_concurrent_evals) else workers
+	local max_requests_opt = opts.max_requests or plan.max_requests
+	local max_output_opt = opts.max_output_tokens or plan.max_output_tokens
+	local max_seconds_opt = opts.max_seconds or plan.max_seconds
+	local budget_usd_opt = opts.budget_usd or plan.budget_usd
+	local has_total_cap = max_requests_opt ~= nil or max_output_opt ~= nil or max_seconds_opt ~= nil or budget_usd_opt ~= nil
+	local verified_seeds = verify_seed_dirs(state_dir, base_dir, plan, state, run_eval_opts, apply, opts.seed_dirs)
+	ensure_run_islands(state_dir, best_dir, plan, state, workers, verified_seeds)
+	local next_leg_number, slots = initial_run_slots(state, workers)
+	return {
+		M = M, state_dir = state_dir, base_dir = base_dir, best_dir = best_dir, plan = plan, state = state,
+		workers = workers, swarm_mode = swarm_mode, apply = apply, referee_enabled = opts.referee ~= false,
+		plateau_threshold = if type(opts.plateau_threshold) == "number" then opts.plateau_threshold else DEFAULT_PLATEAU_THRESHOLD,
+		referee_wall_secs = if type(opts.referee_wall_secs) == "number" then opts.referee_wall_secs else DEFAULT_REFEREE_WALL_SECS,
+		min_calls_referee = if type(opts.min_calls_before_referee) == "number" then opts.min_calls_before_referee else DEFAULT_MIN_CALLS_BEFORE_REFEREE,
+		context_window_override = if type(opts.context_window) == "number" then math.max(20000, opts.context_window) else nil,
+		worker_effort = if type(opts.effort) == "string" then opts.effort else M.effort,
+		referee_effort = if type(opts.referee_effort) == "string" then opts.referee_effort else "medium",
+		referee_model_override = if type(opts.referee_model) == "string" and opts.referee_model ~= "" then opts.referee_model else nil,
+		run_eval_opts = run_eval_opts, max_concurrent_evals = max_concurrent_evals,
+		eval_wait_secs = math.ceil(workers / eval_slots) * plan.eval_timeout_secs + 120,
+		models = parse_run_models(M, opts.models), rates = opts.rates or plan.rates,
+		leg_max_requests = opts.leg_max_requests or plan.leg_max_requests or DEFAULT_LEG_MAX_REQUESTS,
+		leg_max_output = opts.leg_max_output_tokens or plan.leg_max_output_tokens,
+		leg_max_seconds = opts.leg_max_seconds or plan.leg_max_seconds or DEFAULT_LEG_MAX_SECONDS,
+		leg_budget_usd = opts.leg_budget_usd or plan.leg_budget_usd,
+		max_requests_opt = max_requests_opt, max_output_opt = max_output_opt,
+		max_seconds_opt = max_seconds_opt, budget_usd_opt = budget_usd_opt,
+		max_legs = if type(opts.max_legs) == "number" then opts.max_legs elseif not has_total_cap then 5 * workers else nil,
+		verified_seeds = verified_seeds, run_started = os.clock(),
+		next_leg_number = next_leg_number, legs_launched = 0, slots = slots,
+		children = {}, active_spawns = 0, eval_queue = {}, active_evals = 0,
+	}
+end
+
+local function can_spawn_eval(ctx: RunContext): boolean
+	if ctx.active_spawns >= MAX_ACTIVE_SPAWNS then
+		return false
+	end
+	return ctx.max_concurrent_evals == nil or ctx.active_evals < ctx.max_concurrent_evals
+end
+
+local function dispatch_queued_evals(ctx: RunContext)
+	while #ctx.eval_queue > 0 and can_spawn_eval(ctx) do
+		local item = table.remove(ctx.eval_queue, 1) :: PendingEval
+		local stage_copy = item.stage_dir
+		local plan = ctx.plan
+		local base_dir = ctx.base_dir
+		local eval_opts = ctx.run_eval_opts
+		local eval_child = host.spawn(function()
+			return json.encode(climb.evaluate_clean(
+				base_dir, stage_copy, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+				plan.min_score, plan.max_score, eval_opts))
 		end)
-		if cleanup_dir then
-			remove_tree(cleanup_dir)
-		end
-		if not ok_ev then
-			error(outcome_or_err, 0)
-		end
-		local outcome = outcome_or_err
-		return {
-			target = which,
-			ok = outcome.ok,
-			score = outcome.score,
-			duration_ms = outcome.duration_ms,
-			output_tail = outcome.output_tail,
-			error = outcome.error,
-		}
+		ctx.active_spawns += 1
+		ctx.active_evals += 1
+		item.leg.eval_children[eval_child] = true
+		ctx.children[eval_child] = { kind = "eval", leg = item.leg, req_id = item.req_id, stage_dir = stage_copy }
 	end
+end
 
-	function api.status(state_dir_opt: string?)
-		local state_dir = normalize_state_dir(state_dir_opt)
-		local plan = load_plan(state_dir)
-		local state = load_state(state_dir)
-		return {
-			state_dir = state_dir,
-			goal = plan.goal,
-			keep = plan.keep,
-			direction = plan.direction,
-			unit = plan.unit,
-			baseline_score = plan.baseline_score,
-			incumbent_score = state.incumbent_score,
-			incumbent_leg = state.incumbent_leg,
-			pool_consecutive_stalls = state.pool_consecutive_stalls,
-			total_usage = state.total_usage,
-			islands = state.islands,
-			completed_legs = #state.completed_legs,
-		}
+local function live_caps(ctx: RunContext): (number?, number?, number?, number?)
+	local ok_disk, disk = pcall(load_plan, ctx.state_dir)
+	local dp = if ok_disk then disk else ctx.plan
+	return dp.max_requests or ctx.max_requests_opt,
+		dp.max_output_tokens or ctx.max_output_opt,
+		dp.max_seconds or ctx.max_seconds_opt,
+		dp.budget_usd or ctx.budget_usd_opt
+end
+
+local function pool_live_usage(ctx: RunContext): UsageCounts
+	local total = copy_usage(ctx.state.total_usage)
+	for _, slot in ctx.slots do
+		if slot.phase == "running" then
+			add_usage(total, leg_usage(slot.leg, ctx.rates), ctx.rates)
+		end
 	end
+	return total
+end
 
-	function api.run(opts_raw: { [string]: any }?)
-		local opts: { [string]: any } = opts_raw or {}
-		local state_dir = normalize_state_dir(opts.state_dir)
-		local plan = load_plan(state_dir)
-		local state = load_state(state_dir)
-		local base_dir = state_dir .. "/base"
-		local best_dir = state_dir .. "/best"
+local function slot_budget_exceeded(ctx: RunContext, slot_idx: number): boolean
+	local cap_req, cap_out, cap_sec, cap_usd = live_caps(ctx)
+	local elapsed = os.clock() - ctx.run_started
+	if ctx.swarm_mode ~= "isolated" then
+		return usage_over_cap(pool_live_usage(ctx), elapsed, cap_req, cap_out, cap_sec, cap_usd, ctx.rates)
+	end
+	local u = copy_usage(ctx.state.islands[slot_idx].usage)
+	local slot = ctx.slots[slot_idx]
+	if slot.phase == "running" then
+		add_usage(u, leg_usage(slot.leg, ctx.rates), ctx.rates)
+	end
+	return usage_over_cap(
+		u,
+		elapsed,
+		if cap_req ~= nil then math.max(1, math.floor(cap_req / ctx.workers)) else nil,
+		if cap_out ~= nil then math.max(1, math.floor(cap_out / ctx.workers)) else nil,
+		cap_sec,
+		if cap_usd ~= nil then cap_usd / ctx.workers else nil,
+		ctx.rates
+	)
+end
 
-		local workers: number = if type(opts.workers) == "number" then math.floor(opts.workers) else 1
-		assert(workers >= 1 and workers <= 16, "workers must be between 1 and 16")
-		local swarm_mode: SwarmMode = if type(opts.swarm_mode) == "string" then climb.parse_swarm_mode(opts.swarm_mode) else "greedy"
-		local apply = opts.apply ~= false
-		local referee_enabled = opts.referee ~= false
-		local plateau_threshold: number = if type(opts.plateau_threshold) == "number" then opts.plateau_threshold else DEFAULT_PLATEAU_THRESHOLD
-		local referee_wall_secs: number = if type(opts.referee_wall_secs) == "number" then opts.referee_wall_secs else DEFAULT_REFEREE_WALL_SECS
-		local min_calls_referee: number = if type(opts.min_calls_before_referee) == "number" then opts.min_calls_before_referee else DEFAULT_MIN_CALLS_BEFORE_REFEREE
-		local context_window_override: number? = if type(opts.context_window) == "number" then math.max(20000, opts.context_window) else nil
-		local worker_effort = if type(opts.effort) == "string" then opts.effort else M.effort
-		local referee_effort = if type(opts.referee_effort) == "string" then opts.referee_effort else "medium"
-		local referee_model_override = if type(opts.referee_model) == "string" and opts.referee_model ~= "" then opts.referee_model else nil
-		local run_eval_net: boolean? = if opts.eval_network ~= nil then opts.eval_network else nil
-		assert(run_eval_net == nil or type(run_eval_net) == "boolean", "eval_network must be a boolean")
-		local run_eval_opts = resolve_eval_opts(plan.eval_network, run_eval_net, plan.eval_env, normalize_eval_env(opts.eval_env))
-		local max_concurrent_evals: number? = nil
-		if opts.max_concurrent_evals ~= nil then
-			assert(type(opts.max_concurrent_evals) == "number" and opts.max_concurrent_evals >= 1, "max_concurrent_evals must be >= 1")
-			max_concurrent_evals = math.floor(opts.max_concurrent_evals)
-		end
-		local eval_slots = if max_concurrent_evals ~= nil then math.min(workers, max_concurrent_evals) else workers
-		local eval_wait_secs = math.ceil(workers / eval_slots) * plan.eval_timeout_secs + 120
-
-		local models: { string } = {}
-		if type(opts.models) == "string" and opts.models ~= "" then
-			table.insert(models, opts.models)
-		elseif type(opts.models) == "table" then
-			for _, m in opts.models do
-				if type(m) == "string" and m ~= "" then
-					table.insert(models, m)
-				end
-			end
-		end
-		if #models == 0 then
-			table.insert(models, M.agent_model or M.model)
-		end
-
-		local rates: TokenRates? = opts.rates or plan.rates
-		local leg_max_requests = opts.leg_max_requests or plan.leg_max_requests or DEFAULT_LEG_MAX_REQUESTS
-		local leg_max_output = opts.leg_max_output_tokens or plan.leg_max_output_tokens
-		local leg_max_seconds = opts.leg_max_seconds or plan.leg_max_seconds or DEFAULT_LEG_MAX_SECONDS
-		local leg_budget_usd = opts.leg_budget_usd or plan.leg_budget_usd
-		local max_requests_opt = opts.max_requests or plan.max_requests
-		local max_output_opt = opts.max_output_tokens or plan.max_output_tokens
-		local max_seconds_opt = opts.max_seconds or plan.max_seconds
-		local budget_usd_opt = opts.budget_usd or plan.budget_usd
-		local has_total_cap = max_requests_opt ~= nil or max_output_opt ~= nil or max_seconds_opt ~= nil or budget_usd_opt ~= nil
-		local max_legs: number? = if type(opts.max_legs) == "number" then opts.max_legs elseif not has_total_cap then 5 * workers else nil
-
-		local verified_seeds: { { dir: string, score: number, hash: string } } = {}
-		if type(opts.seed_dirs) == "table" then
-			for idx, seed_dir in opts.seed_dirs do
-				local ev = climb.evaluate_clean(
-					base_dir, seed_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-					plan.min_score, plan.max_score, run_eval_opts)
-				assert(ev.ok and ev.score ~= nil, ("seed #%d (%s) failed eval: %s"):format(idx, tostring(seed_dir), tostring(ev.error)))
-				local h = climb.hash_keep_files(seed_dir, plan.keep)
-				host.log(("climb: verified seed #%d (%s) -> %s%s")
-					:format(idx, seed_dir, climb.format_score(ev.score), unit_pad(plan.unit)))
-				if climb.is_better(plan.direction, ev.score, state.incumbent_score) then
-					promote_incumbent(state_dir, seed_dir, plan.keep, apply)
-					state.incumbent_score = ev.score
-				end
-				table.insert(verified_seeds, { dir = seed_dir, score = ev.score, hash = h })
-			end
-		end
-
-		while #state.islands < workers do
-			local island_id = #state.islands + 1
-			local ibest = island_best_dir(state_dir, island_id)
-			mkdir_p(ibest)
-			local init_score, init_hash
-			if #verified_seeds == 0 then
-				climb.overlay_keep_files(best_dir, ibest, plan.keep, "checkpoint")
-				init_score = state.incumbent_score
-				init_hash = climb.hash_keep_files(ibest, plan.keep)
-			else
-				local seed = verified_seeds[((island_id - 1) % #verified_seeds) + 1]
-				climb.overlay_keep_files(seed.dir, ibest, plan.keep, "checkpoint")
-				init_score = seed.score
-				init_hash = seed.hash
-			end
-			table.insert(state.islands, {
-				island = island_id,
-				best_score = init_score,
-				best_hash = init_hash,
-				legs_completed = 0,
-				consecutive_stalls = 0,
-				usage = zero_usage(),
-				score_history = { init_score },
-			})
-		end
-		write_json_atomic(state_dir .. "/state.json", state)
-
-		local run_started = os.clock()
-		local next_leg_number = #state.completed_legs + 1
-		for _, rec in state.completed_legs do
-			next_leg_number = math.max(next_leg_number, rec.leg + 1)
-		end
-		local legs_launched = 0
-
-		local slots: { SlotState } = {}
-		for i = 1, workers do
-			slots[i] = { phase = "idle" }
-		end
-
-		local children: { [number]: ChildEntry } = {}
-		local active_spawns = 0
-		local eval_queue: { PendingEval } = {}
-		local active_evals = 0
-
-		local function can_spawn_eval(): boolean
-			if active_spawns >= MAX_ACTIVE_SPAWNS then
-				return false
-			end
-			return max_concurrent_evals == nil or active_evals < max_concurrent_evals
-		end
-
-		local function dispatch_queued_evals()
-			while #eval_queue > 0 and can_spawn_eval() do
-				local item = table.remove(eval_queue, 1) :: PendingEval
-				local stage_copy = item.stage_dir
-				local eval_child = host.spawn(function()
-					return json.encode(climb.evaluate_clean(
-						base_dir, stage_copy, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-						plan.min_score, plan.max_score, run_eval_opts))
-				end)
-				active_spawns += 1
-				active_evals += 1
-				item.leg.eval_children[eval_child] = true
-				children[eval_child] = { kind = "eval", leg = item.leg, req_id = item.req_id, stage_dir = stage_copy }
-			end
-		end
-
-		local function live_caps(): (number?, number?, number?, number?)
-			local ok_disk, disk = pcall(load_plan, state_dir)
-			local dp = if ok_disk then disk else plan
-			return dp.max_requests or max_requests_opt,
-				dp.max_output_tokens or max_output_opt,
-				dp.max_seconds or max_seconds_opt,
-				dp.budget_usd or budget_usd_opt
-		end
-
-		local function pool_live_usage(): UsageCounts
-			local total = copy_usage(state.total_usage)
-			for _, slot in slots do
-				if slot.phase == "running" then
-					add_usage(total, leg_usage(slot.leg, rates), rates)
-				end
-			end
-			return total
-		end
-
-		local function slot_budget_exceeded(slot_idx: number): boolean
-			local cap_req, cap_out, cap_sec, cap_usd = live_caps()
-			local elapsed = os.clock() - run_started
-			if swarm_mode ~= "isolated" then
-				return usage_over_cap(pool_live_usage(), elapsed, cap_req, cap_out, cap_sec, cap_usd, rates)
-			end
-			local u = copy_usage(state.islands[slot_idx].usage)
-			local slot = slots[slot_idx]
+local function slot_budget_decision(ctx: RunContext, slot_idx: number): BudgetDecision
+	local cap_req, cap_out, cap_sec, cap_usd = live_caps(ctx)
+	local elapsed = os.clock() - ctx.run_started
+	if cap_sec ~= nil and elapsed >= cap_sec then
+		return "exhausted"
+	end
+	if ctx.swarm_mode == "isolated" then
+		return if slot_budget_exceeded(ctx, slot_idx) then "exhausted" else "grant"
+	end
+	local sib_req: { number } = {}
+	local sib_out: { number } = {}
+	local sib_usd: { number } = {}
+	for i, slot in ctx.slots do
+		if i ~= slot_idx then
 			if slot.phase == "running" then
-				add_usage(u, leg_usage(slot.leg, rates), rates)
-			end
-			return usage_over_cap(
-				u,
-				elapsed,
-				if cap_req ~= nil then math.max(1, math.floor(cap_req / workers)) else nil,
-				if cap_out ~= nil then math.max(1, math.floor(cap_out / workers)) else nil,
-				cap_sec,
-				if cap_usd ~= nil then cap_usd / workers else nil,
-				rates
-			)
-		end
-
-		local function slot_budget_decision(slot_idx: number): BudgetDecision
-			local cap_req, cap_out, cap_sec, cap_usd = live_caps()
-			local elapsed = os.clock() - run_started
-			if cap_sec ~= nil and elapsed >= cap_sec then
-				return "exhausted"
-			end
-			if swarm_mode == "isolated" then
-				return if slot_budget_exceeded(slot_idx) then "exhausted" else "grant"
-			end
-			local sib_req: { number } = {}
-			local sib_out: { number } = {}
-			local sib_usd: { number } = {}
-			for i, slot in slots do
-				if i ~= slot_idx then
-					if slot.phase == "running" then
-						local u = leg_usage(slot.leg, rates)
-						table.insert(sib_req, u.requests)
-						table.insert(sib_out, u.output)
-						table.insert(sib_usd, u.usd)
-					elseif slot.phase == "hinting" then
-						table.insert(sib_req, 0)
-						table.insert(sib_out, 0)
-						table.insert(sib_usd, 0)
-					end
-				end
-			end
-			local decision: BudgetDecision = "grant"
-			local function combine(next_dec: BudgetDecision)
-				if next_dec == "exhausted" then
-					decision = "exhausted"
-				elseif next_dec == "wait" and decision ~= "exhausted" then
-					decision = "wait"
-				end
-			end
-			local done_count = #state.completed_legs
-			if cap_req ~= nil then
-				combine(climb.greedy_budget_decision(
-					cap_req, leg_max_requests, state.total_usage.requests, done_count, sib_req, workers, REQ_MIN_FLOOR, REQ_MIN_CAP))
-			end
-			if cap_out ~= nil then
-				combine(climb.greedy_budget_decision(
-					cap_out, leg_max_output, state.total_usage.output, done_count, sib_out, workers, OUT_MIN_FLOOR, OUT_MIN_CAP))
-			end
-			if cap_usd ~= nil and rates ~= nil then
-				combine(climb.greedy_budget_decision(
-					cap_usd, leg_budget_usd, state.total_usage.usd, done_count, sib_usd, workers, USD_MIN_FLOOR, USD_MIN_CAP))
-			end
-			return decision
-		end
-
-		local function leg_budget_exceeded(leg: ActiveLeg): boolean
-			return usage_over_cap(
-				leg_usage(leg, rates),
-				os.clock() - leg.started_at,
-				leg_max_requests,
-				leg_max_output,
-				leg_max_seconds,
-				leg_budget_usd,
-				rates
-			) or slot_budget_exceeded(leg.slot_idx)
-		end
-
-		local function launch_worker_for_assignment(
-			slot_idx: number,
-			assignment: Assignment,
-			hint_tier: HintTier?,
-			target_hint: number?,
-			hint_usage: UsageCounts,
-			failures: number
-		)
-			local leg_number = assignment.leg_number
-			local island_id = state.islands[slot_idx].island
-			local leg_dir = ("%s/climb-leg-%04d"):format(host.copies, leg_number)
-			local work_dir = leg_dir .. "/work"
-			local host_leg = leg_host_dir(state_dir, leg_number)
-			remove_tree(leg_dir)
-			remove_tree(host_leg)
-			mkdir_p(host_leg)
-			copy_clean_tree(base_dir, work_dir, nil)
-			climb.overlay_keep_files(assignment.seed_dir, work_dir, plan.keep, "seed")
-			local seed_hash = climb.hash_keep_files(work_dir, plan.keep)
-
-			local unit = unit_pad(plan.unit)
-			local hint_label = if target_hint ~= nil
-				then (if hint_tier then ("target[%s] "):format(hint_tier) else "target ")
-					.. climb.comparator_phrase(plan.direction) .. " " .. climb.format_score(target_hint) .. unit
-				else "unhinted"
-			local ref_note = if referee_enabled
-				then (if assignment.consecutive_stalls > 0
-					then (" · ref_bar=%d (+%d stall headroom)"):format(plateau_threshold, assignment.consecutive_stalls)
-					else (" · ref_bar=%d"):format(plateau_threshold))
-				else ""
-			host.log(("climb: leg %02d (island %02d) start · seed = %s%s · %s%s")
-				:format(leg_number, island_id, climb.format_score(assignment.starting_score), unit, hint_label, ref_note))
-
-			local leg_ctx_window = context_window_override or climb.default_context_window(assignment.model)
-			local child_id = host.spawn({ cwd = work_dir }, run_worker_process,
-				M, leg_number, plan, assignment.starting_score, target_hint, assignment.model, worker_effort, leg_max_seconds, leg_ctx_window, eval_wait_secs, rates)
-			active_spawns += 1
-			local now = os.clock()
-			local leg: ActiveLeg = {
-				leg_number = leg_number,
-				slot_idx = slot_idx,
-				island_id = island_id,
-				model = assignment.model,
-				hint_tier = hint_tier,
-				target_hint = target_hint,
-				starting_score = assignment.starting_score,
-				seed_hash = seed_hash,
-				consecutive_stalls = assignment.consecutive_stalls,
-				plateau_threshold = plateau_threshold,
-				context_window = leg_ctx_window,
-				leg_dir = leg_dir,
-				work_dir = work_dir,
-				host_leg_dir = host_leg,
-				ipc = { phase = "connecting" },
-				worker_child = child_id,
-				started_at = now,
-				turns = 0,
-				hint_usage = hint_usage,
-				worker_usage = zero_usage(),
-				referee_usage = zero_usage(),
-				steps = {},
-				live_ctx = 0,
-				peak_ctx = 0,
-				last_check_ctx = 0,
-				last_check_steps = 0,
-				last_check_time = now,
-				eval_events = {},
-				referee_checks = {},
-				leg_best_score = nil,
-				referee = { phase = "idle" },
-				eval_children = {},
-				last_finish_steps = nil,
-				lifecycle = { phase = "running" },
-			}
-			slots[slot_idx] = { phase = "running", leg = leg, failures = failures }
-			children[child_id] = { kind = "worker", slot_idx = slot_idx, leg = leg }
-		end
-
-		local function build_assignment(slot_idx: number): Assignment
-			local leg_number = next_leg_number
-			next_leg_number += 1
-			legs_launched += 1
-			local model = models[((leg_number - 1) % #models) + 1]
-			local isl = state.islands[slot_idx]
-			if swarm_mode == "greedy" then
-				local target_leg_idx = if isl.legs_completed == 0 and #state.completed_legs == 0
-					and state.incumbent_leg == nil and #verified_seeds == 0 then 0 else math.max(1, #state.completed_legs)
-				local hist = {}
-				for _, rec in state.completed_legs do
-					table.insert(hist, rec.incumbent_after)
-				end
-				table.insert(hist, state.incumbent_score)
-				return {
-					leg_number = leg_number,
-					model = model,
-					target_leg_idx = target_leg_idx,
-					slot_wave = isl.legs_completed + 1,
-					starting_score = state.incumbent_score,
-					seed_dir = best_dir,
-					score_history = dedup_scores(hist),
-					consecutive_stalls = math.floor(state.pool_consecutive_stalls / math.max(1, workers)),
-				}
-			end
-			return {
-				leg_number = leg_number,
-				model = model,
-				target_leg_idx = isl.legs_completed,
-				slot_wave = isl.legs_completed + 1,
-				starting_score = isl.best_score,
-				seed_dir = island_best_dir(state_dir, isl.island),
-				score_history = dedup_scores(isl.score_history),
-				consecutive_stalls = isl.consecutive_stalls,
-			}
-		end
-
-		local function try_start_slot(slot_idx: number)
-			local slot = slots[slot_idx]
-			local failures = 0
-			if slot.phase == "backoff" then
-				if os.clock() < slot.retry_after then
-					return
-				end
-				failures = slot.failures
-			elseif slot.phase ~= "idle" then
-				return
-			end
-			if max_legs ~= nil and legs_launched >= max_legs then
-				slots[slot_idx] = { phase = "done" }
-				return
-			end
-			local budget_dec = slot_budget_decision(slot_idx)
-			if budget_dec == "exhausted" then
-				slots[slot_idx] = { phase = "done" }
-				return
-			elseif budget_dec == "wait" then
-				return
-			end
-			if active_spawns >= MAX_ACTIVE_SPAWNS then
-				return
-			end
-			local assignment = build_assignment(slot_idx)
-			local choice = climb.select_target(plan, assignment.target_leg_idx, assignment.starting_score)
-			if choice.kind == "unhinted" then
-				launch_worker_for_assignment(slot_idx, assignment, nil, nil, zero_usage(), failures)
-			elseif choice.kind == "milestone" then
-				launch_worker_for_assignment(slot_idx, assignment, nil, choice.value, zero_usage(), failures)
-			else
-				local tier = climb.select_hint_tier(
-					slot_idx, assignment.slot_wave, assignment.consecutive_stalls, swarm_mode == "greedy" and workers > 1)
-				local prompt = climb.build_stretch_hint_prompt(plan, assignment.score_history, assignment.starting_score, tier)
-				local child_id = host.spawn(run_stateless_call, M, prompt, referee_model_override or assignment.model, referee_effort, rates)
-				active_spawns += 1
-				slots[slot_idx] = { phase = "hinting", failures = failures }
-				children[child_id] = { kind = "hint", slot_idx = slot_idx, assignment = assignment, tier = tier }
+				local u = leg_usage(slot.leg, ctx.rates)
+				table.insert(sib_req, u.requests)
+				table.insert(sib_out, u.output)
+				table.insert(sib_usd, u.usd)
+			elseif slot.phase == "hinting" then
+				table.insert(sib_req, 0)
+				table.insert(sib_out, 0)
+				table.insert(sib_usd, 0)
 			end
 		end
-
-		local function spawn_referee(leg: ActiveLeg, for_finish: boolean): boolean
-			if leg.referee.phase ~= "idle" or active_spawns >= MAX_ACTIVE_SPAWNS then
-				return false
-			end
-			local prompt = climb.build_referee_prompt(plan, leg.starting_score, leg.eval_events, leg.steps, os.clock() - leg.started_at)
-			local child_id = host.spawn(run_stateless_call, M, prompt, referee_model_override or leg.model, referee_effort, rates)
-			active_spawns += 1
-			leg.referee = { phase = "checking", child_id = child_id, for_finish = for_finish }
-			leg.last_check_time = os.clock()
-			if leg.live_ctx > 0 then
-				leg.last_check_ctx = leg.live_ctx
-			end
-			leg.last_check_steps = #leg.steps
-			children[child_id] = {
-				kind = "referee",
-				leg = leg,
-				live_ctx = leg.live_ctx,
-				tool_calls = #leg.steps,
-			}
-			return true
+	end
+	local decision: BudgetDecision = "grant"
+	local function combine(next_dec: BudgetDecision)
+		if next_dec == "exhausted" then
+			decision = "exhausted"
+		elseif next_dec == "wait" and decision ~= "exhausted" then
+			decision = "wait"
 		end
+	end
+	local done_count = #ctx.state.completed_legs
+	if cap_req ~= nil then
+		combine(climb.greedy_budget_decision(
+			cap_req, ctx.leg_max_requests, ctx.state.total_usage.requests, done_count, sib_req, ctx.workers, REQ_MIN_FLOOR, REQ_MIN_CAP))
+	end
+	if cap_out ~= nil then
+		combine(climb.greedy_budget_decision(
+			cap_out, ctx.leg_max_output, ctx.state.total_usage.output, done_count, sib_out, ctx.workers, OUT_MIN_FLOOR, OUT_MIN_CAP))
+	end
+	if cap_usd ~= nil and ctx.rates ~= nil then
+		combine(climb.greedy_budget_decision(
+			cap_usd, ctx.leg_budget_usd, ctx.state.total_usage.usd, done_count, sib_usd, ctx.workers, USD_MIN_FLOOR, USD_MIN_CAP))
+	end
+	return decision
+end
 
-		local function poll_eval_requests(leg: ActiveLeg, ipc: string, entries: { string }): boolean
-			local has_finish = false
-			for _, name in entries do
-				if name == "finish-req.json" then
-					has_finish = true
-					continue
-				end
-				local req_id: string? = name:match("^req%-(.+)%.json$")
-				if not req_id then
-					continue
-				end
-				local claim_path = ipc .. "/proc-" .. req_id .. ".json"
-				if host.sh({ "mv", "--", ipc .. "/" .. name, claim_path }, { timeout = 10 }).code ~= 0 then
-					continue
-				end
-				local raw_req = host.read(claim_path)
-				rm_f(claim_path)
-				local req = if raw_req then decode_table(raw_req) else nil
-				if not req then
-					continue
-				end
-				local ok_stage, cand_dir = pcall(function(): string
-					return if req.staged_rel ~= nil then resolve_safe_stage(ipc, req.staged_rel :: any) else leg.work_dir
-				end)
-				if not ok_stage then
-					write_json_atomic(ipc .. "/resp-" .. req_id .. ".json", { ok = false, error = tostring(cand_dir) })
-					continue
-				end
-				local stage_copy = leg.host_leg_dir .. "/eval-stage-" .. req_id
-				remove_tree(stage_copy)
-				mkdir_p(stage_copy)
-				local ok_cp, cp_err = pcall(climb.overlay_keep_files, cand_dir :: string, stage_copy, plan.keep, "stage")
-				if not ok_cp then
-					remove_tree(stage_copy)
-					write_json_atomic(ipc .. "/resp-" .. req_id .. ".json", { ok = false, error = tostring(cp_err) })
-					continue
-				end
-				table.insert(eval_queue, { leg = leg, req_id = req_id, stage_dir = stage_copy })
-				dispatch_queued_evals()
-			end
-			return has_finish
+local function leg_budget_exceeded(ctx: RunContext, leg: ActiveLeg): boolean
+	return usage_over_cap(
+		leg_usage(leg, ctx.rates),
+		os.clock() - leg.started_at,
+		ctx.leg_max_requests,
+		ctx.leg_max_output,
+		ctx.leg_max_seconds,
+		ctx.leg_budget_usd,
+		ctx.rates
+	) or slot_budget_exceeded(ctx, leg.slot_idx)
+end
+
+local function log_leg_start(
+	ctx: RunContext,
+	assignment: Assignment,
+	island_id: number,
+	hint_tier: HintTier?,
+	target_hint: number?
+)
+	local unit = unit_pad(ctx.plan.unit)
+	local hint_label = if target_hint ~= nil
+		then (if hint_tier then ("target[%s] "):format(hint_tier) else "target ")
+			.. climb.comparator_phrase(ctx.plan.direction) .. " " .. climb.format_score(target_hint) .. unit
+		else "unhinted"
+	local ref_note = if ctx.referee_enabled
+		then (if assignment.consecutive_stalls > 0
+			then (" · ref_bar=%d (+%d stall headroom)"):format(ctx.plateau_threshold, assignment.consecutive_stalls)
+			else (" · ref_bar=%d"):format(ctx.plateau_threshold))
+		else ""
+	host.log(("climb: leg %02d (island %02d) start · seed = %s%s · %s%s")
+		:format(assignment.leg_number, island_id, climb.format_score(assignment.starting_score), unit, hint_label, ref_note))
+end
+
+local function launch_worker_for_assignment(
+	ctx: RunContext,
+	slot_idx: number,
+	assignment: Assignment,
+	hint_tier: HintTier?,
+	target_hint: number?,
+	hint_usage: UsageCounts,
+	failures: number
+)
+	local leg_number = assignment.leg_number
+	local island_id = ctx.state.islands[slot_idx].island
+	local leg_dir = ("%s/climb-leg-%04d"):format(host.copies, leg_number)
+	local work_dir = leg_dir .. "/work"
+	local host_leg = leg_host_dir(ctx.state_dir, leg_number)
+	remove_tree(leg_dir)
+	remove_tree(host_leg)
+	mkdir_p(host_leg)
+	copy_clean_tree(ctx.base_dir, work_dir, nil)
+	climb.overlay_keep_files(assignment.seed_dir, work_dir, ctx.plan.keep, "seed")
+	local seed_hash = climb.hash_keep_files(work_dir, ctx.plan.keep)
+	log_leg_start(ctx, assignment, island_id, hint_tier, target_hint)
+
+	local leg_ctx_window = ctx.context_window_override or climb.default_context_window(assignment.model)
+	local child_id = host.spawn({ cwd = work_dir }, run_worker_process,
+		ctx.M, leg_number, ctx.plan, assignment.starting_score, target_hint, assignment.model,
+		ctx.worker_effort, ctx.leg_max_seconds, leg_ctx_window, ctx.eval_wait_secs, ctx.rates)
+	ctx.active_spawns += 1
+	local now = os.clock()
+	local leg: ActiveLeg = {
+		leg_number = leg_number,
+		slot_idx = slot_idx,
+		island_id = island_id,
+		model = assignment.model,
+		hint_tier = hint_tier,
+		target_hint = target_hint,
+		starting_score = assignment.starting_score,
+		seed_hash = seed_hash,
+		consecutive_stalls = assignment.consecutive_stalls,
+		plateau_threshold = ctx.plateau_threshold,
+		context_window = leg_ctx_window,
+		leg_dir = leg_dir,
+		work_dir = work_dir,
+		host_leg_dir = host_leg,
+		ipc = { phase = "connecting" },
+		worker_child = child_id,
+		started_at = now,
+		turns = 0,
+		hint_usage = hint_usage,
+		worker_usage = zero_usage(),
+		referee_usage = zero_usage(),
+		steps = {},
+		live_ctx = 0,
+		peak_ctx = 0,
+		last_check_ctx = 0,
+		last_check_steps = 0,
+		last_check_time = now,
+		eval_events = {},
+		referee_checks = {},
+		leg_best_score = nil,
+		referee = { phase = "idle" },
+		eval_children = {},
+		last_finish_steps = nil,
+		lifecycle = { phase = "running" },
+	}
+	ctx.slots[slot_idx] = { phase = "running", leg = leg, failures = failures }
+	ctx.children[child_id] = { kind = "worker", slot_idx = slot_idx, leg = leg }
+end
+
+local function build_assignment(ctx: RunContext, slot_idx: number): Assignment
+	local leg_number = ctx.next_leg_number
+	ctx.next_leg_number += 1
+	ctx.legs_launched += 1
+	local model = ctx.models[((leg_number - 1) % #ctx.models) + 1]
+	local isl = ctx.state.islands[slot_idx]
+	if ctx.swarm_mode == "greedy" then
+		local target_leg_idx = if isl.legs_completed == 0 and #ctx.state.completed_legs == 0
+			and ctx.state.incumbent_leg == nil and #ctx.verified_seeds == 0 then 0 else math.max(1, #ctx.state.completed_legs)
+		local hist = {}
+		for _, rec in ctx.state.completed_legs do
+			table.insert(hist, rec.incumbent_after)
 		end
+		table.insert(hist, ctx.state.incumbent_score)
+		return {
+			leg_number = leg_number,
+			model = model,
+			target_leg_idx = target_leg_idx,
+			slot_wave = isl.legs_completed + 1,
+			starting_score = ctx.state.incumbent_score,
+			seed_dir = ctx.best_dir,
+			score_history = dedup_scores(hist),
+			consecutive_stalls = math.floor(ctx.state.pool_consecutive_stalls / math.max(1, ctx.workers)),
+		}
+	end
+	return {
+		leg_number = leg_number,
+		model = model,
+		target_leg_idx = isl.legs_completed,
+		slot_wave = isl.legs_completed + 1,
+		starting_score = isl.best_score,
+		seed_dir = island_best_dir(ctx.state_dir, isl.island),
+		score_history = dedup_scores(isl.score_history),
+		consecutive_stalls = isl.consecutive_stalls,
+	}
+end
 
-		local function poll_finish_request(leg: ActiveLeg, ipc: string, has_finish: boolean)
-			local finish_req = ipc .. "/finish-req.json"
-			if not has_finish or (leg.referee.phase == "checking" and leg.referee.for_finish) then
-				return
-			end
-			local empty_turn = leg.last_finish_steps ~= nil and #leg.steps == leg.last_finish_steps
-			if leg.lifecycle.phase ~= "running" or leg_budget_exceeded(leg) or not referee_enabled or empty_turn then
-				rm_f(finish_req)
-				leg.last_finish_steps = #leg.steps
-				reply_finish(ipc, true)
-				return
-			end
-			local min_ctx = climb.min_context_tokens_before_referee(leg.context_window, leg.consecutive_stalls)
-			if #leg.steps < min_calls_referee or leg.peak_ctx < min_ctx or #leg.steps <= leg.last_check_steps then
-				rm_f(finish_req)
-				leg.last_finish_steps = #leg.steps
-				reply_finish(ipc, false)
-				return
-			end
-			if leg.referee.phase == "checking" then
-				rm_f(finish_req)
-				leg.last_finish_steps = #leg.steps
-				leg.referee = { phase = "checking", child_id = leg.referee.child_id, for_finish = true }
-			elseif spawn_referee(leg, true) then
-				rm_f(finish_req)
-				leg.last_finish_steps = #leg.steps
-			end
+local function try_start_slot(ctx: RunContext, slot_idx: number)
+	local slot = ctx.slots[slot_idx]
+	local failures = 0
+	if slot.phase == "backoff" then
+		if os.clock() < slot.retry_after then
+			return
 		end
+		failures = slot.failures
+	elseif slot.phase ~= "idle" then
+		return
+	end
+	if ctx.max_legs ~= nil and ctx.legs_launched >= ctx.max_legs then
+		ctx.slots[slot_idx] = { phase = "done" :: "done" }
+		return
+	end
+	local budget_dec = slot_budget_decision(ctx, slot_idx)
+	if budget_dec == "exhausted" then
+		ctx.slots[slot_idx] = { phase = "done" :: "done" }
+		return
+	elseif budget_dec == "wait" then
+		return
+	end
+	if ctx.active_spawns >= MAX_ACTIVE_SPAWNS then
+		return
+	end
+	local assignment = build_assignment(ctx, slot_idx)
+	local choice = climb.select_target(ctx.plan, assignment.target_leg_idx, assignment.starting_score)
+	if choice.kind == "unhinted" then
+		launch_worker_for_assignment(ctx, slot_idx, assignment, nil, nil, zero_usage(), failures)
+	elseif choice.kind == "milestone" then
+		launch_worker_for_assignment(ctx, slot_idx, assignment, nil, choice.value, zero_usage(), failures)
+	else
+		local tier = climb.select_hint_tier(
+			slot_idx, assignment.slot_wave, assignment.consecutive_stalls, ctx.swarm_mode == "greedy" and ctx.workers > 1)
+		local prompt = climb.build_stretch_hint_prompt(ctx.plan, assignment.score_history, assignment.starting_score, tier)
+		local child_id = host.spawn(
+			run_stateless_call, ctx.M, prompt, ctx.referee_model_override or assignment.model, ctx.referee_effort, ctx.rates)
+		ctx.active_spawns += 1
+		ctx.slots[slot_idx] = { phase = "hinting", failures = failures }
+		ctx.children[child_id] = { kind = "hint", slot_idx = slot_idx, assignment = assignment, tier = tier }
+	end
+end
 
-		local function maybe_poll_leg_ipc(leg: ActiveLeg)
-			if leg.ipc.phase == "connecting" then
-				local ptr = leg.work_dir .. "/.climb-ipc-ptr"
-				local raw = host.read(ptr)
-				if not raw or trim(raw) == "" then
-					if leg.lifecycle.phase == "running" and leg_budget_exceeded(leg) then
-						local reason: StopReason = if (os.clock() - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
-						leg.lifecycle = { phase = "stopping", reason = reason }
-						host.stop(leg.worker_child)
-					end
-					return
-				end
-				leg.ipc = { phase = "connected", dir = trim(raw), last_rev = nil, last_tel_rev = nil, last_poll = 0 }
-				rm_f(ptr)
-			end
-			local ipc_state = leg.ipc
-			if ipc_state.phase ~= "connected" then
-				return
-			end
-			local ipc = ipc_state.dir
-			local now = os.clock()
-			local dir_stat = host.stat(ipc)
-			local dir_rev = if dir_stat then dir_stat.revision else nil
-			local ipc_changed = dir_rev == nil or dir_rev ~= ipc_state.last_rev or (now - ipc_state.last_poll) >= 0.25
+local function spawn_referee(ctx: RunContext, leg: ActiveLeg, for_finish: boolean): boolean
+	if leg.referee.phase ~= "idle" or ctx.active_spawns >= MAX_ACTIVE_SPAWNS then
+		return false
+	end
+	local prompt = climb.build_referee_prompt(ctx.plan, leg.starting_score, leg.eval_events, leg.steps, os.clock() - leg.started_at)
+	local child_id = host.spawn(
+		run_stateless_call, ctx.M, prompt, ctx.referee_model_override or leg.model, ctx.referee_effort, ctx.rates)
+	ctx.active_spawns += 1
+	leg.referee = { phase = "checking", child_id = child_id, for_finish = for_finish }
+	leg.last_check_time = os.clock()
+	if leg.live_ctx > 0 then
+		leg.last_check_ctx = leg.live_ctx
+	end
+	leg.last_check_steps = #leg.steps
+	ctx.children[child_id] = {
+		kind = "referee",
+		leg = leg,
+		live_ctx = leg.live_ctx,
+		tool_calls = #leg.steps,
+	}
+	return true
+end
 
-			if ipc_changed then
-				ipc_state.last_rev = dir_rev
-				ipc_state.last_poll = now
-				local tel_path = ipc .. "/telemetry.json"
-				local tel_stat = host.stat(tel_path)
-				local tel_rev = if tel_stat then tel_stat.revision else nil
-				if tel_rev and tel_rev ~= ipc_state.last_tel_rev then
-					ipc_state.last_tel_rev = tel_rev
-					local tel_raw = host.read(tel_path)
-					local tel = if tel_raw then decode_table(tel_raw) else nil
-					if tel then
-						if type(tel.live_context_tokens) == "number" then
-							leg.live_ctx = tel.live_context_tokens
-							leg.peak_ctx = math.max(leg.peak_ctx, leg.live_ctx)
-						end
-						if type(tel.usage) == "table" then
-							leg.worker_usage = tel.usage
-						end
-						if type(tel.steps) == "table" then
-							leg.steps = tel.steps
-						end
-						if type(tel.turns) == "number" then
-							leg.turns = tel.turns
-						end
-					end
-				end
-			end
+local function poll_eval_requests(ctx: RunContext, leg: ActiveLeg, ipc: string, entries: { string }): boolean
+	local has_finish = false
+	for _, name in entries do
+		if name == "finish-req.json" then
+			has_finish = true
+			continue
+		end
+		local req_id: string? = name:match("^req%-(.+)%.json$")
+		if not req_id then
+			continue
+		end
+		local claim_path = ipc .. "/proc-" .. req_id .. ".json"
+		if host.sh({ "mv", "--", ipc .. "/" .. name, claim_path }, { timeout = 10 }).code ~= 0 then
+			continue
+		end
+		local raw_req = host.read(claim_path)
+		rm_f(claim_path)
+		local req = if raw_req then decode_table(raw_req) else nil
+		if not req then
+			continue
+		end
+		local ok_stage, cand_dir = pcall(function(): string
+			return if req.staged_rel ~= nil then resolve_safe_stage(ipc, req.staged_rel :: any) else leg.work_dir
+		end)
+		if not ok_stage then
+			write_json_atomic(ipc .. "/resp-" .. req_id .. ".json", { ok = false, error = tostring(cand_dir) })
+			continue
+		end
+		local stage_copy = leg.host_leg_dir .. "/eval-stage-" .. req_id
+		remove_tree(stage_copy)
+		mkdir_p(stage_copy)
+		local ok_cp, cp_err = pcall(climb.overlay_keep_files, cand_dir :: string, stage_copy, ctx.plan.keep, "stage")
+		if not ok_cp then
+			remove_tree(stage_copy)
+			write_json_atomic(ipc .. "/resp-" .. req_id .. ".json", { ok = false, error = tostring(cp_err) })
+			continue
+		end
+		table.insert(ctx.eval_queue, { leg = leg, req_id = req_id, stage_dir = stage_copy })
+		dispatch_queued_evals(ctx)
+	end
+	return has_finish
+end
 
-			if leg.lifecycle.phase == "running" and leg_budget_exceeded(leg) then
-				local reason: StopReason = if (now - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
+local function poll_finish_request(ctx: RunContext, leg: ActiveLeg, ipc: string, has_finish: boolean)
+	local finish_req = ipc .. "/finish-req.json"
+	if not has_finish or (leg.referee.phase == "checking" and leg.referee.for_finish) then
+		return
+	end
+	local empty_turn = leg.last_finish_steps ~= nil and #leg.steps == leg.last_finish_steps
+	if leg.lifecycle.phase ~= "running" or leg_budget_exceeded(ctx, leg) or not ctx.referee_enabled or empty_turn then
+		rm_f(finish_req)
+		leg.last_finish_steps = #leg.steps
+		reply_finish(ipc, true)
+		return
+	end
+	local min_ctx = climb.min_context_tokens_before_referee(leg.context_window, leg.consecutive_stalls)
+	if #leg.steps < ctx.min_calls_referee or leg.peak_ctx < min_ctx or #leg.steps <= leg.last_check_steps then
+		rm_f(finish_req)
+		leg.last_finish_steps = #leg.steps
+		reply_finish(ipc, false)
+		return
+	end
+	if leg.referee.phase == "checking" then
+		rm_f(finish_req)
+		leg.last_finish_steps = #leg.steps
+		leg.referee = { phase = "checking", child_id = leg.referee.child_id, for_finish = true }
+	elseif spawn_referee(ctx, leg, true) then
+		rm_f(finish_req)
+		leg.last_finish_steps = #leg.steps
+	end
+end
+
+local function poll_leg_telemetry(
+	leg: ActiveLeg,
+	ipc_state: { phase: "connected", dir: string, last_rev: string?, last_tel_rev: string?, last_poll: number }
+)
+	local tel_path = ipc_state.dir .. "/telemetry.json"
+	local tel_stat = host.stat(tel_path)
+	local tel_rev = if tel_stat then tel_stat.revision else nil
+	if not tel_rev or tel_rev == ipc_state.last_tel_rev then
+		return
+	end
+	ipc_state.last_tel_rev = tel_rev
+	local tel_raw = host.read(tel_path)
+	local tel = if tel_raw then decode_table(tel_raw) else nil
+	if not tel then
+		return
+	end
+	if type(tel.live_context_tokens) == "number" then
+		leg.live_ctx = tel.live_context_tokens
+		leg.peak_ctx = math.max(leg.peak_ctx, leg.live_ctx)
+	end
+	if type(tel.usage) == "table" then
+		leg.worker_usage = tel.usage
+	end
+	if type(tel.steps) == "table" then
+		leg.steps = tel.steps
+	end
+	if type(tel.turns) == "number" then
+		leg.turns = tel.turns
+	end
+end
+
+local function maybe_trigger_referee(ctx: RunContext, leg: ActiveLeg)
+	if not ctx.referee_enabled or leg.lifecycle.phase ~= "running" or leg.referee.phase ~= "idle" then
+		return
+	end
+	if #leg.steps < ctx.min_calls_referee then
+		return
+	end
+	local interval = math.max(1, math.floor(leg.context_window / CONTEXT_CHECK_DIVISOR))
+	if leg.live_ctx > 0 and leg.live_ctx + math.floor(interval / 2) < leg.last_check_ctx then
+		leg.last_check_ctx = leg.live_ctx
+	end
+	local min_ctx = climb.min_context_tokens_before_referee(leg.context_window, leg.consecutive_stalls)
+	if leg.peak_ctx < min_ctx then
+		return
+	end
+	local wall_due = ctx.referee_wall_secs > 0 and (os.clock() - leg.last_check_time) >= ctx.referee_wall_secs
+	local token_due = leg.live_ctx > 0 and #leg.steps > leg.last_check_steps
+		and (leg.live_ctx - leg.last_check_ctx) >= interval
+	if token_due or wall_due then
+		spawn_referee(ctx, leg, false)
+	end
+end
+
+local function maybe_poll_leg_ipc(ctx: RunContext, leg: ActiveLeg)
+	if leg.ipc.phase == "connecting" then
+		local ptr = leg.work_dir .. "/.climb-ipc-ptr"
+		local raw = host.read(ptr)
+		if not raw or trim(raw) == "" then
+			if leg.lifecycle.phase == "running" and leg_budget_exceeded(ctx, leg) then
+				local reason: StopReason = if (os.clock() - leg.started_at) >= ctx.leg_max_seconds then "timed_out" else "budget_reached"
 				leg.lifecycle = { phase = "stopping", reason = reason }
 				host.stop(leg.worker_child)
-				return
 			end
+			return
+		end
+		leg.ipc = { phase = "connected", dir = trim(raw), last_rev = nil, last_tel_rev = nil, last_poll = 0 }
+		rm_f(ptr)
+	end
+	local ipc_state = leg.ipc
+	if ipc_state.phase ~= "connected" then
+		return
+	end
+	local ipc = ipc_state.dir
+	local now = os.clock()
+	local dir_stat = host.stat(ipc)
+	local dir_rev = if dir_stat then dir_stat.revision else nil
+	local ipc_changed = dir_rev == nil or dir_rev ~= ipc_state.last_rev or (now - ipc_state.last_poll) >= 0.25
 
-			if ipc_changed then
-				local entries = host.list(ipc) or {}
-				local has_finish = poll_eval_requests(leg, ipc, entries)
-				poll_finish_request(leg, ipc, has_finish)
-			end
+	if ipc_changed then
+		ipc_state.last_rev = dir_rev
+		ipc_state.last_poll = now
+		poll_leg_telemetry(leg, ipc_state)
+	end
+	if leg.lifecycle.phase == "running" and leg_budget_exceeded(ctx, leg) then
+		local reason: StopReason = if (now - leg.started_at) >= ctx.leg_max_seconds then "timed_out" else "budget_reached"
+		leg.lifecycle = { phase = "stopping", reason = reason }
+		host.stop(leg.worker_child)
+		return
+	end
+	if ipc_changed then
+		local entries = host.list(ipc) or {}
+		local has_finish = poll_eval_requests(ctx, leg, ipc, entries)
+		poll_finish_request(ctx, leg, ipc, has_finish)
+	end
+	maybe_trigger_referee(ctx, leg)
+end
 
-			if referee_enabled and leg.lifecycle.phase == "running" and leg.referee.phase == "idle"
-				and #leg.steps >= min_calls_referee then
-				local interval = math.max(1, math.floor(leg.context_window / CONTEXT_CHECK_DIVISOR))
-				if leg.live_ctx > 0 and leg.live_ctx + math.floor(interval / 2) < leg.last_check_ctx then
-					leg.last_check_ctx = leg.live_ctx
-				end
-				local min_ctx = climb.min_context_tokens_before_referee(leg.context_window, leg.consecutive_stalls)
-				if leg.peak_ctx >= min_ctx then
-					local wall_due = referee_wall_secs > 0 and (os.clock() - leg.last_check_time) >= referee_wall_secs
-					local token_due = leg.live_ctx > 0 and #leg.steps > leg.last_check_steps
-						and (leg.live_ctx - leg.last_check_ctx) >= interval
-					if token_due or wall_due then
-						spawn_referee(leg, false)
-					end
-				end
+local function handle_hint_done(ctx: RunContext, entry: HintChild, ok: boolean, text: string)
+	local slot = ctx.slots[entry.slot_idx]
+	local failures = if slot.phase == "hinting" then slot.failures else 0
+	local fallback = climb.clamp_target(
+		climb.fallback_stretch_target(ctx.plan.direction, entry.assignment.starting_score, entry.tier),
+		ctx.plan.min_score, ctx.plan.max_score)
+	local target: number? = if climb.is_better(ctx.plan.direction, fallback, entry.assignment.starting_score) then fallback else nil
+	local hint_usage = zero_usage()
+	local reply_text, usage = decode_stateless_reply(ok, text)
+	if usage then
+		hint_usage = usage
+	end
+	if reply_text then
+		local raw = climb.extract_json_object(reply_text)
+		if type(raw) == "table" and is_finite(raw.target) then
+			local clamped = climb.clamp_target(raw.target, ctx.plan.min_score, ctx.plan.max_score)
+			if climb.is_better(ctx.plan.direction, clamped, entry.assignment.starting_score) then
+				target = clamped
 			end
 		end
+	end
+	if slot_budget_exceeded(ctx, entry.slot_idx) then
+		add_usage(ctx.state.total_usage, hint_usage, ctx.rates)
+		write_json_atomic(ctx.state_dir .. "/state.json", ctx.state)
+		ctx.slots[entry.slot_idx] = { phase = "done" :: "done" }
+	else
+		launch_worker_for_assignment(ctx, entry.slot_idx, entry.assignment, entry.tier, target, hint_usage, failures)
+	end
+end
 
-		local function handle_hint_done(entry: HintChild, ok: boolean, text: string)
-			local slot = slots[entry.slot_idx]
-			local failures = if slot.phase == "hinting" then slot.failures else 0
-			local fallback = climb.clamp_target(
-				climb.fallback_stretch_target(plan.direction, entry.assignment.starting_score, entry.tier),
-				plan.min_score, plan.max_score)
-			local target: number? = if climb.is_better(plan.direction, fallback, entry.assignment.starting_score) then fallback else nil
-			local hint_usage = zero_usage()
-			local reply_text, usage = decode_stateless_reply(ok, text)
-			if usage then
-				hint_usage = usage
-			end
-			if reply_text then
-				local raw = climb.extract_json_object(reply_text)
-				if type(raw) == "table" and is_finite(raw.target) then
-					local clamped = climb.clamp_target(raw.target, plan.min_score, plan.max_score)
-					if climb.is_better(plan.direction, clamped, entry.assignment.starting_score) then
-						target = clamped
-					end
-				end
-			end
-			if slot_budget_exceeded(entry.slot_idx) then
-				add_usage(state.total_usage, hint_usage, rates)
-				write_json_atomic(state_dir .. "/state.json", state)
-				slots[entry.slot_idx] = { phase = "done" }
-			else
-				launch_worker_for_assignment(entry.slot_idx, entry.assignment, entry.tier, target, hint_usage, failures)
-			end
-		end
-
-		local function handle_eval_done(child_id: number, entry: EvalChild, ok: boolean, text: string, allow_dispatch: boolean)
-			local leg = entry.leg
-			leg.eval_children[child_id] = nil
-			active_evals = math.max(0, active_evals - 1)
-			local parsed = if ok then decode_table(text) else nil
-			local outcome: EvalOutcome = if parsed
-				then (parsed :: any)
-				else {
-					ok = false,
-					duration_ms = 0,
-					output_tail = "",
-					error = if ok then "invalid eval child payload" else text,
-				}
-
-			local improved_leg = false
-			if outcome.ok and outcome.score ~= nil then
-				local score = outcome.score
-				if leg.leg_best_score == nil or climb.is_better(plan.direction, score, leg.leg_best_score) then
-					local cp_dir = leg.host_leg_dir .. "/best_candidate"
-					mkdir_p(cp_dir)
-					climb.overlay_keep_files(entry.stage_dir, cp_dir, plan.keep, "checkpoint")
-					leg.leg_best_score = score
-					write_json_atomic(leg.host_leg_dir .. "/best_score.json", { score = score })
-					improved_leg = true
-				end
-				local ev: EvalEvent = {
-					score = score,
-					improved = improved_leg,
-					elapsed_secs = os.clock() - leg.started_at,
-				}
-				table.insert(leg.eval_events, ev)
-				append_jsonl(leg.host_leg_dir .. "/eval_events.jsonl", ev)
-				append_jsonl(state_dir .. "/eval_events.jsonl", {
-					unix_ms = now_ms(),
-					leg = leg.leg_number,
-					island = leg.island_id,
-					score = score,
-					improved_leg = improved_leg,
-					eval_duration_ms = outcome.duration_ms,
-					leg_elapsed_secs = ev.elapsed_secs,
-					pool_live_usage = pool_live_usage(),
-				})
-				if swarm_mode == "greedy" and climb.is_better(plan.direction, score, state.incumbent_score) then
-					promote_incumbent(state_dir, entry.stage_dir, plan.keep, apply)
-					state.incumbent_score = score
-					state.incumbent_leg = leg.leg_number
-					state.pool_consecutive_stalls = 0
-					state.islands[leg.slot_idx].best_score = score
-					state.islands[leg.slot_idx].best_hash = climb.hash_keep_files(entry.stage_dir, plan.keep)
-					write_json_atomic(state_dir .. "/state.json", state)
-					host.log(("climb: live promotion from leg %02d (island %02d) -> NEW GLOBAL BEST %s%s")
-						:format(leg.leg_number, leg.island_id, climb.format_score(score), unit_pad(plan.unit)))
-				end
-			end
-
-			if leg.ipc.phase == "connected" and host.stat(leg.ipc.dir) then
-				write_json_atomic(leg.ipc.dir .. "/resp-" .. entry.req_id .. ".json", {
-					ok = outcome.ok,
-					score = outcome.score,
-					improved = improved_leg,
-					duration_ms = outcome.duration_ms,
-					output = outcome.output_tail,
-					error = outcome.error,
-				})
-			end
-			remove_tree(entry.stage_dir)
-			if allow_dispatch then
-				dispatch_queued_evals()
-			end
-		end
-
-		local function handle_referee_done(entry: RefereeChild, ok: boolean, text: string)
-			local leg = entry.leg
-			local is_finish = leg.referee.phase == "checking" and leg.referee.for_finish
-			leg.referee = { phase = "idle" }
-			local rec: RefereeRecord = {
-				live_context_tokens = entry.live_ctx,
-				tool_calls = entry.tool_calls,
-				plateau_score = 50,
-				threshold = leg.plateau_threshold,
-				decision = "CONTINUE",
-				reason = "referee unavailable; defaulting to CONTINUE",
-				usage = zero_usage(),
-			}
-			local should_reset = false
-			if ok then
-				local reply_text, usage = decode_stateless_reply(true, text)
-				if usage then
-					rec.usage = usage
-					add_usage(leg.referee_usage, usage, rates)
-				end
-				if reply_text then
-					local raw = climb.extract_json_object(reply_text)
-					if type(raw) == "table" then
-						local ps = if is_finite(raw.plateau_score) then math.floor(math.clamp(raw.plateau_score, 0, 100) + 0.5) else 50
-						local is_reset = type(raw.decision) == "string" and trim(raw.decision):upper() == "RESET"
-						rec.plateau_score = ps
-						rec.decision = if is_reset then "RESET" else "CONTINUE"
-						rec.reason = sanitize_snippet(tostring(raw.reason or ""), 220)
-						should_reset = is_reset and ps >= leg.plateau_threshold
-					else
-						rec.reason = "referee response had no JSON payload; defaulting to CONTINUE"
-					end
-				end
-			else
-				rec.reason = sanitize_snippet("referee error: " .. text, 220)
-			end
-
-			table.insert(leg.referee_checks, rec)
-			append_jsonl(leg.host_leg_dir .. "/referee_events.jsonl", rec)
-			host.log(("climb: leg %02d (island %02d) referee @%dK tok (%d steps) -> %s (%d/%d%s) · %s")
-				:format(leg.leg_number, leg.island_id, math.floor(rec.live_context_tokens / 1000),
-					rec.tool_calls, rec.decision, rec.plateau_score, rec.threshold,
-					if should_reset then " [RESET]" else "", rec.reason))
-
-			if is_finish then
-				if leg.ipc.phase == "connected" and host.stat(leg.ipc.dir) then
-					local stop = should_reset or leg_budget_exceeded(leg)
-					if stop then
-						local reason: StopReason = if should_reset then "plateau_reset" else "budget_reached"
-						leg.lifecycle = { phase = "stopping", reason = reason }
-					end
-					reply_finish(leg.ipc.dir, stop)
-				end
-			elseif should_reset and leg.lifecycle.phase == "running" then
-				leg.lifecycle = { phase = "stopping", reason = "plateau_reset" }
-				host.stop(leg.worker_child)
-			end
-		end
-
-		local function finalize_leg(slot_idx: number, leg: ActiveLeg, worker_ok: boolean, worker_text: string)
-			local prev_slot = slots[slot_idx]
-			local failures = if prev_slot.phase == "running" then prev_slot.failures else 0
-			slots[slot_idx] = { phase = "idle" }
-
-			if leg.referee.phase == "checking" then
-				local rid = leg.referee.child_id
-				leg.referee = { phase = "idle" }
-				host.stop(rid)
-				local _, r_ok, r_txt = host.wait(5, { [rid] = true })
-				if children[rid] then
-					children[rid] = nil
-					active_spawns -= 1
-					local _, r_usage = decode_stateless_reply(r_ok, r_txt)
-					if r_usage then
-						add_usage(leg.referee_usage, r_usage, rates)
-					end
-				end
-			end
-
-			local remaining_queue: { PendingEval } = {}
-			for _, item in eval_queue do
-				if item.leg == leg then
-					remove_tree(item.stage_dir)
-				else
-					table.insert(remaining_queue, item)
-				end
-			end
-			eval_queue = remaining_queue
-
-			while next(leg.eval_children) ~= nil do
-				local eid, eok, etxt = host.wait(plan.eval_timeout_secs + 10, leg.eval_children)
-				if not eid then
-					break
-				end
-				local eentry = children[eid]
-				children[eid] = nil
-				active_spawns -= 1
-				if eentry and eentry.kind == "eval" then
-					handle_eval_done(eid, eentry, eok, etxt, false)
-				end
-			end
-
-			local worker_error: string? = nil
-			if worker_ok then
-				local payload = decode_table(worker_text)
-				if payload then
-					if type(payload.usage) == "table" then
-						leg.worker_usage = payload.usage
-					end
-					if type(payload.turns) == "number" then
-						leg.turns = payload.turns
-					end
-					if payload.ok == false then
-						if payload.error == "timeout" then
-							if leg.lifecycle.phase == "running" then
-								leg.lifecycle = { phase = "stopping", reason = "timed_out" }
-							end
-						else
-							worker_error = tostring(payload.error)
-						end
-					end
-				end
-			elseif leg.lifecycle.phase == "running" then
-				worker_error = worker_text
-			end
-
-			local best_score: number? = nil
-			local best_source: string? = nil
-			local best_hash: string? = nil
-
-			local cp_dir = leg.host_leg_dir .. "/best_candidate"
-			local has_cp = host.stat(cp_dir) ~= nil
-			local ok_wh, work_hash = pcall(climb.hash_keep_files, leg.work_dir, plan.keep)
-			local need_work_eval = ok_wh and work_hash ~= leg.seed_hash
-			if max_concurrent_evals ~= nil and (has_cp or need_work_eval) then
-				while active_evals >= max_concurrent_evals do
-					local eval_set: { [number]: boolean } = {}
-					for cid, centry in children do
-						if centry.kind == "eval" then
-							eval_set[cid] = true
-						end
-					end
-					if next(eval_set) == nil then
-						break
-					end
-					local eid, eok, etxt = host.wait(plan.eval_timeout_secs + 10, eval_set)
-					if not eid then
-						break
-					end
-					local eentry = children[eid]
-					children[eid] = nil
-					active_spawns -= 1
-					if eentry and eentry.kind == "eval" then
-						handle_eval_done(eid, eentry, eok, etxt, false)
-					end
-				end
-			end
-
-			if has_cp then
-				local ev = climb.evaluate_clean(
-					base_dir, cp_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-					plan.min_score, plan.max_score, run_eval_opts)
-				if ev.ok and ev.score ~= nil then
-					best_score = ev.score
-					best_source = cp_dir
-					best_hash = climb.hash_keep_files(cp_dir, plan.keep)
-				end
-			end
-
-			if need_work_eval and work_hash ~= best_hash then
-				local ev = climb.evaluate_clean(
-					base_dir, leg.work_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-					plan.min_score, plan.max_score, run_eval_opts)
-				if ev.ok and ev.score ~= nil and (best_score == nil or climb.is_better(plan.direction, ev.score, best_score)) then
-					best_score = ev.score
-					best_source = leg.work_dir
-					best_hash = work_hash
-				end
-			end
-			dispatch_queued_evals()
-
-			local total_leg_usage = leg_usage(leg, rates)
-			if worker_error ~= nil and total_leg_usage.requests == 0 and best_score == nil then
-				cleanup_leg_dirs(leg)
-				remove_tree(leg.host_leg_dir)
-				legs_launched = math.max(0, legs_launched - 1)
-				local next_failures = failures + 1
-				if next_failures > MAX_SLOT_RETRIES then
-					error(("climb: slot %02d failed repeatedly: %s"):format(slot_idx, worker_error), 0)
-				end
-				local delay = math.min(10, 0.5 * (2 ^ (next_failures - 1)))
-				slots[slot_idx] = { phase = "backoff", failures = next_failures, retry_after = os.clock() + delay }
-				host.log(("climb: warning: slot %02d leg %02d failed before progress (%s); retrying in %.1fs [%d/%d]")
-					:format(slot_idx, leg.leg_number, sanitize_snippet(worker_error, 160), delay, next_failures, MAX_SLOT_RETRIES))
-				return
-			end
-
-			add_usage(state.total_usage, total_leg_usage, rates)
-			local isl = state.islands[slot_idx]
-			add_usage(isl.usage, total_leg_usage, rates)
-			isl.legs_completed += 1
-
-			local improved_island = false
-			local improved_incumbent = false
-			if best_score ~= nil and best_source ~= nil and best_hash ~= nil then
-				local beat_seed = climb.is_better(plan.direction, best_score, leg.starting_score)
-				local already_isl = scores_equal(best_score, isl.best_score) and best_hash == isl.best_hash and beat_seed
-				if ((swarm_mode == "isolated" or beat_seed) and climb.is_better(plan.direction, best_score, isl.best_score)) or already_isl then
-					climb.overlay_keep_files(best_source, island_best_dir(state_dir, isl.island), plan.keep, "checkpoint")
-					isl.best_score = best_score
-					isl.best_hash = best_hash
-					improved_island = true
-				end
-				if climb.is_better(plan.direction, best_score, state.incumbent_score) then
-					promote_incumbent(state_dir, best_source, plan.keep, apply)
-					state.incumbent_score = best_score
-					state.incumbent_leg = leg.leg_number
-					improved_incumbent = true
-				elseif state.incumbent_leg == leg.leg_number and scores_equal(best_score, state.incumbent_score) then
-					improved_incumbent = true
-				end
-			end
-
-			table.insert(isl.score_history, isl.best_score)
-			isl.consecutive_stalls = if improved_island then 0 else isl.consecutive_stalls + 1
-			state.pool_consecutive_stalls = if improved_incumbent then 0 else state.pool_consecutive_stalls + 1
-
-			local stop_reason: StopReason = if leg.lifecycle.phase == "stopping"
-				then leg.lifecycle.reason
-				elseif worker_error then "failed"
-				else "completed"
-			local record: LegRecord = {
-				leg = leg.leg_number,
-				island = isl.island,
-				swarm_mode = swarm_mode,
-				model = leg.model,
-				hint_tier = leg.hint_tier,
-				target_hint = leg.target_hint,
-				starting_score = leg.starting_score,
-				plateau_threshold = leg.plateau_threshold,
-				consecutive_stalls_at_start = leg.consecutive_stalls,
-				leg_best_score = best_score,
-				island_best_after = isl.best_score,
-				incumbent_after = state.incumbent_score,
-				improved_island = improved_island,
-				improved_incumbent = improved_incumbent,
-				turns = leg.turns,
-				usage = total_leg_usage,
-				stop_reason = stop_reason,
-				referee_checks = leg.referee_checks,
-			}
-			table.insert(state.completed_legs, record)
-			append_jsonl(state_dir .. "/history.jsonl", record)
-			write_json_atomic(state_dir .. "/state.json", state)
-
-			cleanup_leg_dirs(leg)
-			remove_tree(cp_dir)
-
-			local unit = unit_pad(plan.unit)
-			local best_str = if best_score ~= nil then climb.format_score(best_score) .. unit else "none"
-			host.log(("climb: leg %02d (island %02d) done [%s] · leg_best = %s · incumbent = %s%s · %d req, %d out tok")
-				:format(leg.leg_number, isl.island, stop_reason, best_str,
-					climb.format_score(state.incumbent_score), unit, total_leg_usage.requests, total_leg_usage.output))
-		end
-
-		local function cleanup_all()
-			local ids: { number } = {}
-			for id in children do
-				table.insert(ids, id)
-			end
-			table.sort(ids)
-			for _, id in ids do
-				host.stop(id)
-			end
-			while next(children) ~= nil do
-				local id = host.wait(5, children)
-				if not id then
-					break
-				end
-				children[id] = nil
-				active_spawns = math.max(0, active_spawns - 1)
-			end
-			for _, item in eval_queue do
-				remove_tree(item.stage_dir)
-			end
-			eval_queue = {}
-			active_evals = 0
-			for i, slot in slots do
-				if slot.phase == "running" then
-					cleanup_leg_dirs(slot.leg)
-					slots[i] = { phase = "done" }
-				end
-			end
-		end
-
-		local ok_loop, loop_err = host.try(function()
-			while true do
-				for i = 1, workers do
-					try_start_slot(i)
-				end
-				local any_active = false
-				for _, slot in slots do
-					if slot.phase ~= "done" then
-						any_active = true
-					end
-					if slot.phase == "running" then
-						maybe_poll_leg_ipc(slot.leg)
-					end
-				end
-				if not any_active and next(children) == nil then
-					break
-				end
-				if next(children) ~= nil then
-					local id, child_ok, child_text = host.wait(POLL_SECS, children)
-					if id then
-						local entry = children[id]
-						children[id] = nil
-						active_spawns = math.max(0, active_spawns - 1)
-						if entry then
-							if entry.kind == "hint" then
-								handle_hint_done(entry, child_ok, child_text)
-							elseif entry.kind == "eval" then
-								handle_eval_done(id, entry, child_ok, child_text, true)
-							elseif entry.kind == "referee" then
-								handle_referee_done(entry, child_ok, child_text)
-							elseif entry.kind == "worker" then
-								finalize_leg(entry.slot_idx, entry.leg, child_ok, child_text)
-							end
-							dispatch_queued_evals()
-						end
-					end
-				else
-					host.sleep(POLL_SECS)
-				end
-			end
-		end)
-
-		cleanup_all()
-		write_json_atomic(state_dir .. "/state.json", state)
-		if not ok_loop then
-			error(loop_err, 0)
-		end
-
-		if apply then
-			climb.overlay_keep_files(best_dir, host.cwd, plan.keep, "apply")
-		end
-
-		host.log(("climb: finished (workers=%d, mode=%s) · baseline = %s%s -> best = %s%s · %d leg(s), %d req, %d out tok")
-			:format(workers, swarm_mode, climb.format_score(plan.baseline_score), unit_pad(plan.unit),
-				climb.format_score(state.incumbent_score), unit_pad(plan.unit),
-				#state.completed_legs, state.total_usage.requests, state.total_usage.output))
-
-		return {
-			baseline_score = plan.baseline_score,
-			incumbent_score = state.incumbent_score,
-			incumbent_leg = state.incumbent_leg,
-			completed_legs = #state.completed_legs,
-			total_usage = state.total_usage,
-			islands = state.islands,
-			applied = apply,
-			state_dir = state_dir,
+local function handle_eval_done(ctx: RunContext, child_id: number, entry: EvalChild, ok: boolean, text: string, allow_dispatch: boolean)
+	local leg = entry.leg
+	leg.eval_children[child_id] = nil
+	ctx.active_evals = math.max(0, ctx.active_evals - 1)
+	local parsed = if ok then decode_table(text) else nil
+	local outcome: EvalOutcome = if parsed
+		then (parsed :: any)
+		else {
+			ok = false,
+			duration_ms = 0,
+			output_tail = "",
+			error = if ok then "invalid eval child payload" else text,
 		}
+
+	local improved_leg = false
+	if outcome.ok and outcome.score ~= nil then
+		local score = outcome.score
+		if leg.leg_best_score == nil or climb.is_better(ctx.plan.direction, score, leg.leg_best_score) then
+			local cp_dir = leg.host_leg_dir .. "/best_candidate"
+			mkdir_p(cp_dir)
+			climb.overlay_keep_files(entry.stage_dir, cp_dir, ctx.plan.keep, "checkpoint")
+			leg.leg_best_score = score
+			write_json_atomic(leg.host_leg_dir .. "/best_score.json", { score = score })
+			improved_leg = true
+		end
+		local ev: EvalEvent = {
+			score = score,
+			improved = improved_leg,
+			elapsed_secs = os.clock() - leg.started_at,
+		}
+		table.insert(leg.eval_events, ev)
+		append_jsonl(leg.host_leg_dir .. "/eval_events.jsonl", ev)
+		append_jsonl(ctx.state_dir .. "/eval_events.jsonl", {
+			unix_ms = now_ms(),
+			leg = leg.leg_number,
+			island = leg.island_id,
+			score = score,
+			improved_leg = improved_leg,
+			eval_duration_ms = outcome.duration_ms,
+			leg_elapsed_secs = ev.elapsed_secs,
+			pool_live_usage = pool_live_usage(ctx),
+		})
+		if ctx.swarm_mode == "greedy" and climb.is_better(ctx.plan.direction, score, ctx.state.incumbent_score) then
+			promote_incumbent(ctx.state_dir, entry.stage_dir, ctx.plan.keep, ctx.apply)
+			ctx.state.incumbent_score = score
+			ctx.state.incumbent_leg = leg.leg_number
+			ctx.state.pool_consecutive_stalls = 0
+			ctx.state.islands[leg.slot_idx].best_score = score
+			ctx.state.islands[leg.slot_idx].best_hash = climb.hash_keep_files(entry.stage_dir, ctx.plan.keep)
+			write_json_atomic(ctx.state_dir .. "/state.json", ctx.state)
+			host.log(("climb: live promotion from leg %02d (island %02d) -> NEW GLOBAL BEST %s%s")
+				:format(leg.leg_number, leg.island_id, climb.format_score(score), unit_pad(ctx.plan.unit)))
+		end
 	end
 
-	return table.freeze(api)
+	if leg.ipc.phase == "connected" and host.stat(leg.ipc.dir) then
+		write_json_atomic(leg.ipc.dir .. "/resp-" .. entry.req_id .. ".json", {
+			ok = outcome.ok,
+			score = outcome.score,
+			improved = improved_leg,
+			duration_ms = outcome.duration_ms,
+			output = outcome.output_tail,
+			error = outcome.error,
+		})
+	end
+	remove_tree(entry.stage_dir)
+	if allow_dispatch then
+		dispatch_queued_evals(ctx)
+	end
+end
+
+local function handle_referee_done(ctx: RunContext, entry: RefereeChild, ok: boolean, text: string)
+	local leg = entry.leg
+	local is_finish = leg.referee.phase == "checking" and leg.referee.for_finish
+	leg.referee = { phase = "idle" }
+	local rec: RefereeRecord = {
+		live_context_tokens = entry.live_ctx,
+		tool_calls = entry.tool_calls,
+		plateau_score = 50,
+		threshold = leg.plateau_threshold,
+		decision = "CONTINUE",
+		reason = "referee unavailable; defaulting to CONTINUE",
+		usage = zero_usage(),
+	}
+	local should_reset = false
+	if ok then
+		local reply_text, usage = decode_stateless_reply(true, text)
+		if usage then
+			rec.usage = usage
+			add_usage(leg.referee_usage, usage, ctx.rates)
+		end
+		if reply_text then
+			local raw = climb.extract_json_object(reply_text)
+			if type(raw) == "table" then
+				local ps = if is_finite(raw.plateau_score) then math.floor(math.clamp(raw.plateau_score, 0, 100) + 0.5) else 50
+				local is_reset = type(raw.decision) == "string" and trim(raw.decision):upper() == "RESET"
+				rec.plateau_score = ps
+				rec.decision = if is_reset then "RESET" else "CONTINUE"
+				rec.reason = sanitize_snippet(tostring(raw.reason or ""), 220)
+				should_reset = is_reset and ps >= leg.plateau_threshold
+			else
+				rec.reason = "referee response had no JSON payload; defaulting to CONTINUE"
+			end
+		end
+	else
+		rec.reason = sanitize_snippet("referee error: " .. text, 220)
+	end
+
+	table.insert(leg.referee_checks, rec)
+	append_jsonl(leg.host_leg_dir .. "/referee_events.jsonl", rec)
+	host.log(("climb: leg %02d (island %02d) referee @%dK tok (%d steps) -> %s (%d/%d%s) · %s")
+		:format(leg.leg_number, leg.island_id, math.floor(rec.live_context_tokens / 1000),
+			rec.tool_calls, rec.decision, rec.plateau_score, rec.threshold,
+			if should_reset then " [RESET]" else "", rec.reason))
+
+	if is_finish then
+		if leg.ipc.phase == "connected" and host.stat(leg.ipc.dir) then
+			local stop = should_reset or leg_budget_exceeded(ctx, leg)
+			if stop then
+				local reason: StopReason = if should_reset then "plateau_reset" else "budget_reached"
+				leg.lifecycle = { phase = "stopping", reason = reason }
+			end
+			reply_finish(leg.ipc.dir, stop)
+		end
+	elseif should_reset and leg.lifecycle.phase == "running" then
+		leg.lifecycle = { phase = "stopping" :: "stopping", reason = "plateau_reset" :: StopReason }
+		host.stop(leg.worker_child)
+	end
+end
+
+local function stop_leg_children(ctx: RunContext, leg: ActiveLeg)
+	if leg.referee.phase == "checking" then
+		local rid = leg.referee.child_id
+		leg.referee = { phase = "idle" }
+		host.stop(rid)
+		local _, r_ok, r_txt = host.wait(5, { [rid] = true })
+		if ctx.children[rid] then
+			ctx.children[rid] = nil
+			ctx.active_spawns -= 1
+			local _, r_usage = decode_stateless_reply(r_ok, r_txt)
+			if r_usage then
+				add_usage(leg.referee_usage, r_usage, ctx.rates)
+			end
+		end
+	end
+
+	local remaining_queue: { PendingEval } = {}
+	for _, item in ctx.eval_queue do
+		if item.leg == leg then
+			remove_tree(item.stage_dir)
+		else
+			table.insert(remaining_queue, item)
+		end
+	end
+	ctx.eval_queue = remaining_queue
+
+	while next(leg.eval_children) ~= nil do
+		local eid, eok, etxt = host.wait(ctx.plan.eval_timeout_secs + 10, leg.eval_children)
+		if not eid then
+			break
+		end
+		local eentry = ctx.children[eid]
+		ctx.children[eid] = nil
+		ctx.active_spawns -= 1
+		if eentry and eentry.kind == "eval" then
+			handle_eval_done(ctx, eid, eentry, eok, etxt, false)
+		end
+	end
+end
+
+local function parse_worker_exit(leg: ActiveLeg, worker_ok: boolean, worker_text: string): string?
+	if worker_ok then
+		local payload = decode_table(worker_text)
+		if not payload then
+			return nil
+		end
+		if type(payload.usage) == "table" then
+			leg.worker_usage = payload.usage
+		end
+		if type(payload.turns) == "number" then
+			leg.turns = payload.turns
+		end
+		if payload.ok == false then
+			if payload.error == "timeout" then
+				if leg.lifecycle.phase == "running" then
+					leg.lifecycle = { phase = "stopping" :: "stopping", reason = "timed_out" :: StopReason }
+				end
+				return nil
+			end
+			return tostring(payload.error)
+		end
+		return nil
+	end
+	if leg.lifecycle.phase == "running" then
+		return worker_text
+	end
+	return nil
+end
+
+local function wait_eval_slot(ctx: RunContext)
+	local cap = ctx.max_concurrent_evals
+	if cap == nil then
+		return
+	end
+	while ctx.active_evals >= cap do
+		local eval_set: { [number]: boolean } = {}
+		for cid, centry in ctx.children do
+			if centry.kind == "eval" then
+				eval_set[cid] = true
+			end
+		end
+		if next(eval_set) == nil then
+			break
+		end
+		local eid, eok, etxt = host.wait(ctx.plan.eval_timeout_secs + 10, eval_set)
+		if not eid then
+			break
+		end
+		local eentry = ctx.children[eid]
+		ctx.children[eid] = nil
+		ctx.active_spawns -= 1
+		if eentry and eentry.kind == "eval" then
+			handle_eval_done(ctx, eid, eentry, eok, etxt, false)
+		end
+	end
+end
+
+local function evaluate_leg_candidates(ctx: RunContext, leg: ActiveLeg, cp_dir: string): (number?, string?, string?)
+	local best_score: number? = nil
+	local best_source: string? = nil
+	local best_hash: string? = nil
+	local has_cp = host.stat(cp_dir) ~= nil
+	local ok_wh, work_hash = pcall(climb.hash_keep_files, leg.work_dir, ctx.plan.keep)
+	local need_work_eval = ok_wh and work_hash ~= leg.seed_hash
+	if has_cp or need_work_eval then
+		wait_eval_slot(ctx)
+	end
+	if has_cp then
+		local ev = climb.evaluate_clean(
+			ctx.base_dir, cp_dir, ctx.plan.keep, ctx.plan.eval_command, host.copies, ctx.plan.eval_timeout_secs,
+			ctx.plan.min_score, ctx.plan.max_score, ctx.run_eval_opts)
+		if ev.ok and ev.score ~= nil then
+			best_score = ev.score
+			best_source = cp_dir
+			best_hash = climb.hash_keep_files(cp_dir, ctx.plan.keep)
+		end
+	end
+	if need_work_eval and work_hash ~= best_hash then
+		local ev = climb.evaluate_clean(
+			ctx.base_dir, leg.work_dir, ctx.plan.keep, ctx.plan.eval_command, host.copies, ctx.plan.eval_timeout_secs,
+			ctx.plan.min_score, ctx.plan.max_score, ctx.run_eval_opts)
+		if ev.ok and ev.score ~= nil and (best_score == nil or climb.is_better(ctx.plan.direction, ev.score, best_score)) then
+			best_score = ev.score
+			best_source = leg.work_dir
+			best_hash = work_hash
+		end
+	end
+	dispatch_queued_evals(ctx)
+	return best_score, best_source, best_hash
+end
+
+local function apply_leg_promotions(
+	ctx: RunContext,
+	isl: IslandState,
+	leg: ActiveLeg,
+	best_score: number?,
+	best_source: string?,
+	best_hash: string?
+): (boolean, boolean)
+	if best_score == nil or best_source == nil or best_hash == nil then
+		return false, false
+	end
+	local improved_island = false
+	local improved_incumbent = false
+	local beat_seed = climb.is_better(ctx.plan.direction, best_score, leg.starting_score)
+	local already_isl = scores_equal(best_score, isl.best_score) and best_hash == isl.best_hash and beat_seed
+	if ((ctx.swarm_mode == "isolated" or beat_seed) and climb.is_better(ctx.plan.direction, best_score, isl.best_score)) or already_isl then
+		climb.overlay_keep_files(best_source, island_best_dir(ctx.state_dir, isl.island), ctx.plan.keep, "checkpoint")
+		isl.best_score = best_score
+		isl.best_hash = best_hash
+		improved_island = true
+	end
+	if climb.is_better(ctx.plan.direction, best_score, ctx.state.incumbent_score) then
+		promote_incumbent(ctx.state_dir, best_source, ctx.plan.keep, ctx.apply)
+		ctx.state.incumbent_score = best_score
+		ctx.state.incumbent_leg = leg.leg_number
+		improved_incumbent = true
+	elseif ctx.state.incumbent_leg == leg.leg_number and scores_equal(best_score, ctx.state.incumbent_score) then
+		improved_incumbent = true
+	end
+	return improved_island, improved_incumbent
+end
+
+local function record_leg_outcome(
+	ctx: RunContext,
+	slot_idx: number,
+	leg: ActiveLeg,
+	total_leg_usage: UsageCounts,
+	best_score: number?,
+	best_source: string?,
+	best_hash: string?,
+	worker_error: string?
+)
+	add_usage(ctx.state.total_usage, total_leg_usage, ctx.rates)
+	local isl = ctx.state.islands[slot_idx]
+	add_usage(isl.usage, total_leg_usage, ctx.rates)
+	isl.legs_completed += 1
+
+	local improved_island, improved_incumbent = apply_leg_promotions(ctx, isl, leg, best_score, best_source, best_hash)
+	table.insert(isl.score_history, isl.best_score)
+	isl.consecutive_stalls = if improved_island then 0 else isl.consecutive_stalls + 1
+	ctx.state.pool_consecutive_stalls = if improved_incumbent then 0 else ctx.state.pool_consecutive_stalls + 1
+
+	local stop_reason: StopReason = if leg.lifecycle.phase == "stopping"
+		then leg.lifecycle.reason
+		elseif worker_error then "failed"
+		else "completed"
+	local record: LegRecord = {
+		leg = leg.leg_number,
+		island = isl.island,
+		swarm_mode = ctx.swarm_mode,
+		model = leg.model,
+		hint_tier = leg.hint_tier,
+		target_hint = leg.target_hint,
+		starting_score = leg.starting_score,
+		plateau_threshold = leg.plateau_threshold,
+		consecutive_stalls_at_start = leg.consecutive_stalls,
+		leg_best_score = best_score,
+		island_best_after = isl.best_score,
+		incumbent_after = ctx.state.incumbent_score,
+		improved_island = improved_island,
+		improved_incumbent = improved_incumbent,
+		turns = leg.turns,
+		usage = total_leg_usage,
+		stop_reason = stop_reason,
+		referee_checks = leg.referee_checks,
+	}
+	table.insert(ctx.state.completed_legs, record)
+	append_jsonl(ctx.state_dir .. "/history.jsonl", record)
+	write_json_atomic(ctx.state_dir .. "/state.json", ctx.state)
+
+	local unit = unit_pad(ctx.plan.unit)
+	local best_str = if best_score ~= nil then climb.format_score(best_score) .. unit else "none"
+	host.log(("climb: leg %02d (island %02d) done [%s] · leg_best = %s · incumbent = %s%s · %d req, %d out tok")
+		:format(leg.leg_number, isl.island, stop_reason, best_str,
+			climb.format_score(ctx.state.incumbent_score), unit, total_leg_usage.requests, total_leg_usage.output))
+end
+
+local function finalize_leg(ctx: RunContext, slot_idx: number, leg: ActiveLeg, worker_ok: boolean, worker_text: string)
+	local prev_slot = ctx.slots[slot_idx]
+	local failures = if prev_slot.phase == "running" then prev_slot.failures else 0
+	ctx.slots[slot_idx] = { phase = "idle" :: "idle" }
+
+	stop_leg_children(ctx, leg)
+	local worker_error = parse_worker_exit(leg, worker_ok, worker_text)
+	local cp_dir = leg.host_leg_dir .. "/best_candidate"
+	local best_score, best_source, best_hash = evaluate_leg_candidates(ctx, leg, cp_dir)
+
+	local total_leg_usage = leg_usage(leg, ctx.rates)
+	if worker_error ~= nil and total_leg_usage.requests == 0 and best_score == nil then
+		cleanup_leg_dirs(leg)
+		remove_tree(leg.host_leg_dir)
+		ctx.legs_launched = math.max(0, ctx.legs_launched - 1)
+		local next_failures = failures + 1
+		if next_failures > MAX_SLOT_RETRIES then
+			error(("climb: slot %02d failed repeatedly: %s"):format(slot_idx, worker_error), 0)
+		end
+		local delay = math.min(10, 0.5 * (2 ^ (next_failures - 1)))
+		ctx.slots[slot_idx] = { phase = "backoff", failures = next_failures, retry_after = os.clock() + delay }
+		host.log(("climb: warning: slot %02d leg %02d failed before progress (%s); retrying in %.1fs [%d/%d]")
+			:format(slot_idx, leg.leg_number, sanitize_snippet(worker_error, 160), delay, next_failures, MAX_SLOT_RETRIES))
+		return
+	end
+
+	record_leg_outcome(ctx, slot_idx, leg, total_leg_usage, best_score, best_source, best_hash, worker_error)
+	cleanup_leg_dirs(leg)
+	remove_tree(cp_dir)
+end
+
+local function cleanup_all(ctx: RunContext)
+	local ids: { number } = {}
+	for id in ctx.children do
+		table.insert(ids, id)
+	end
+	table.sort(ids)
+	for _, id in ids do
+		host.stop(id)
+	end
+	while next(ctx.children) ~= nil do
+		local id = host.wait(5, ctx.children)
+		if not id then
+			break
+		end
+		ctx.children[id] = nil
+		ctx.active_spawns = math.max(0, ctx.active_spawns - 1)
+	end
+	for _, item in ctx.eval_queue do
+		remove_tree(item.stage_dir)
+	end
+	ctx.eval_queue = {}
+	ctx.active_evals = 0
+	for i, slot in ctx.slots do
+		if slot.phase == "running" then
+			cleanup_leg_dirs(slot.leg)
+			ctx.slots[i] = { phase = "done" :: "done" }
+		end
+	end
+end
+
+local function run_event_loop(ctx: RunContext)
+	while true do
+		for i = 1, ctx.workers do
+			try_start_slot(ctx, i)
+		end
+		local any_active = false
+		for _, slot in ctx.slots do
+			if slot.phase ~= "done" then
+				any_active = true
+			end
+			if slot.phase == "running" then
+				maybe_poll_leg_ipc(ctx, slot.leg)
+			end
+		end
+		if not any_active and next(ctx.children) == nil then
+			break
+		end
+		if next(ctx.children) ~= nil then
+			local id, child_ok, child_text = host.wait(POLL_SECS, ctx.children)
+			if id then
+				local entry = ctx.children[id]
+				ctx.children[id] = nil
+				ctx.active_spawns = math.max(0, ctx.active_spawns - 1)
+				if entry then
+					if entry.kind == "hint" then
+						handle_hint_done(ctx, entry, child_ok, child_text)
+					elseif entry.kind == "eval" then
+						handle_eval_done(ctx, id, entry, child_ok, child_text, true)
+					elseif entry.kind == "referee" then
+						handle_referee_done(ctx, entry, child_ok, child_text)
+					elseif entry.kind == "worker" then
+						finalize_leg(ctx, entry.slot_idx, entry.leg, child_ok, child_text)
+					end
+					dispatch_queued_evals(ctx)
+				end
+			end
+		else
+			host.sleep(POLL_SECS)
+		end
+	end
+end
+
+local function climb_run(M: any, opts_raw: { [string]: any }?)
+	local ctx = new_run_context(M, opts_raw or {})
+	local ok_loop, loop_err = host.try(run_event_loop, ctx)
+	cleanup_all(ctx)
+	write_json_atomic(ctx.state_dir .. "/state.json", ctx.state)
+	if not ok_loop then
+		error(loop_err, 0)
+	end
+	if ctx.apply then
+		climb.overlay_keep_files(ctx.best_dir, host.cwd, ctx.plan.keep, "apply")
+	end
+	host.log(("climb: finished (workers=%d, mode=%s) · baseline = %s%s -> best = %s%s · %d leg(s), %d req, %d out tok")
+		:format(ctx.workers, ctx.swarm_mode, climb.format_score(ctx.plan.baseline_score), unit_pad(ctx.plan.unit),
+			climb.format_score(ctx.state.incumbent_score), unit_pad(ctx.plan.unit),
+			#ctx.state.completed_legs, ctx.state.total_usage.requests, ctx.state.total_usage.output))
+	return {
+		baseline_score = ctx.plan.baseline_score,
+		incumbent_score = ctx.state.incumbent_score,
+		incumbent_leg = ctx.state.incumbent_leg,
+		completed_legs = #ctx.state.completed_legs,
+		total_usage = ctx.state.total_usage,
+		islands = ctx.state.islands,
+		applied = ctx.apply,
+		state_dir = ctx.state_dir,
+	}
+end
+
+function climb.bind(M: any)
+	return table.freeze({
+		init = function(opts: { [string]: any })
+			return climb_init(M, opts)
+		end,
+		eval = function(target: string?, state_dir_opt: string?)
+			return climb_eval(M, target, state_dir_opt)
+		end,
+		status = climb_status,
+		run = function(opts_raw: { [string]: any }?)
+			return climb_run(M, opts_raw)
+		end,
+	})
 end
 
 return climb

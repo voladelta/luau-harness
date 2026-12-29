@@ -350,6 +350,33 @@ local function saw(path: string)
 	end
 end
 
+local function host_view_add_trace(real: { [any]: any }, parts: { [string]: any })
+	parts.write = function(path: any, ...: any)
+		if type(path) == "string" then
+			progress("  write " .. M.printable(path))
+		end
+		local ok, err = real.write(path, ...)
+		if not ok then
+			return nil, err
+		end
+		saw(path)
+		return ok
+	end
+	parts.walk = function(dir: any, opts: any, ...: any)
+		if type(dir) == "string" then
+			local glob = if type(opts) == "table" and type(opts.glob) == "string" then " " .. opts.glob else ""
+			progress("  walk " .. headline(dir .. glob))
+		end
+		return real.walk(dir, opts, ...)
+	end
+	parts.list = function(dir: any, ...: any)
+		if type(dir) == "string" then
+			progress("  list " .. M.printable(dir))
+		end
+		return real.list(dir, ...)
+	end
+end
+
 local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, trace: boolean): { [string]: any }
 	local parts: { [string]: any } = {
 		post = function(endpoint: any, ...: any)
@@ -404,30 +431,7 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 		end,
 	}
 	if trace then
-		parts.write = function(path: any, ...: any)
-			if type(path) == "string" then
-				progress("  write " .. M.printable(path))
-			end
-			local ok, err = real.write(path, ...)
-			if not ok then
-				return nil, err
-			end
-			saw(path)
-			return ok
-		end
-		parts.walk = function(dir: any, opts: any, ...: any)
-			if type(dir) == "string" then
-				local glob = if type(opts) == "table" and type(opts.glob) == "string" then " " .. opts.glob else ""
-				progress("  walk " .. headline(dir .. glob))
-			end
-			return real.walk(dir, opts, ...)
-		end
-		parts.list = function(dir: any, ...: any)
-			if type(dir) == "string" then
-				progress("  list " .. M.printable(dir))
-			end
-			return real.list(dir, ...)
-		end
+		host_view_add_trace(real, parts)
 	end
 	return parts
 end
@@ -769,7 +773,7 @@ M.layout_lines = 60
 
 type Dir = { names: { string }, dirs: { [string]: Dir }, files: number }
 
-function M.tree(paths: { string }, limit: number): string
+local function tree_build(paths: { string }): Dir
 	local root: Dir = { names = {}, dirs = {}, files = 0 }
 	local previous: string? = nil
 	for _, path in paths do
@@ -794,7 +798,43 @@ function M.tree(paths: { string }, limit: number): string
 			end
 		end
 	end
+	return root
+end
 
+local function tree_render(root: Dir, open: { [Dir]: boolean }, limit: number): { string }
+	local lines: { string } = {}
+	local stack: { { dir: Dir, indent: string, index: number } } = { { dir = root, indent = "", index = 1 } }
+	while #stack > 0 do
+		local frame = stack[#stack]
+		if frame.index > #frame.dir.names then
+			table.remove(stack)
+			continue
+		end
+		if #lines == limit then
+			table.insert(lines, ("... and %d more"):format(#frame.dir.names - frame.index + 1))
+			table.remove(stack)
+			continue
+		end
+		local name = frame.dir.names[frame.index]
+		frame.index += 1
+		local sub = frame.dir.dirs[name]
+		local line = frame.indent .. (M.printable(name):gsub("%s+", " "))
+		if not sub then
+			table.insert(lines, line)
+		elseif open[sub] then
+			table.insert(lines, line .. "/")
+			table.insert(stack, { dir = sub, indent = frame.indent .. "  ", index = 1 })
+		elseif sub.files > 0 then
+			table.insert(lines, ("%s/ (%d %s)"):format(line, sub.files, sub.files == 1 and "file" or "files"))
+		else
+			table.insert(lines, line .. "/")
+		end
+	end
+	return lines
+end
+
+function M.tree(paths: { string }, limit: number): string
+	local root = tree_build(paths)
 	local open: { [Dir]: boolean } = { [root] = true }
 	local queue, shown = { root }, math.min(#root.names, limit)
 	local at = 0
@@ -817,30 +857,7 @@ function M.tree(paths: { string }, limit: number): string
 			end
 		end
 	end
-
-	local lines: { string } = {}
-	local function walk(dir: Dir, indent: string)
-		for i, name in dir.names do
-			if #lines == limit then
-				table.insert(lines, ("... and %d more"):format(#dir.names - i + 1))
-				return
-			end
-			local sub = dir.dirs[name]
-			local line = indent .. (M.printable(name):gsub("%s+", " "))
-			if not sub then
-				table.insert(lines, line)
-			elseif open[sub] then
-				table.insert(lines, line .. "/")
-				walk(sub, indent .. "  ")
-			elseif sub.files > 0 then
-				table.insert(lines, ("%s/ (%d %s)"):format(line, sub.files, sub.files == 1 and "file" or "files"))
-			else
-				table.insert(lines, line .. "/")
-			end
-		end
-	end
-	walk(root, "")
-	return table.concat(lines, "\n")
+	return table.concat(tree_render(root, open, limit), "\n")
 end
 
 local function git_files(): { string }?
@@ -1728,9 +1745,8 @@ end
 
 local started_on = os.date("%Y-%m-%d")
 
-function M.system_prompt(): string
-	local ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0
-	local parts = {
+local function prompt_core_sections(ripgrep: boolean): { string }
+	return {
 		("# Role\n\nYou are a coding agent working in %s. This session started on %s. Be efficient: get the right result "
 			.. "with the least effort, skipping unnecessary reads, searches and detours. You act by running Luau code with the lua "
 			.. "tool; the code calls the functions the tool lists. Put several steps in one call when you know what "
@@ -1774,33 +1790,38 @@ function M.system_prompt(): string
 			.. (ripgrep and " For other searches, use rg through bash rather than plain grep." or "")
 			.. "\n- When a call fails, read the error and change the approach or the arguments. Repeat a call "
 			.. "unchanged only after a failure that passes by itself, such as a timeout or a busy service.",
-		"# For the next reader\n\n"
-			.. "Write code, tests and docs for someone who will not see this session, its prior versions or its "
-			.. "rejected attempts. Keep them focused on how the system works now, and put change history and "
-			.. "rationale in commit messages or pull request descriptions. Make names, invariants, file layout and "
-			.. "error messages clear on their own so a future reader or agent can act safely without outside context. "
-			.. "Before finishing, re-read your changes as that reader and cut anything that makes sense only to "
-			.. "someone who watched you edit, such as comments or tests saying deleted code is gone.",
-		"# Verification\n\n"
-			.. "Check your work against something that can fail: the project's tests or build, the command the task "
-			.. "names, or a check you write when there is none. Run it before the change where the starting state "
-			.. "matters, run it after, and keep fixing until it passes. Say which checks you could not run.",
-		"# Extending the harness\n\n"
-			.. "You run on the loop built into hx; .hx/loop.luau, if the project has one, starts "
-			.. "from it and changes parts. Your code can read the built-in source as host.default_loop. Extensions "
-			.. "are Luau modules in .hx/ext/NAME.luau: the first line is a `--` comment saying what the module does, "
-			.. "and it returns "
-			.. "a table of functions. Call one from your code as ext(\"NAME\").fn(...); write it with write(). Extensions stay with "
-			.. "the project, so write one when you notice a chore you will meet again, and keep it as small as the chore. "
-			.. "A procedure you will follow again, rather than code, is a skill: .hx/skills/NAME/SKILL.md, with front "
-			.. "matter giving its name and a description of when to use it."
-			.. (host.skills.hx and " skill(\"hx\") says which of these a need calls for and how each is written "
-				.. "and tried, and covers the loop, sub-agents and scripts: load it before you add to the harness." or ""),
-		"# Output\n\n"
-			.. "While you work, write at most a line beside a tool call, and only when it tells the user something "
-			.. "the call does not, unless a skill or workflow you follow asks for more, such as a plan. When the task is done, finish with a short report: what you changed, what you "
-			.. "checked, what is left.",
 	}
+end
+
+function M.system_prompt(): string
+	local ripgrep = host.sh("command -v rg", { timeout = 10 }).code == 0
+	local parts = prompt_core_sections(ripgrep)
+	table.insert(parts, "# For the next reader\n\n"
+		.. "Write code, tests and docs for someone who will not see this session, its prior versions or its "
+		.. "rejected attempts. Keep them focused on how the system works now, and put change history and "
+		.. "rationale in commit messages or pull request descriptions. Make names, invariants, file layout and "
+		.. "error messages clear on their own so a future reader or agent can act safely without outside context. "
+		.. "Before finishing, re-read your changes as that reader and cut anything that makes sense only to "
+		.. "someone who watched you edit, such as comments or tests saying deleted code is gone.")
+	table.insert(parts, "# Verification\n\n"
+		.. "Check your work against something that can fail: the project's tests or build, the command the task "
+		.. "names, or a check you write when there is none. Run it before the change where the starting state "
+		.. "matters, run it after, and keep fixing until it passes. Say which checks you could not run.")
+	table.insert(parts, "# Extending the harness\n\n"
+		.. "You run on the loop built into hx; .hx/loop.luau, if the project has one, starts "
+		.. "from it and changes parts. Your code can read the built-in source as host.default_loop. Extensions "
+		.. "are Luau modules in .hx/ext/NAME.luau: the first line is a `--` comment saying what the module does, "
+		.. "and it returns "
+		.. "a table of functions. Call one from your code as ext(\"NAME\").fn(...); write it with write(). Extensions stay with "
+		.. "the project, so write one when you notice a chore you will meet again, and keep it as small as the chore. "
+		.. "A procedure you will follow again, rather than code, is a skill: .hx/skills/NAME/SKILL.md, with front "
+		.. "matter giving its name and a description of when to use it."
+		.. (host.skills.hx and " skill(\"hx\") says which of these a need calls for and how each is written "
+			.. "and tried, and covers the loop, sub-agents and scripts: load it before you add to the harness." or ""))
+	table.insert(parts, "# Output\n\n"
+		.. "While you work, write at most a line beside a tool call, and only when it tells the user something "
+		.. "the call does not, unless a skill or workflow you follow asks for more, such as a plan. When the task is done, finish with a short report: what you changed, what you "
+		.. "checked, what is left.")
 	if host.provider == "deepseek" or M.model:lower():find("deepseek", 1, true) then
 		table.insert(parts, 2, "Minimize thinking tokens. Reason only as much as necessary. Do not loop, "
 			.. "re-evaluate correct ideas, or generate long theoretical discussions. Prefer action and verification "
@@ -2445,6 +2466,59 @@ local function ask_with_recovery(system: string, talk: Conversation): Reply
 	error("unreachable")
 end
 
+local function turn_answer_calls(
+	system: string,
+	talk: Conversation,
+	calls: { any },
+	cut_off: boolean,
+	count: number
+): (boolean, string?)
+	local permission = talk.permission
+	if permission then
+		permission.before_answer()
+	end
+	local terminal = if live.agent and #calls == 1 then find_tool(calls[1].name) else nil
+	local stage = context.begin_stage(talk.steps)
+	local outer_stage = live.stage
+	live.stage = stage
+	local answer_ok, answer_err = pcall(talk.answer, talk, function(call): (string, boolean, { Part }?)
+		if cut_off then
+			return "error: this call was cut off by the output limit and did not run. Send it again, smaller.", true, nil
+		end
+		return run_tool(call)
+	end)
+	live.stage = outer_stage
+	if not answer_ok then
+		error(answer_err, 0)
+	end
+	local committed, edited = context.commit_stage(talk.steps, stage)
+	if edited then
+		talk.steps = committed
+		assert(talk:problem() == nil, "context edit produced invalid history")
+		trim_media(talk.steps)
+		context.mark_reduced(talk.budget, false)
+		if talk.on_answer then
+			talk.on_answer(talk)
+		end
+	end
+	if permission and permission.after_answer(count) then
+		return true, nil
+	end
+	local last = talk.steps[#talk.steps]
+	if terminal and terminal.finish_worker and not last.is_error and last.result then
+		return true, last.result[1].text
+	end
+	local current_bytes = context.payload_bytes(system, tool_specs(), talk.steps)
+	local decision = context.evaluate_budget(
+		talk.budget, current_bytes, M.compact_at, M.context_mode, M.context_warn, M.context_urgent, M.compact_nudges)
+	if decision.action == "compact" then
+		M.compact(system, talk)
+	elseif decision.notice then
+		append_notice(talk.steps, talk.ids, decision.notice)
+	end
+	return false, nil
+end
+
 local function turn(system: string, talk: Conversation): string?
 	local waited = false
 	local max_replies = M.max_replies
@@ -2465,55 +2539,9 @@ local function turn(system: string, talk: Conversation): string?
 		local calls = talk:reply(reply.steps)
 		if #calls > 0 then
 			show_text(reply)
-			local permission = talk.permission
-			if permission then
-				permission.before_answer()
-			end
-			local terminal = if live.agent and #calls == 1 then find_tool(calls[1].name) else nil
-			local stage = context.begin_stage(talk.steps)
-			local outer_stage = live.stage
-			live.stage = stage
-			local answer_ok, answer_err = pcall(talk.answer, talk, function(call)
-				if cut_off then
-					return "error: this call was cut off by the output limit and did not run. Send it again, smaller.", true, nil
-				end
-				return run_tool(call)
-			end)
-			live.stage = outer_stage
-			if not answer_ok then
-				error(answer_err, 0)
-			end
-			local committed, edited = context.commit_stage(talk.steps, stage)
-			if edited then
-				talk.steps = committed
-				assert(talk:problem() == nil, "context edit produced invalid history")
-				trim_media(talk.steps)
-				context.mark_reduced(talk.budget, false)
-				if talk.on_answer then
-					talk.on_answer(talk)
-				end
-			end
-			if permission and permission.after_answer(count) then
-				return nil
-			end
-			local last = talk.steps[#talk.steps]
-			if terminal and terminal.finish_worker and not last.is_error and last.result then
-				return last.result[1].text
-			end
-			local current_bytes = context.payload_bytes(system, tool_specs(), talk.steps)
-			local decision = context.evaluate_budget(
-				talk.budget,
-				current_bytes,
-				M.compact_at,
-				M.context_mode,
-				M.context_warn,
-				M.context_urgent,
-				M.compact_nudges
-			)
-			if decision.action == "compact" then
-				M.compact(system, talk)
-			elseif decision.notice then
-				append_notice(talk.steps, talk.ids, decision.notice)
+			local stop_now, result_text = turn_answer_calls(system, talk, calls, cut_off, count)
+			if stop_now then
+				return result_text
 			end
 		elseif cut_off then
 			show_text(reply)
@@ -2867,8 +2895,7 @@ local function last_words(steps: { Step }): string
 	return text_of(table.move(steps, said + 1, #steps, 1, {}))
 end
 
-local function work(agent: Agent, system: string, task: string): string
-	local began = os.clock()
+local function work_init_live(agent: Agent)
 	local parent_live = active_live()
 	local child_scratch = make_scratch()
 	if not agent.fresh then
@@ -2895,6 +2922,11 @@ local function work(agent: Agent, system: string, task: string): string
 	live.seen = if isolated then moved(agent.seen, "", host.cwd) else table.clone(agent.seen)
 	live.wrote, live.shared_since = {}, if isolated then nil else file_clock()
 	live.effort = agent.effort
+end
+
+local function work(agent: Agent, system: string, task: string): string
+	local began = os.clock()
+	work_init_live(agent)
 	local talk = Conversation.new(agent.model or M.agent_model or M.model)
 	talk.prompt_cache_key = agent.talk.prompt_cache_key
 	talk.steps = table.clone(agent.talk.steps)
@@ -2989,28 +3021,58 @@ type Report =
 		reason: string? }
 	| { kind: "cancelled", usage: AgentUsage, report: string, patch: string? }
 
+local function finish_collect_copy(agent: Agent, copied: string?): (string?, string?, string?, string?)
+	if agent.mode == "workspace" then
+		local removed, why = workspace.remove(copied :: string)
+		agent.run = nil
+		if not removed then
+			return nil, nil, nil, ("its workspace could not be removed: %s; it is still in %s"):format(
+				tostring(why), tostring(copied))
+		end
+		return nil, nil, nil, nil
+	end
+	if agent.mode == "copy" then
+		local taken, description, path = pcall(take_patch, agent)
+		if taken then
+			return description, path, nil, nil
+		end
+		local patch_error = ("its copy could not be read: %s; it is still in %s"):format(
+			tostring(description), tostring(copied))
+		return "[" .. patch_error .. "]", nil, patch_error, nil
+	end
+	return nil, nil, nil, nil
+end
+
+local function finish_stopped(
+	agent: Agent,
+	returned: boolean,
+	text: string,
+	started: number,
+	stopping: boolean,
+	change: string?,
+	patch: string?,
+	cleanup_error: string?,
+	usage: AgentUsage
+): Report
+	local touched = if agent.mode == "shared" then ", and may have changed files" else ""
+	local cancelled = stopping and text == "terminated"
+	local reason = if cancelled then "as you asked, " else ""
+	local detail = if cancelled then "" else " (" .. (if returned then "its result could not be read" else text) .. ")"
+	local report = ("[agent %s: stopped %safter %.0f s%s. It has the conversation it had before this task%s.]\n%s")
+		:format(agent.name, reason, os.clock() - started, detail, touched, trail(agent, {}, change)):gsub("\n$", "")
+	if cleanup_error then
+		report ..= "\n[" .. cleanup_error .. "]"
+	end
+	if cancelled then
+		return { kind = "cancelled", usage = usage, report = report, patch = patch }
+	end
+	return { kind = "failed", usage = usage, error = report, report = report, patch = patch }
+end
+
 local function finish(name: string, returned: boolean, text: string, started: number, stopping: boolean): Report
 	local agent = fleet.agents[name]
 	local copied = if agent.run then agent.run.dir else nil
-	local change, patch, patch_error = nil :: string?, nil :: string?, nil :: string?
-	local cleanup_error: string? = nil
-	if agent.mode == "workspace" then
-		local removed, why = workspace.remove(copied :: string)
-		if not removed then
-			cleanup_error = ("its workspace could not be removed: %s; it is still in %s"):format(
-				tostring(why), tostring(copied))
-		end
-		agent.run = nil
-	elseif agent.mode == "copy" then
-		local taken, description, path = pcall(take_patch, agent)
-		if taken then
-			change, patch = description, path
-		else
-			patch_error = ("its copy could not be read: %s; it is still in %s"):format(tostring(description), tostring(copied))
-			change = "[" .. patch_error .. "]"
-		end
-	end
-	local touched = if agent.mode == "shared" then ", and may have changed files" else ""
+	local change, patch, patch_error, cleanup_error = finish_collect_copy(agent, copied)
 	local done: {
 		steps: { Step },
 		words: string?,
@@ -3032,18 +3094,7 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 	end
 	local usage: AgentUsage = { requests = 0, input = 0, cached = 0, output = 0, complete = false }
 	if not done then
-		local cancelled = stopping and text == "terminated"
-		local reason = if cancelled then "as you asked, " else ""
-		local detail = if cancelled then "" else " (" .. (if returned then "its result could not be read" else text) .. ")"
-		local report = ("[agent %s: stopped %safter %.0f s%s. It has the conversation it had before this task%s.]\n%s")
-			:format(name, reason, os.clock() - started, detail, touched, trail(agent, {}, change)):gsub("\n$", "")
-		if cleanup_error then
-			report ..= "\n[" .. cleanup_error .. "]"
-		end
-		if cancelled then
-			return { kind = "cancelled", usage = usage, report = report, patch = patch }
-		end
-		return { kind = "failed", usage = usage, error = report, report = report, patch = patch }
+		return finish_stopped(agent, returned, text, started, stopping, change, patch, cleanup_error, usage)
 	end
 	usage.requests, usage.complete = done.requests, done.complete
 	if agent.mode == "copy" and fleet.copy_system then
@@ -3519,6 +3570,121 @@ local function lead_turn(system: string, talk: Conversation, task: string)
 	M.turn(system, talk)
 end
 
+local function announce_permission_resume(talk: Conversation)
+	talk:say("hx restarted with the access the user approved: " .. host.permission_resume
+		.. ". The denied call was not replayed. Continue the task.")
+end
+
+local function attach_permission_hooks(system: string, talk: Conversation, state: { restarting: boolean })
+	if not host.file_permission then
+		return
+	end
+	talk.permission = {
+		before_answer = function()
+			host.file_permission("watch")
+		end,
+		after_answer = function(replies: number): boolean
+			local granted = host.file_permission("ask", log_path)
+			if granted then
+				local interrupted = at_work()
+				if #interrupted > 0 then
+					talk:say("Access restart interrupts outstanding requests: " .. table.concat(interrupted, ", ")
+						.. ". Review partial edits before starting fresh agents. Old request handles are gone.")
+				end
+				local saved, why = save(system, talk, log_path, { restart_replies = replies })
+				if not saved then
+					host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
+				else
+					state.restarting = host.file_permission("commit") == true
+				end
+			elseif granted == false then
+				talk:say("The user declined the access request. Do not ask again for that path; report the denial and stop.")
+			end
+			return state.restarting
+		end,
+	}
+end
+
+local function main_noninteractive(system: string, talk: Conversation, task: string, state: { restarting: boolean }): number
+	local ok, err
+	if host.permission_resume and talk:state() == "ready" then
+		announce_permission_resume(talk)
+		ok, err = host.try(M.turn, system, talk)
+	else
+		if task == "" then
+			local lines = {}
+			for line in host.input do
+				table.insert(lines, line)
+			end
+			task = table.concat(lines, "\n")
+		end
+		if task:match("^%s*$") then
+			error('no task: give it as arguments, as in hx "fix the tests", or on stdin', 0)
+		end
+		ok, err = host.try(lead_turn, system, talk, task)
+	end
+	if not state.restarting then
+		save(system, talk, log_path)
+		report()
+	end
+	if not ok then
+		error(err, 0)
+	end
+	return 0
+end
+
+local function main_interactive(system: string, talk: Conversation, state: { restarting: boolean }): number
+	local function run_turn(fn: (...any) -> (), ...: any)
+		local ok, err = host.try(fn, system, talk, ...)
+		if not ok then
+			if err == "terminated" then
+				save(system, talk, log_path)
+				host.log(PASTE_OFF)
+				error(err, 0)
+			end
+			if err == "interrupted" then
+				talk:abandon("interrupted by the user")
+				host.log("[interrupted]")
+			else
+				talk:abandon("the turn failed: " .. tostring(err))
+				host.log(M.printable("[the turn failed: " .. tostring(err) .. "]"))
+			end
+		end
+		if not state.restarting then
+			save(system, talk, log_path)
+		end
+	end
+
+	progress(("hx: %s in %s. Ctrl-C stops a turn, Ctrl-D leaves."):format(M.model, host.cwd :: string))
+	if host.permission_resume and talk:state() == "ready" then
+		announce_permission_resume(talk)
+		run_turn(M.turn)
+	end
+	while not state.restarting do
+		local prompt = PASTE_ON .. "> "
+		local read_ok, line = host.try(M.read_message, function()
+			local text = host.input(prompt)
+			prompt = ""
+			return text
+		end)
+		if not read_ok then
+			host.log(PASTE_OFF)
+			error(line, 0)
+		end
+		if not line then
+			break
+		end
+		if not line:match("^%s*$") then
+			run_turn(lead_turn, line)
+		end
+	end
+	host.log(PASTE_OFF)
+	if not state.restarting then
+		report()
+	end
+	return 0
+end
+
 function M.main(): number
 	local workflow = selected_workflow()
 	if workflow then
@@ -3542,117 +3708,12 @@ function M.main(): number
 	talk.on_answer = function()
 		save(system, talk, log_path)
 	end
-	local task = table.concat(host.args, " ")
-
-	local function announce_permission_resume()
-		talk:say("hx restarted with the access the user approved: " .. host.permission_resume
-			.. ". The denied call was not replayed. Continue the task.")
-	end
-
-	local restarting = false
-	if host.file_permission then
-		talk.permission = {
-			before_answer = function()
-				host.file_permission("watch")
-			end,
-			after_answer = function(replies: number): boolean
-				local granted = host.file_permission("ask", log_path)
-				if granted then
-					local interrupted = at_work()
-					if #interrupted > 0 then
-						talk:say("Access restart interrupts outstanding requests: " .. table.concat(interrupted, ", ")
-							.. ". Review partial edits before starting fresh agents. Old request handles are gone.")
-					end
-					local saved, why = save(system, talk, log_path, { restart_replies = replies })
-					if not saved then
-						host.log(M.printable("hx: cannot save the conversation for restart: " .. tostring(why)))
-					else
-						restarting = host.file_permission("commit") == true
-					end
-				elseif granted == false then
-					talk:say("The user declined the access request. Do not ask again for that path; report the denial and stop.")
-				end
-				return restarting
-			end,
-		}
-	end
-
+	local state = { restarting = false }
+	attach_permission_hooks(system, talk, state)
 	if not host.interactive then
-		local ok, err
-		if host.permission_resume and talk:state() == "ready" then
-			announce_permission_resume()
-			ok, err = host.try(M.turn, system, talk)
-		else
-			if task == "" then
-				local lines = {}
-				for line in host.input do
-					table.insert(lines, line)
-				end
-				task = table.concat(lines, "\n")
-			end
-			if task:match("^%s*$") then
-				error('no task: give it as arguments, as in hx "fix the tests", or on stdin', 0)
-			end
-			ok, err = host.try(lead_turn, system, talk, task)
-		end
-		if not restarting then
-			save(system, talk, log_path)
-			report()
-		end
-		if not ok then
-			error(err, 0)
-		end
-		return 0
+		return main_noninteractive(system, talk, table.concat(host.args, " "), state)
 	end
-	local function run_turn(fn: (...any) -> (), ...: any)
-		local ok, err = host.try(fn, system, talk, ...)
-		if not ok then
-			if err == "terminated" then
-				save(system, talk, log_path)
-				host.log(PASTE_OFF)
-				error(err, 0)
-			end
-			if err == "interrupted" then
-				talk:abandon("interrupted by the user")
-				host.log("[interrupted]")
-			else
-				talk:abandon("the turn failed: " .. tostring(err))
-				host.log(M.printable("[the turn failed: " .. tostring(err) .. "]"))
-			end
-		end
-		if not restarting then
-			save(system, talk, log_path)
-		end
-	end
-
-	progress(("hx: %s in %s. Ctrl-C stops a turn, Ctrl-D leaves."):format(M.model, host.cwd :: string))
-	if host.permission_resume and talk:state() == "ready" then
-		announce_permission_resume()
-		run_turn(M.turn)
-	end
-	while not restarting do
-		local prompt = PASTE_ON .. "> "
-		local read_ok, line = host.try(M.read_message, function()
-			local text = host.input(prompt)
-			prompt = ""
-			return text
-		end)
-		if not read_ok then
-			host.log(PASTE_OFF)
-			error(line, 0)
-		end
-		if not line then
-			break
-		end
-		if not line:match("^%s*$") then
-			run_turn(lead_turn, line)
-		end
-	end
-	host.log(PASTE_OFF)
-	if not restarting then
-		report()
-	end
-	return 0
+	return main_interactive(system, talk, state)
 end
 
 return M

@@ -33,12 +33,14 @@ using Clock = std::chrono::steady_clock;
 constexpr auto issuer = "https://auth.openai.com";
 constexpr auto resource = "https://api.openai.com/v1";
 constexpr auto token_url = "https://auth.openai.com/api/accounts/oauth/token";
-constexpr auto scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+constexpr auto scopes =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 constexpr auto dynamic = "dynamic_agent_client";
 constexpr auto models_url = "https://api.openai.com/v1/models";
 constexpr auto quota_code = "subscription_sharing_usage_limit_exceeded";
 constexpr auto login = "Sign in again with hx chatsub login PROFILE";
-constexpr std::string_view identifier_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+constexpr std::string_view identifier_chars =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
 
 bool valid_identifier(std::string_view id) {
     return !id.empty() && id.size() <= 64 && id.find_first_not_of(identifier_chars) == id.npos;
@@ -85,7 +87,8 @@ std::string random_id() {
 
 std::string decode_base64url(std::string s) {
     require(!s.empty() && s.size() % 4 != 1 &&
-            s.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == s.npos);
+            s.find_first_not_of(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == s.npos);
     std::ranges::replace(s, '-', '+');
     std::ranges::replace(s, '_', '/');
     size_t n = s.size() * 6 / 8;
@@ -94,7 +97,8 @@ std::string decode_base64url(std::string s) {
     }
     std::string bytes(s.size(), ' ');
     require(EVP_DecodeBlock(reinterpret_cast<unsigned char*>(bytes.data()),
-                            reinterpret_cast<const unsigned char*>(s.data()), static_cast<int>(s.size())) >= 0);
+                            reinterpret_cast<const unsigned char*>(s.data()),
+                            static_cast<int>(s.size())) >= 0);
     bytes.resize(n);
     return bytes;
 }
@@ -120,7 +124,8 @@ std::string form(const Fields& fields) {
 std::string unescape(std::string value) {
     std::ranges::replace(value, '+', ' ');
     int n = 0;
-    std::unique_ptr<char, decltype(&curl_free)> s(curl_easy_unescape(nullptr, value.c_str(), 0, &n), curl_free);
+    std::unique_ptr<char, decltype(&curl_free)> s(curl_easy_unescape(nullptr, value.c_str(), 0, &n),
+                                                  curl_free);
     require(bool(s) && n == static_cast<int>(std::string_view(s.get()).size()));
     return s.get();
 }
@@ -130,8 +135,10 @@ Fields split(std::string_view s) {
     for (auto pair : std::views::split(s, '&')) {
         std::string_view p(pair);
         auto eq = p.find('=');
-        require(eq != p.npos &&
-                fields.emplace(unescape(std::string(p.substr(0, eq))), unescape(std::string(p.substr(eq + 1)))).second);
+        require(eq != p.npos && fields
+                                    .emplace(unescape(std::string(p.substr(0, eq))),
+                                             unescape(std::string(p.substr(eq + 1))))
+                                    .second);
     }
     return fields;
 }
@@ -186,8 +193,8 @@ auto owned(T* p) {
 
 auto jwk_number(const std::string& s) {
     auto bytes = decode_base64url(s);
-    return owned<BN_free>(
-        BN_bin2bn(reinterpret_cast<const unsigned char*>(bytes.data()), static_cast<int>(bytes.size()), nullptr));
+    return owned<BN_free>(BN_bin2bn(reinterpret_cast<const unsigned char*>(bytes.data()),
+                                    static_cast<int>(bytes.size()), nullptr));
 }
 
 void verify(const std::string& jwt, std::optional<std::string_view> nonce, Fields& profile) {
@@ -202,7 +209,8 @@ void verify(const std::string& jwt, std::optional<std::string_view> nonce, Field
     yyjson_val* key = nullptr;
     for (size_t i = 0; i < yyjson_arr_size(keys); ++i) {
         auto k = yyjson_arr_get(keys, i);
-        if (field(k, "kid") == kid && field(k, "kty") == "RSA" && (!get(k, "use") || field(k, "use") == "sig") &&
+        if (field(k, "kid") == kid && field(k, "kty") == "RSA" &&
+            (!get(k, "use") || field(k, "use") == "sig") &&
             (!get(k, "alg") || field(k, "alg") == "RS256")) {
             key = k;
         }
@@ -210,7 +218,8 @@ void verify(const std::string& jwt, std::optional<std::string_view> nonce, Field
     require(key != nullptr);
     auto n = jwk_number(field(key, "n")), e = jwk_number(field(key, "e"));
     auto builder = owned<OSSL_PARAM_BLD_free>(OSSL_PARAM_BLD_new());
-    require(OSSL_PARAM_BLD_push_BN(builder.get(), "n", n.get()) && OSSL_PARAM_BLD_push_BN(builder.get(), "e", e.get()));
+    require(OSSL_PARAM_BLD_push_BN(builder.get(), "n", n.get()) &&
+            OSSL_PARAM_BLD_push_BN(builder.get(), "e", e.get()));
     auto params = owned<OSSL_PARAM_free>(OSSL_PARAM_BLD_to_param(builder.get()));
     auto ctx = owned<EVP_PKEY_CTX_free>(EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr));
     EVP_PKEY* raw = nullptr;
@@ -220,8 +229,9 @@ void verify(const std::string& jwt, std::optional<std::string_view> nonce, Field
     auto md = owned<EVP_MD_CTX_free>(EVP_MD_CTX_new());
     auto sig = decode_base64url(jwt.substr(b + 1));
     require(EVP_DigestVerifyInit(md.get(), nullptr, EVP_sha256(), nullptr, pub.get()) == 1 &&
-                EVP_DigestVerify(md.get(), reinterpret_cast<const unsigned char*>(sig.data()), sig.size(),
-                                 reinterpret_cast<const unsigned char*>(jwt.data()), b) == 1,
+                EVP_DigestVerify(md.get(), reinterpret_cast<const unsigned char*>(sig.data()),
+                                 sig.size(), reinterpret_cast<const unsigned char*>(jwt.data()),
+                                 b) == 1,
             "Invalid ChatGPT ID token signature");
     auto payload = parse(decode_base64url(jwt.substr(a + 1, b - a - 1)));
     auto v = yyjson_doc_get_root(payload.get());
@@ -231,12 +241,14 @@ void verify(const std::string& jwt, std::optional<std::string_view> nonce, Field
     if (yyjson_arr_size(audience) == 1) {
         audience = yyjson_arr_get(audience, 0);
     }
-    require(yyjson_is_str(audience) && std::string_view(yyjson_get_str(audience), yyjson_get_len(audience)) == client,
+    require(yyjson_is_str(audience) &&
+                std::string_view(yyjson_get_str(audience), yyjson_get_len(audience)) == client,
             "Invalid ChatGPT ID token audience");
     require(!get(v, "azp") || field(v, "azp") == client, "Wrong ChatGPT authorized party");
     require(field(v, "iss") == issuer, "Invalid ChatGPT ID token issuer");
     require(!sub.empty(), "Missing ChatGPT ID token subject");
-    require(yyjson_get_sint(get(v, "exp")) > time(nullptr), "ChatGPT ID token expired or missing expiry");
+    require(yyjson_get_sint(get(v, "exp")) > time(nullptr),
+            "ChatGPT ID token expired or missing expiry");
     require(!nonce || field(v, "nonce") == *nonce, "Invalid ChatGPT ID token nonce");
     require(!profile.contains("sub") || profile.at("sub") == sub, "Different ChatGPT account");
     profile["sub"] = sub;
@@ -257,13 +269,15 @@ ProfileState profile_state(const Fields& profile) {
     if (profile.empty()) {
         return ProfileState::Unregistered;
     }
-    require(profile.contains("sub") && profile.contains("client_id") && !profile.at("sub").empty() &&
-                !profile.at("client_id").empty() && profile.at("client_id") != dynamic,
+    require(profile.contains("sub") && profile.contains("client_id") &&
+                !profile.at("sub").empty() && !profile.at("client_id").empty() &&
+                profile.at("client_id") != dynamic,
             "Invalid ChatGPT registration");
     if (!profile.contains("refresh_token")) {
         return ProfileState::SignedOut;
     }
-    require(!profile.at("refresh_token").empty() && profile.contains("access_token") && profile.contains("expires"),
+    require(!profile.at("refresh_token").empty() && profile.contains("access_token") &&
+                profile.contains("expires"),
             "Incomplete ChatGPT credentials");
     return ProfileState::SignedIn;
 }
@@ -278,7 +292,8 @@ struct Store {
         require(valid_identifier(profile),
                 "Select a ChatGPT profile with HX_CHATSUB_PROFILE (letters, digits, - or _)");
         auto path = directory();
-        require(!beneath(path, fs::current_path()), "ChatGPT credentials must be outside the project");
+        require(!beneath(path, fs::current_path()),
+                "ChatGPT credentials must be outside the project");
         require(mkdir(path.c_str(), 0700) == 0 || errno == EEXIST);
         dir = UniqueFd(open(path.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         check(dir.get(), true);
@@ -292,7 +307,8 @@ struct Store {
     }
 
     [[nodiscard]] UniqueFd acquire(const std::string& name) const {
-        UniqueFd lock(openat(dir.get(), (name + ".lock").c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600));
+        UniqueFd lock(openat(dir.get(), (name + ".lock").c_str(),
+                             O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600));
         check(lock.get());
         auto end = Clock::now() + std::chrono::seconds(30);
         while (flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
@@ -303,7 +319,8 @@ struct Store {
     }
 
     Fields read(const std::string& name) const {
-        UniqueFd fd(openat(dir.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+        UniqueFd fd(
+            openat(dir.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
         if (!fd.valid() && errno == ENOENT) {
             return {};
         }
@@ -337,8 +354,8 @@ struct Store {
             for (auto byte : bytes) {
                 hex += std::format("{:02x}", byte);
             }
-            id = "urn:uuid:" + hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4) + "-" +
-                 hex.substr(16, 4) + "-" + hex.substr(20);
+            id = "urn:uuid:" + hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4) +
+                 "-" + hex.substr(16, 4) + "-" + hex.substr(20);
             save("host", {{"id", id}});
         }
         return id;
@@ -351,7 +368,8 @@ struct Store {
         save(file, p);
     }
 
-    void exchange(Fields& p, Grant kind, Fields grant, std::optional<std::string_view> nonce = {}) const {
+    void exchange(Fields& p, Grant kind, Fields grant,
+                  std::optional<std::string_view> nonce = {}) const {
         const bool refresh = kind == Grant::RefreshToken;
         require(refresh ? !nonce : nonce && !nonce->empty());
         grant["grant_type"] = refresh ? "refresh_token" : "authorization_code";
@@ -383,7 +401,8 @@ struct Store {
         std::istringstream required(scopes);
         std::string scope;
         while (required >> scope) {
-            require((" " + p["scope"] + " ").contains(" " + scope + " "), "Missing ChatGPT plan permission");
+            require((" " + p["scope"] + " ").contains(" " + scope + " "),
+                    "Missing ChatGPT plan permission");
         }
         auto seconds = yyjson_get_sint(get(v, "expires_in"));
         auto access = field(v, "access_token");
@@ -391,7 +410,8 @@ struct Store {
             p["refresh_token"] = field(v, "refresh_token");
         }
         require(!p["refresh_token"].empty() && !access.empty() && access.size() < 65536 &&
-                access.find_first_of("\r\n\0", 0, 3) == access.npos && seconds > 0 && seconds < 31536000 &&
+                access.find_first_of("\r\n\0", 0, 3) == access.npos && seconds > 0 &&
+                seconds < 31536000 &&
                 (field(v, "token_type") == "Bearer" || field(v, "token_type") == "bearer"));
         p["access_token"] = access;
         p["expires"] = std::to_string(time(nullptr) + seconds);
@@ -405,7 +425,8 @@ struct Store {
         const auto& expiry = p.at("expires");
         time_t expires = 0;
         auto [end, error] = std::from_chars(expiry.data(), expiry.data() + expiry.size(), expires);
-        require(error == std::errc{} && end == expiry.data() + expiry.size(), "Invalid ChatGPT token expiry");
+        require(error == std::errc{} && end == expiry.data() + expiry.size(),
+                "Invalid ChatGPT token expiry");
         if (expires <= time(nullptr) + 60) {
             exchange(p, Grant::RefreshToken, {{"refresh_token", p.at("refresh_token")}});
         }
@@ -420,13 +441,15 @@ void sign_in(const Store& store) {
     const bool initial = profile_state(p) == ProfileState::Unregistered;
     auto state = random_id(), nonce = random_id(), verifier = random_id();
     unsigned char hash[32];
-    require(EVP_Digest(verifier.data(), verifier.size(), hash, nullptr, EVP_sha256(), nullptr) == 1);
+    require(EVP_Digest(verifier.data(), verifier.size(), hash, nullptr, EVP_sha256(), nullptr) ==
+            1);
     UniqueFd listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t len = sizeof(addr);
-    require(bind(listener.get(), reinterpret_cast<sockaddr*>(&addr), len) == 0 && listen(listener.get(), 4) == 0 &&
+    require(bind(listener.get(), reinterpret_cast<sockaddr*>(&addr), len) == 0 &&
+                listen(listener.get(), 4) == 0 &&
                 getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &len) == 0,
             "Cannot start ChatGPT callback");
     auto redirect = std::format("http://127.0.0.1:{}/auth/callback", ntohs(addr.sin_port));
@@ -443,8 +466,10 @@ void sign_in(const Store& store) {
     if (initial) {
         params["agent_name_hint"] = "hx";
     }
-    std::println(stderr, "Continue with ChatGPT in your browser\nhttps://auth.openai.com/api/accounts/authorize?{}",
-                 form(params));
+    std::println(
+        stderr,
+        "Continue with ChatGPT in your browser\nhttps://auth.openai.com/api/accounts/authorize?{}",
+        form(params));
     pollfd event{listener.get(), POLLIN, 0};
     require(poll(&event, 1, 180000) > 0, "ChatGPT sign-in timed out");
     UniqueFd client(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
@@ -464,7 +489,8 @@ void sign_in(const Store& store) {
     require(space < line.find("\r\n"));
     auto query = split(std::string_view(line).substr(prefix.size(), space - prefix.size()));
     constexpr std::string_view message =
-        "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to "
+        "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/plain\r\nConnection: "
+        "close\r\n\r\nReturn to "
         "hx to check sign-in.";
     send(client.get(), message.data(), message.size(), MSG_NOSIGNAL);
     client.reset();
@@ -478,8 +504,9 @@ void sign_in(const Store& store) {
                 p["client_id"].find_first_not_of(identifier_chars) == std::string::npos &&
                 (!query.contains("client_id") || query["client_id"] == p["client_id"]),
             "Wrong ChatGPT client");
-    store.exchange(p, Grant::AuthorizationCode,
-                   {{"code", query["code"]}, {"code_verifier", verifier}, {"redirect_uri", redirect}}, nonce);
+    store.exchange(
+        p, Grant::AuthorizationCode,
+        {{"code", query["code"]}, {"code_verifier", verifier}, {"redirect_uri", redirect}}, nonce);
 }
 
 bool revoke(const Fields& p) {
@@ -509,13 +536,17 @@ void sign_out(const Store& store, bool forget) {
     }
     const bool revoked = state != ProfileState::SignedIn || revoke(p);
     if (forget) {
-        require(unlinkat(store.dir.get(), store.file.c_str(), 0) == 0 && fsync(store.dir.get()) == 0,
-                "Cannot remove ChatGPT registration");
+        require(
+            unlinkat(store.dir.get(), store.file.c_str(), 0) == 0 && fsync(store.dir.get()) == 0,
+            "Cannot remove ChatGPT registration");
     } else if (state == ProfileState::SignedIn) {
         store.clear(std::move(p));
     }
-    require(revoked, forget ? "Forgot locally. Remote revocation unconfirmed. Disconnect hx in ChatGPT Settings."
-                            : "Signed out locally. Remote revocation unconfirmed. Disconnect hx in ChatGPT Settings.");
+    require(
+        revoked,
+        forget ? "Forgot locally. Remote revocation unconfirmed. Disconnect hx in ChatGPT Settings."
+               : "Signed out locally. Remote revocation unconfirmed. Disconnect hx in ChatGPT "
+                 "Settings.");
 }
 
 std::optional<bool> supports_fast(yyjson_val* tiers) {
@@ -536,7 +567,8 @@ std::vector<Model> discover_models(const Fields& account) {
     auto response = http(models_url, {}, account.at("access_token"));
     if (response.status != 200) {
         require(!response.body.contains(quota_code), kUsageLimit);
-        throw std::runtime_error(std::format("ChatGPT model discovery failed (HTTP {})", response.status));
+        throw std::runtime_error(
+            std::format("ChatGPT model discovery failed (HTTP {})", response.status));
     }
     auto catalog = parse(response.body);
     auto items = get(yyjson_doc_get_root(catalog.get()), "models");
@@ -547,13 +579,14 @@ std::vector<Model> discover_models(const Fields& account) {
         if (field(item, "visibility") != "list" || slug.empty()) {
             continue;
         }
-        auto& model = models.emplace_back(std::move(slug), field(item, "display_name"), std::nullopt,
-                                          supports_fast(get(item, "service_tiers")));
+        auto& model = models.emplace_back(std::move(slug), field(item, "display_name"),
+                                          std::nullopt, supports_fast(get(item, "service_tiers")));
         if (auto levels = get(item, "supported_reasoning_levels")) {
             auto& efforts = model.efforts.emplace();
             for (size_t j = 0; j < yyjson_arr_size(levels); ++j) {
                 auto level = yyjson_arr_get(levels, j);
-                efforts.push_back(yyjson_is_str(level) ? yyjson_get_str(level) : field(level, "effort"));
+                efforts.push_back(yyjson_is_str(level) ? yyjson_get_str(level)
+                                                       : field(level, "effort"));
             }
         }
     }
@@ -561,9 +594,11 @@ std::vector<Model> discover_models(const Fields& account) {
     return models;
 }
 
-void validate_model(const std::vector<Model>& models, std::string_view slug, std::string_view effort = {}) {
+void validate_model(const std::vector<Model>& models, std::string_view slug,
+                    std::string_view effort = {}) {
     auto model = std::ranges::find(models, slug, &Model::slug);
-    require(model != models.end(), "Model unavailable for this ChatGPT profile. Run hx chatsub models PROFILE");
+    require(model != models.end(),
+            "Model unavailable for this ChatGPT profile. Run hx chatsub models PROFILE");
     require(effort.empty() || !model->efforts || std::ranges::contains(*model->efforts, effort),
             "Unsupported ChatGPT reasoning effort");
 }
@@ -595,14 +630,16 @@ struct Envelope {
         c->cmsg_type = SCM_RIGHTS;
         c->cmsg_len = CMSG_LEN(sizeof(fd));
         memcpy(CMSG_DATA(c), &fd, sizeof(fd));
-        require(sendmsg(socket, &msg, MSG_NOSIGNAL | MSG_DONTWAIT) == 1, "ChatGPT session unavailable");
+        require(sendmsg(socket, &msg, MSG_NOSIGNAL | MSG_DONTWAIT) == 1,
+                "ChatGPT session unavailable");
     }
     UniqueFd next(int socket) {
         if (recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) != 1) {
             return {};
         }
         auto c = CMSG_FIRSTHDR(&msg);
-        if (!c || c->cmsg_type != SCM_RIGHTS || c->cmsg_level != SOL_SOCKET || c->cmsg_len != CMSG_LEN(sizeof(int))) {
+        if (!c || c->cmsg_type != SCM_RIGHTS || c->cmsg_level != SOL_SOCKET ||
+            c->cmsg_len != CMSG_LEN(sizeof(int))) {
             return {};
         }
         int fd = -1;
@@ -619,7 +656,8 @@ void serve(int socket, const Store& store, const Fields& account) {
         }
         try {
             auto p = store.current();
-            require(p.at("client_id") == account.at("client_id") && p.at("sub") == account.at("sub"));
+            require(p.at("client_id") == account.at("client_id") &&
+                    p.at("sub") == account.at("sub"));
             auto& token = p.at("access_token");
             send(peer.get(), token.data(), token.size(), MSG_NOSIGNAL);
         } catch (const std::exception&) {
@@ -691,7 +729,8 @@ void failure(SharedQuota& quota, long& status, std::string& body, const std::str
     }
     if (code == "rate_limit_exceeded" && status == 200) {
         status = 429;
-    } else if (code == "subscription_sharing_usage_unavailable" || code == "subscription_sharing_user_unavailable") {
+    } else if (code == "subscription_sharing_usage_unavailable" ||
+               code == "subscription_sharing_user_unavailable") {
         status = 503;
     } else if (code.starts_with("subscription_sharing_") || code.starts_with("chatpass_")) {
         status = 403;
@@ -756,7 +795,8 @@ Session start(std::string& model, const std::vector<Rule>& rules) {
     }
     validate_model(session.models, model);
     static_assert(SharedQuota::is_always_lock_free);
-    auto mem = mmap(nullptr, sizeof(SharedQuota), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+    auto mem = mmap(nullptr, sizeof(SharedQuota), PROT_READ | PROT_WRITE,
+                    MAP_ANONYMOUS | MAP_SHARED, -1, 0);
     require(mem != MAP_FAILED, "Cannot share ChatGPT quota state");
     session.quota.reset(new (mem) SharedQuota(Quota::Available));
     Channel channel;
@@ -777,8 +817,8 @@ Session start(std::string& model, const std::vector<Rule>& rules) {
         _exit(0);
     }
     session.channel = std::move(channel.local);
-    std::println(stderr, "Using ChatGPT plan · {} {} · {} · output limits apply after generation", name, p["email"],
-                 model);
+    std::println(stderr, "Using ChatGPT plan · {} {} · {} · output limits apply after generation",
+                 name, p["email"], model);
     return session;
 }
 
@@ -786,7 +826,8 @@ Authorization Session::authorize(std::string_view body, double timeout) const {
     require(quota->load() == Quota::Available, kUsageLimit);
     auto d = parse(body);
     auto v = yyjson_doc_get_root(d.get());
-    require(yyjson_is_false(get(v, "store")) && yyjson_is_true(get(v, "stream")) && yyjson_is_arr(get(v, "input")),
+    require(yyjson_is_false(get(v, "store")) && yyjson_is_true(get(v, "stream")) &&
+                yyjson_is_arr(get(v, "input")),
             "Invalid stateless ChatGPT request");
     constexpr std::string_view allowed[] = {
         "model",     "input",   "instructions",     "tools",       "store", "stream",
@@ -810,7 +851,8 @@ Authorization Session::authorize(std::string_view body, double timeout) const {
     Envelope().pass(channel.get(), reply.remote.get());
     reply.remote.reset();
     pollfd event{reply.local.get(), POLLIN, 0};
-    require(poll(&event, 1, static_cast<int>(std::min(60.0, timeout) * 1000)) > 0, "ChatGPT renewal timed out");
+    require(poll(&event, 1, static_cast<int>(std::min(60.0, timeout) * 1000)) > 0,
+            "ChatGPT renewal timed out");
     char buf[65536];
     auto n = recv(reply.local.get(), buf, sizeof(buf), 0);
     require(n > 0, login);
@@ -836,17 +878,20 @@ void Session::decode(long& status, std::string& body) const {
         auto doc = parse(event->data);
         auto root = yyjson_doc_get_root(doc.get());
         auto type = field(root, "type");
-        require(!type.empty() && (event->name.empty() || event->name == type), "Malformed ChatGPT event");
+        require(!type.empty() && (event->name.empty() || event->name == type),
+                "Malformed ChatGPT event");
         auto response = get(root, "response");
         if (type == "response.failed" || type == "error" || type == "response.incomplete") {
             auto code = error_code(response ? response : root);
             failure(*quota, status, body, code.empty() ? type : code);
             return;
         }
-        require(phase == StreamPhase::Receiving && type.starts_with("response."), "Unexpected ChatGPT event");
+        require(phase == StreamPhase::Receiving && type.starts_with("response."),
+                "Unexpected ChatGPT event");
         if (type == "response.completed") {
-            require(field(response, "status") == "completed" && yyjson_is_arr(get(response, "output")),
-                    "Invalid response.completed");
+            require(
+                field(response, "status") == "completed" && yyjson_is_arr(get(response, "output")),
+                "Invalid response.completed");
             completed = std::move(event->data);
             phase = StreamPhase::Completed;
         }

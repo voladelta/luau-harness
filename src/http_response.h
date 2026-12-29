@@ -14,7 +14,8 @@ struct HttpResponse {
     std::string body;
     bool too_large = false;
 
-    static std::size_t receive(char* data, std::size_t size, std::size_t count, void* user) noexcept {
+    static std::size_t receive(char* data, std::size_t size, std::size_t count,
+                               void* user) noexcept {
         auto& response = *static_cast<HttpResponse*>(user);
         if (size != 0 && count > (response.limit - response.body.size()) / size) {
             response.too_large = true;

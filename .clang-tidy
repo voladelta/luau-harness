@@ -22,7 +22,6 @@ Checks: >
   -cppcoreguidelines-pro-type-union-access,
   -cppcoreguidelines-pro-type-vararg,
   -misc-include-cleaner,
-  -misc-no-recursion,
   -modernize-avoid-c-arrays,
   -modernize-use-ranges,
   -modernize-use-trailing-return-type,

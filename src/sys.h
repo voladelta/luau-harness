@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <expected>
@@ -22,8 +23,26 @@
 
 namespace hx {
 
+[[noreturn]] inline void assertion_failed(const char* expression, const char* file,
+                                          int line) noexcept {
+    static_cast<void>(
+        std::fprintf(stderr, "hx: assertion failed: %s at %s:%d\n", expression, file, line));
+    std::abort();
+}
+
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define HX_ASSERT(condition)                                        \
+    do {                                                            \
+        if (!(condition)) [[unlikely]] {                            \
+            ::hx::assertion_failed(#condition, __FILE__, __LINE__); \
+        }                                                           \
+    } while (false)
+
 inline constexpr int kExitFailure = 1;
 inline constexpr int kExitUsage = 2;
+static_assert(kExitFailure != 0);
+static_assert(kExitUsage != 0);
+static_assert(kExitFailure != kExitUsage);
 
 class UsageError : public std::runtime_error {
   public:
@@ -31,6 +50,7 @@ class UsageError : public std::runtime_error {
 };
 
 inline constexpr std::size_t kBufferSize = 65536;
+static_assert(kBufferSize > 0);
 
 class UniqueFd {
   public:
@@ -77,8 +97,8 @@ struct FreeDeleter {
     return std::string(value != nullptr && *value != '\0' ? value : fallback);
 }
 
-[[nodiscard]] inline std::optional<std::filesystem::path> xdg_dir(const char* env_name,
-                                                                  std::string_view fallback_suffix) {
+[[nodiscard]] inline std::optional<std::filesystem::path> xdg_dir(
+    const char* env_name, std::string_view fallback_suffix) {
     if (std::string dir = env_or(env_name); dir.starts_with('/')) {
         return std::filesystem::path(std::move(dir));
     }
@@ -108,14 +128,16 @@ struct FreeDeleter {
     return true;
 }
 
-[[nodiscard]] inline bool beneath(const std::filesystem::path& path, const std::filesystem::path& dir) {
+[[nodiscard]] inline bool beneath(const std::filesystem::path& path,
+                                  const std::filesystem::path& dir) {
     const std::string_view p = path.native();
     const std::string_view d = dir.native();
     if (is_clean_absolute(p) && is_clean_absolute(d)) {
         if (d.size() == 1) {
             return true;
         }
-        return p.size() >= d.size() && p.starts_with(d) && (p.size() == d.size() || p[d.size()] == '/');
+        return p.size() >= d.size() && p.starts_with(d) &&
+               (p.size() == d.size() || p[d.size()] == '/');
     }
     const std::filesystem::path inside = path.lexically_relative(dir);
     return !inside.empty() && *inside.begin() != "..";
@@ -127,7 +149,9 @@ enum class ReadAll : std::uint8_t {
     TooLarge,
 };
 
-[[nodiscard]] inline ReadAll read_all(int fd, std::string& data, std::size_t limit = std::string::npos) {
+[[nodiscard]] inline ReadAll read_all(int fd, std::string& data,
+                                      std::size_t limit = std::string::npos) {
+    HX_ASSERT(fd >= 0);
     std::array<char, kBufferSize> buffer{};
     for (;;) {
         const ssize_t n = ::read(fd, buffer.data(), buffer.size());
@@ -140,14 +164,17 @@ enum class ReadAll : std::uint8_t {
             }
             return ReadAll::Failed;
         }
-        if (data.size() + static_cast<std::size_t>(n) > limit) {
+        const auto bytes_read = static_cast<std::size_t>(n);
+        HX_ASSERT(bytes_read <= buffer.size());
+        if (bytes_read > limit || data.size() > limit - bytes_read) {
             return ReadAll::TooLarge;
         }
-        data.append(buffer.data(), static_cast<std::size_t>(n));
+        data.append(buffer.data(), bytes_read);
     }
 }
 
-[[nodiscard]] inline std::expected<std::string, std::error_code> read_file(const std::filesystem::path& path) {
+[[nodiscard]] inline std::expected<std::string, std::error_code> read_file(
+    const std::filesystem::path& path) {
     const UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
     std::string text;
     if (!fd.valid() || read_all(fd.get(), text) != ReadAll::Done) {
@@ -157,6 +184,7 @@ enum class ReadAll : std::uint8_t {
 }
 
 [[nodiscard]] inline bool write_all(int fd, std::string_view data) {
+    HX_ASSERT(fd >= 0);
     while (!data.empty()) {
         const ssize_t n = ::write(fd, data.data(), data.size());
         if (n < 0) {
@@ -165,7 +193,10 @@ enum class ReadAll : std::uint8_t {
             }
             return false;
         }
-        data.remove_prefix(static_cast<std::size_t>(n));
+        HX_ASSERT(n > 0);
+        const auto bytes_written = static_cast<std::size_t>(n);
+        HX_ASSERT(bytes_written <= data.size());
+        data.remove_prefix(bytes_written);
     }
     return true;
 }

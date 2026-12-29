@@ -97,6 +97,78 @@ local function read_quoted_cell(text: string, len: number, pos: number, delim_by
 	return cell, pos
 end
 
+local function parse_headerless(next_cell: () -> (string, boolean), has_more: () -> boolean, use_numbers: boolean): { { any } }
+	local rows: { { any } } = {}
+	local row_count = 0
+	while has_more() do
+		local row: { any } = {}
+		local cell_count = 0
+		while true do
+			local cell, more = next_cell()
+			cell_count += 1
+			row[cell_count] = if use_numbers then coerce(cell) else cell
+			if not more then
+				break
+			end
+		end
+		row_count += 1
+		rows[row_count] = row
+	end
+	return rows
+end
+
+local function parse_with_headers(
+	next_cell: () -> (string, boolean),
+	has_more: () -> boolean,
+	use_numbers: boolean
+): ({ { [string]: string | number } }, { string })
+	local headers: { string } = {}
+	local header_count = 0
+	while true do
+		local cell, more = next_cell()
+		header_count += 1
+		headers[header_count] = cell
+		if not more then
+			break
+		end
+	end
+	local seen_headers: { [string]: boolean } = {}
+	for i = 1, header_count do
+		local name = headers[i]
+		if seen_headers[name] then
+			error(("csv.parse: duplicate header %q (use headers = false to parse by position)"):format(name), 0)
+		end
+		seen_headers[name] = true
+	end
+	local records: { { [string]: string | number } } = {}
+	local rec_count = 0
+	local row_num = 1
+	while has_more() do
+		row_num += 1
+		local rec: { [string]: string | number } = {}
+		local col = 0
+		while true do
+			local cell, more = next_cell()
+			col += 1
+			if col <= header_count then
+				rec[headers[col]] = if use_numbers then coerce(cell) else cell
+			end
+			if not more then
+				break
+			end
+		end
+		if col > header_count then
+			error(("csv.parse: row %d has %d fields, expected at most %d (use headers = false to parse by position)"):format(row_num, col, header_count), 0)
+		end
+		for j = col + 1, header_count do
+			rec[headers[j]] = ""
+		end
+		rec_count += 1
+		records[rec_count] = rec
+	end
+	return records, headers
+end
+
 local function parse(text: string, delimiter: string, use_headers: boolean, use_numbers: boolean): ({ any }, { string }?)
 	if str_sub(text, 1, 3) == "\239\187\191" then
 		text = str_sub(text, 4)
@@ -115,6 +187,10 @@ local function parse(text: string, delimiter: string, use_headers: boolean, use_
 	local next_lf = str_find(text, "\n", 1, true) or (len + 1)
 	local next_cr = if has_cr then (str_find(text, "\r", 1, true) or (len + 1)) else (len + 1)
 	local pos = 1
+
+	local function has_more(): boolean
+		return pos <= len
+	end
 
 	local function next_cell(): (string, boolean)
 		local cell: string
@@ -155,72 +231,9 @@ local function parse(text: string, delimiter: string, use_headers: boolean, use_
 	end
 
 	if not use_headers then
-		local rows: { { any } } = {}
-		local row_count = 0
-		while pos <= len do
-			local row: { any } = {}
-			local cell_count = 0
-			while true do
-				local cell, more = next_cell()
-				cell_count += 1
-				row[cell_count] = if use_numbers then coerce(cell) else cell
-				if not more then
-					break
-				end
-			end
-			row_count += 1
-			rows[row_count] = row
-		end
-		return rows, nil
+		return parse_headerless(next_cell, has_more, use_numbers), nil
 	end
-
-	local headers: { string } = {}
-	local header_count = 0
-	while true do
-		local cell, more = next_cell()
-		header_count += 1
-		headers[header_count] = cell
-		if not more then
-			break
-		end
-	end
-
-	local seen_headers: { [string]: boolean } = {}
-	for i = 1, header_count do
-		local name = headers[i]
-		if seen_headers[name] then
-			error(("csv.parse: duplicate header %q (use headers = false to parse by position)"):format(name), 0)
-		end
-		seen_headers[name] = true
-	end
-
-	local records: { { [string]: string | number } } = {}
-	local rec_count = 0
-	local row_num = 1
-	while pos <= len do
-		row_num += 1
-		local rec: { [string]: string | number } = {}
-		local col = 0
-		while true do
-			local cell, more = next_cell()
-			col += 1
-			if col <= header_count then
-				rec[headers[col]] = if use_numbers then coerce(cell) else cell
-			end
-			if not more then
-				break
-			end
-		end
-		if col > header_count then
-			error(("csv.parse: row %d has %d fields, expected at most %d (use headers = false to parse by position)"):format(row_num, col, header_count), 0)
-		end
-		for j = col + 1, header_count do
-			rec[headers[j]] = ""
-		end
-		rec_count += 1
-		records[rec_count] = rec
-	end
-	return records, headers
+	return parse_with_headers(next_cell, has_more, use_numbers)
 end
 
 function M.parse(text: string, opts: Options?): ({ any }, { string }?)
@@ -279,71 +292,40 @@ end
 
 type EncodeOptions = { headers: (boolean | { string })?, delimiter: string? }
 
-function M.encode(rows: { any }, opts: EncodeOptions?): string
-	check("csv.encode", rows, 1, "rows", "table")
-	check("csv.encode", opts, 2, "opts", "table", true)
-	local options: EncodeOptions = opts or {}
-	local delimiter = check_delimiter("encode", options.delimiter)
-	local headers_opt = options.headers
-	if headers_opt ~= nil and val_type(headers_opt) ~= "boolean" and val_type(headers_opt) ~= "table" then
-		error(("csv.encode: headers must be a boolean or table, not %s"):format(val_type(headers_opt)), 0)
-	end
-
-	local quote_pattern = "[" .. escape_pattern(delimiter) .. '"\r\n]'
-	local plain_scalar_safe = delimiter == "," or delimiter == "\t"
-	local scratch: { string } = {}
-	local row_count = #rows
-	if row_count == 0 then
-		if val_type(headers_opt) == "table" and #headers_opt > 0 then
-			return encode_row(headers_opt, #headers_opt, delimiter, quote_pattern, plain_scalar_safe, scratch) .. "\n"
-		end
-		return ""
-	end
-
-	local first = rows[1]
-	if val_type(first) ~= "table" then
-		error(("csv.encode: row 1 must be a table, not %s"):format(val_type(first)), 0)
-	end
-
-	local lines: { string } = tbl_create(row_count + 1)
-	local line_count = 0
-	if is_sequence(first) and #first > 0 then
-		if val_type(headers_opt) == "table" then
-			line_count += 1
-			lines[line_count] = encode_row(headers_opt, #headers_opt, delimiter, quote_pattern, plain_scalar_safe, scratch)
-		end
-		for i = 1, row_count do
-			local row = rows[i]
-			if val_type(row) ~= "table" then
-				error(("csv.encode: row %d must be a table, not %s"):format(i, val_type(row)), 0)
-			end
-			line_count += 1
-			lines[line_count] = encode_row(row, #row, delimiter, quote_pattern, plain_scalar_safe, scratch)
-		end
-		return tbl_concat(lines, "\n") .. "\n"
-	end
-
-	local cols: { string }
+local function encode_record_columns(rows: { any }, row_count: number, headers_opt: (boolean | { string })?): { string }
 	if val_type(headers_opt) == "table" then
-		cols = headers_opt
-	else
-		local seen: { [string]: boolean } = {}
-		cols = {}
-		for i = 1, row_count do
-			local row = rows[i]
-			if val_type(row) ~= "table" then
-				error(("csv.encode: row %d must be a table, not %s"):format(i, val_type(row)), 0)
-			end
-			for k in row do
-				if val_type(k) == "string" and not seen[k] then
-					seen[k] = true
-					tbl_insert(cols, k)
-				end
+		return headers_opt :: { string }
+	end
+	local seen: { [string]: boolean } = {}
+	local cols: { string } = {}
+	for i = 1, row_count do
+		local row = rows[i]
+		if val_type(row) ~= "table" then
+			error(("csv.encode: row %d must be a table, not %s"):format(i, val_type(row)), 0)
+		end
+		for k in row do
+			if val_type(k) == "string" and not seen[k] then
+				seen[k] = true
+				tbl_insert(cols, k)
 			end
 		end
-		tbl_sort(cols)
 	end
+	tbl_sort(cols)
+	return cols
+end
 
+local function encode_records(
+	rows: { any },
+	row_count: number,
+	headers_opt: (boolean | { string })?,
+	delimiter: string,
+	quote_pattern: string,
+	plain_scalar_safe: boolean,
+	scratch: { string }
+): string
+	local cols = encode_record_columns(rows, row_count, headers_opt)
+	local lines: { string } = tbl_create(row_count + 1) :: { string }
+	local line_count = 0
 	local col_count = #cols
 	if headers_opt ~= false then
 		line_count += 1
@@ -378,6 +360,51 @@ function M.encode(rows: { any }, opts: EncodeOptions?): string
 		end
 	end
 	return tbl_concat(lines, "\n") .. "\n"
+end
+
+function M.encode(rows: { any }, opts: EncodeOptions?): string
+	check("csv.encode", rows, 1, "rows", "table")
+	check("csv.encode", opts, 2, "opts", "table", true)
+	local options: EncodeOptions = opts or {}
+	local delimiter = check_delimiter("encode", options.delimiter)
+	local headers_opt = options.headers
+	if headers_opt ~= nil and val_type(headers_opt) ~= "boolean" and val_type(headers_opt) ~= "table" then
+		error(("csv.encode: headers must be a boolean or table, not %s"):format(val_type(headers_opt)), 0)
+	end
+
+	local quote_pattern = "[" .. escape_pattern(delimiter) .. '"\r\n]'
+	local plain_scalar_safe = delimiter == "," or delimiter == "\t"
+	local scratch: { string } = {}
+	local row_count = #rows
+	if row_count == 0 then
+		if type(headers_opt) == "table" and #headers_opt > 0 then
+			return encode_row(headers_opt, #headers_opt, delimiter, quote_pattern, plain_scalar_safe, scratch) .. "\n"
+		end
+		return ""
+	end
+
+	local first = rows[1]
+	if val_type(first) ~= "table" then
+		error(("csv.encode: row 1 must be a table, not %s"):format(val_type(first)), 0)
+	end
+	if is_sequence(first) and #first > 0 then
+		local lines: { string } = tbl_create(row_count + 1) :: { string }
+		local line_count = 0
+		if type(headers_opt) == "table" then
+			line_count += 1
+			lines[line_count] = encode_row(headers_opt, #headers_opt, delimiter, quote_pattern, plain_scalar_safe, scratch)
+		end
+		for i = 1, row_count do
+			local row = rows[i]
+			if val_type(row) ~= "table" then
+				error(("csv.encode: row %d must be a table, not %s"):format(i, val_type(row)), 0)
+			end
+			line_count += 1
+			lines[line_count] = encode_row(row, #row, delimiter, quote_pattern, plain_scalar_safe, scratch)
+		end
+		return tbl_concat(lines, "\n") .. "\n"
+	end
+	return encode_records(rows, row_count, headers_opt, delimiter, quote_pattern, plain_scalar_safe, scratch)
 end
 
 local load_file = ext("_files").loader("csv")

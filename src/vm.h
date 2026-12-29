@@ -13,7 +13,8 @@ inline constexpr const char* kProjectLoop = ".hx/loop.luau";
 
 void open_json(lua_State* L);
 
-int run_module(HostConfig config, const Sandbox& sandbox, std::string_view source, const std::string& name);
+int run_module(HostConfig config, const Sandbox& sandbox, std::string_view source,
+               const std::string& name);
 
 int run_loop(HostConfig config, const Sandbox& sandbox, bool built_in);
 

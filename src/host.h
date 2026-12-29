@@ -92,6 +92,9 @@ class Host {
     static int l_write(lua_State* L);
     static int l_file_permission(lua_State* L);
     static int l_spawn(lua_State* L);
+    [[noreturn]] void run_spawned_child(lua_State* L, const std::string& cwd,
+                                        const std::string& tmp, const std::optional<Wall>& wall,
+                                        const UniqueFd& writer) noexcept;
     static int l_wait(lua_State* L);
     static int l_stop(lua_State* L);
     static int l_sleep(lua_State* L);

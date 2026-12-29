@@ -481,6 +481,37 @@ local function clone_user_with_parts(step: Step, extra: { Part }, ids: IdState):
 	return cloned
 end
 
+local function splice_collapsed_steps(
+	steps: { Step },
+	ids: IdState,
+	start_step: number,
+	stop_step: number,
+	summary_part: Part,
+	summary_step: Step
+): { Step }
+	local rebuilt: { Step } = {}
+	for i = 1, start_step - 1 do
+		table.insert(rebuilt, steps[i])
+	end
+	local prev = rebuilt[#rebuilt]
+	if prev and prev.type == "user_input" then
+		rebuilt[#rebuilt] = clone_user_with_parts(prev, { summary_part }, ids)
+	else
+		assign_id(ids, summary_step)
+		table.insert(rebuilt, summary_step)
+	end
+	for i = stop_step + 1, #steps do
+		local cur = steps[i]
+		local tail = rebuilt[#rebuilt]
+		if i == stop_step + 1 and cur.type == "user_input" and tail and tail.type == "user_input" then
+			rebuilt[#rebuilt] = clone_user_with_parts(tail, cur.content or {}, ids)
+		else
+			table.insert(rebuilt, cur)
+		end
+	end
+	return rebuilt
+end
+
 function M.collapse_turns(
 	steps: { Step },
 	ids: IdState,
@@ -529,33 +560,11 @@ function M.collapse_turns(
 	local new_bytes = step_bytes(summary_step)
 	if new_bytes >= old_bytes then
 		return nil, nil, ("summary (%d bytes) is not shorter than turns #%d..#%d (%d bytes)"):format(
-			new_bytes,
-			from_id,
-			to_id,
-			old_bytes
-		)
+			new_bytes, from_id, to_id, old_bytes)
 	end
-	local rebuilt: { Step } = {}
-	for i = 1, start_step - 1 do
-		table.insert(rebuilt, steps[i])
-	end
-	local prev = rebuilt[#rebuilt]
-	if prev and prev.type == "user_input" then
-		rebuilt[#rebuilt] = clone_user_with_parts(prev, { summary_part }, ids)
-	else
-		assign_id(ids, summary_step)
-		table.insert(rebuilt, summary_step)
-	end
-	for i = stop_step + 1, #steps do
-		local cur = steps[i]
-		local tail = rebuilt[#rebuilt]
-		if i == stop_step + 1 and cur.type == "user_input" and tail and tail.type == "user_input" then
-			rebuilt[#rebuilt] = clone_user_with_parts(tail, cur.content or {}, ids)
-		else
-			table.insert(rebuilt, cur)
-		end
-	end
-	return rebuilt, old_bytes - new_bytes, nil
+	return splice_collapsed_steps(steps, ids, start_step, stop_step, summary_part, summary_step),
+		old_bytes - new_bytes,
+		nil
 end
 
 function M.begin_stage(steps: { Step }): StagedPlan
@@ -760,7 +769,7 @@ function M.mark_reduced(budget: BudgetState, full: boolean?)
 	end
 	budget.max_turn_growth = 0
 	if full then
-		budget.band = { kind = "normal" }
+		budget.band = { kind = "normal" :: "normal" }
 	end
 end
 
@@ -779,6 +788,44 @@ end
 
 function M.growth_margin(budget: BudgetState, compact_at: number): number
 	return math.max(math.min(4096, math.floor(compact_at * 0.1)), budget.max_turn_growth)
+end
+
+local function evaluate_urgent_budget(
+	budget: BudgetState,
+	estimated: number,
+	margin: number,
+	compact_at: number,
+	pct: number,
+	over_margin: boolean,
+	mode: string,
+	max_nudges: number
+): BudgetDecision
+	local prev_nudges = if budget.band.kind == "urgent" then budget.band.nudges else 0
+	if mode == "edit" then
+		if prev_nudges < max_nudges then
+			local next_nudge = prev_nudges + 1
+			budget.band = { kind = "urgent", nudges = next_nudge }
+			local notice = ("[context: ~%s/%s tokens (%d%%, max turn jump +%s). Compact soon with ctx.list() and ctx.replace()/ctx.collapse() (nudge %d/%d before automatic checkpoint compaction).]")
+				:format(format_tokens(estimated), format_tokens(compact_at), pct, format_tokens(margin), next_nudge, max_nudges)
+			return { action = "urgent", notice = notice, estimated = estimated, margin = margin }
+		end
+		return {
+			action = if over_margin or estimated >= compact_at then "compact" else "none",
+			notice = nil,
+			estimated = estimated,
+			margin = margin,
+		}
+	end
+	if estimated >= compact_at then
+		return { action = "compact", notice = nil, estimated = estimated, margin = margin }
+	end
+	if budget.band.kind ~= "urgent" then
+		budget.band = { kind = "urgent", nudges = 1 }
+		local notice = ("[context: ~%s/%s tokens (%d%%, max turn jump +%s). Keep outputs concise; automatic checkpoint compaction runs at %s tokens.]")
+			:format(format_tokens(estimated), format_tokens(compact_at), pct, format_tokens(margin), format_tokens(compact_at))
+		return { action = "urgent", notice = notice, estimated = estimated, margin = margin }
+	end
+	return { action = "none", notice = nil, estimated = estimated, margin = margin }
 end
 
 function M.evaluate_budget(
@@ -812,42 +859,16 @@ function M.evaluate_budget(
 	local hysteresis = compact_at * 0.1
 	local pct = math.floor((estimated / math.max(1, compact_at)) * 100 + 0.5)
 	local over_margin = estimated + margin >= compact_at
-	local in_urgent = estimated >= urgent_at or over_margin
-	if in_urgent then
-		local prev_nudges = if budget.band.kind == "urgent" then budget.band.nudges else 0
-		if mode == "edit" then
-			if prev_nudges < max_nudges then
-				local next_nudge = prev_nudges + 1
-				budget.band = { kind = "urgent", nudges = next_nudge }
-				local notice = ("[context: ~%s/%s tokens (%d%%, max turn jump +%s). Compact soon with ctx.list() and ctx.replace()/ctx.collapse() (nudge %d/%d before automatic checkpoint compaction).]")
-					:format(format_tokens(estimated), format_tokens(compact_at), pct, format_tokens(margin), next_nudge, max_nudges)
-				return { action = "urgent", notice = notice, estimated = estimated, margin = margin }
-			end
-			return {
-				action = if over_margin or estimated >= compact_at then "compact" else "none",
-				notice = nil,
-				estimated = estimated,
-				margin = margin,
-			}
-		end
-		if estimated >= compact_at then
-			return { action = "compact", notice = nil, estimated = estimated, margin = margin }
-		end
-		if budget.band.kind ~= "urgent" then
-			budget.band = { kind = "urgent", nudges = 1 }
-			local notice = ("[context: ~%s/%s tokens (%d%%, max turn jump +%s). Keep outputs concise; automatic checkpoint compaction runs at %s tokens.]")
-				:format(format_tokens(estimated), format_tokens(compact_at), pct, format_tokens(margin), format_tokens(compact_at))
-			return { action = "urgent", notice = notice, estimated = estimated, margin = margin }
-		end
-		return { action = "none", notice = nil, estimated = estimated, margin = margin }
+	if estimated >= urgent_at or over_margin then
+		return evaluate_urgent_budget(budget, estimated, margin, compact_at, pct, over_margin, mode, max_nudges)
 	end
 	if estimated < warn_at - hysteresis then
-		budget.band = { kind = "normal" }
+		budget.band = { kind = "normal" :: "normal" }
 	elseif budget.band.kind == "urgent" then
-		budget.band = { kind = "warned" }
+		budget.band = { kind = "warned" :: "warned" }
 	end
 	if estimated >= warn_at and budget.band.kind == "normal" then
-		budget.band = { kind = "warned" }
+		budget.band = { kind = "warned" :: "warned" }
 		local notice = if mode == "edit"
 			then ("[context: ~%s/%s tokens (%d%%). Use ctx.list() and ctx.replace(id, summary) or ctx.collapse(from, to, summary) to prune bulky or settled results near the tail.]")
 				:format(format_tokens(estimated), format_tokens(compact_at), pct)

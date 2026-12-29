@@ -40,7 +40,9 @@ class Sandbox {
     static constexpr int kUnixSocketAbi = 9;
 
     [[nodiscard]] bool confined() const noexcept { return abi_ > 0; }
-    [[nodiscard]] bool blocks_unix_sockets() const noexcept { return abi_ >= kUnixSocketAbi || filtered_; }
+    [[nodiscard]] bool blocks_unix_sockets() const noexcept {
+        return abi_ >= kUnixSocketAbi || filtered_;
+    }
     [[nodiscard]] int abi() const noexcept { return abi_; }
 
   private:
@@ -63,14 +65,16 @@ class Wall {
 
 class WallPolicy {
   public:
-    WallPolicy(std::filesystem::path project, std::vector<std::string> read_paths, std::vector<std::string> write_paths,
-               bool unix_sockets);
+    WallPolicy(std::filesystem::path project, std::vector<std::string> read_paths,
+               std::vector<std::string> write_paths, bool unix_sockets);
 
     void check() const;
     [[nodiscard]] std::vector<Rule> system_rules() const;
-    [[nodiscard]] std::vector<Rule> agent_rules(const std::filesystem::path& tmp, const std::filesystem::path& copies,
-                                                const std::filesystem::path& copies_read = {}) const;
-    [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp, const std::filesystem::path& copies,
+    [[nodiscard]] std::vector<Rule> agent_rules(
+        const std::filesystem::path& tmp, const std::filesystem::path& copies,
+        const std::filesystem::path& copies_read = {}) const;
+    [[nodiscard]] Sandbox confine(const std::filesystem::path& tmp,
+                                  const std::filesystem::path& copies,
                                   const std::filesystem::path& copies_read = {}) const;
     [[nodiscard]] ConfinedRules confined_rules() const;
 
@@ -85,13 +89,14 @@ class WallPolicy {
     mutable std::optional<std::vector<Rule>> cached_system_rules_;
 };
 
-[[nodiscard]] std::vector<std::filesystem::path> writable_roots(const std::filesystem::path& project,
-                                                                const std::vector<std::string>& write_paths);
+[[nodiscard]] std::vector<std::filesystem::path> writable_roots(
+    const std::filesystem::path& project, const std::vector<std::string>& write_paths);
 [[nodiscard]] bool holds_home(const std::filesystem::path& project);
 [[nodiscard]] bool block_network() noexcept;
-[[nodiscard]] std::optional<std::filesystem::path> resolve_trusted(const std::filesystem::path& path,
-                                                                   const std::vector<std::filesystem::path>& writable);
-[[nodiscard]] bool allows_file(const std::vector<Rule>& rules, const std::filesystem::path& path, Access access);
+[[nodiscard]] std::optional<std::filesystem::path> resolve_trusted(
+    const std::filesystem::path& path, const std::vector<std::filesystem::path>& writable);
+[[nodiscard]] bool allows_file(const std::vector<Rule>& rules, const std::filesystem::path& path,
+                               Access access);
 [[nodiscard]] std::vector<int> usable_cpus();
 void pin_cpus(const std::vector<int>& cpus);
 

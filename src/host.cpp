@@ -176,10 +176,12 @@ constexpr std::string_view key_header(Auth auth) noexcept {
 }
 
 std::string frame(bool returned, std::string_view text) {
+    static_assert(kHeaderSize == 1 + sizeof(std::uint64_t));
     const std::uint64_t length = text.size();
     std::string out(kHeaderSize, returned ? kReturned : kRaised);
     std::memcpy(out.data() + 1, &length, sizeof(length));
     out.append(text);
+    HX_ASSERT(out.size() == kHeaderSize + text.size());
     return out;
 }
 
@@ -194,6 +196,7 @@ bool unframe(std::string_view data, bool& returned, std::string_view& text) {
     }
     returned = data.front() == kReturned;
     text = data.substr(kHeaderSize);
+    HX_ASSERT(text.size() == length);
     return true;
 }
 
@@ -211,8 +214,8 @@ std::string result_text(lua_State* L, bool& returned) {
         return {text, length};
     }
     const bool was_returned = std::exchange(returned, false);
-    return was_returned ? std::string("host.spawn: the function returned a ") + luaL_typename(L, -1) +
-                              ", where a string or nothing is what goes back"
+    return was_returned ? std::string("host.spawn: the function returned a ") +
+                              luaL_typename(L, -1) + ", where a string or nothing is what goes back"
                         : std::string("(error is not a string)");
 }
 
@@ -237,10 +240,16 @@ void reseed_rng(lua_State* L) {
 
 class TryScope {
   public:
-    explicit TryScope(int& d) noexcept : depth_(d) { ++depth_; }
+    explicit TryScope(int& d) noexcept : depth_(d) {
+        HX_ASSERT(depth_ >= 0);
+        ++depth_;
+    }
     TryScope(const TryScope&) = delete;
     TryScope& operator=(const TryScope&) = delete;
-    ~TryScope() { --depth_; }
+    ~TryScope() {
+        HX_ASSERT(depth_ > 0);
+        --depth_;
+    }
 
   private:
     int& depth_;
@@ -259,6 +268,7 @@ class DeadlineScope {
     DeadlineScope& operator=(const DeadlineScope&) = delete;
     ~DeadlineScope() {
         if (slot_ > 0 && outer_ <= 0) {
+            HX_ASSERT(g_active_deadlines > 0);
             --g_active_deadlines;
         }
         slot_ = outer_;
@@ -282,7 +292,8 @@ int l_load(lua_State* L) {
     lua_CompileOptions options{};
     options.optimizationLevel = 2;
     options.debugLevel = 1;
-    const std::unique_ptr<char, FreeDeleter> bytecode(luau_compile(source, length, &options, &bytecode_size));
+    const std::unique_ptr<char, FreeDeleter> bytecode(
+        luau_compile(source, length, &options, &bytecode_size));
     if (!bytecode) {
         luaL_error(L, "out of memory compiling %s", name);
     }
@@ -429,7 +440,8 @@ int l_cpus(lua_State* L) {
         const bool is_number = lua_type(L, -1) == LUA_TNUMBER;
         const double value = is_number ? lua_tonumber(L, -1) : -1.0;
         lua_pop(L, 1);
-        const bool whole = is_number && value >= 0 && value < CPU_SETSIZE && value == std::floor(value);
+        const bool whole =
+            is_number && value >= 0 && value < CPU_SETSIZE && value == std::floor(value);
         const int cpu = whole ? static_cast<int>(value) : -1;
         if (!std::ranges::contains(usable, cpu)) {
             luaL_error(L, "host.cpus: cpus[%d] is not a CPU this process may run on", i);
@@ -450,7 +462,8 @@ int l_cpus(lua_State* L) {
 }
 
 std::string_view cut_head(std::string_view head) {
-    if (const std::size_t line = head.rfind('\n'); line != std::string_view::npos && 2 * (line + 1) > head.size()) {
+    if (const std::size_t line = head.rfind('\n');
+        line != std::string_view::npos && 2 * (line + 1) > head.size()) {
         return head.substr(0, line + 1);
     }
     std::size_t end = head.size();
@@ -512,7 +525,8 @@ void Host::on_interrupt(lua_State* L, int gc) {
     if (gc >= 0) {
         return;
     }
-    if (g_pending_signal == 0 && !g_memory_refused && (g_active_deadlines == 0 || g_limit_expired == 0)) [[likely]] {
+    if (g_pending_signal == 0 && !g_memory_refused &&
+        (g_active_deadlines == 0 || g_limit_expired == 0)) [[likely]] {
         return;
     }
     on_interrupt_slow(L);
@@ -522,62 +536,79 @@ void Host::check_deadline(lua_State* L) {
     on_interrupt(L, -1);
 }
 
-int Host::l_post(lua_State* L) {
-    Host& host = of(L);
-    const std::string_view name = check_cstring(L, 1);
-    const auto found = std::ranges::find(host.config_.endpoints, name, &Endpoint::name);
-    if (found == host.config_.endpoints.end()) {
-        std::string known;
-        for (std::size_t i = 0; i < host.config_.endpoints.size(); ++i) {
-            if (i > 0) {
-                known += i + 1 == host.config_.endpoints.size() ? " and " : ", ";
-            }
-            known += host.config_.endpoints[i].name;
-        }
-        luaL_error(L, "host.post: no endpoint %s; the endpoints are %s", std::string(name).c_str(), known.c_str());
-    }
-    luaL_checktype(L, 2, LUA_TSTRING);
-    double timeout = within_limit(host.deadline_, option(L, 3, "timeout", 600));
-    raise_if_signaled(L);
-    if (found->key.empty() && !found->key_env.empty()) {
-        return fail(L, std::format("no {}: hx was started without one, so host.post cannot reach the {} endpoint",
-                                   found->key_env, found->name));
-    }
-    std::string url = found->url;
-    if (!found->model_suffix.empty()) {
-        std::string model = host.config_.model;
-        if (!lua_isnoneornil(L, 3)) {
-            lua_getfield(L, 3, "model");
-            if (!lua_isnil(L, -1)) {
-                model = check_cstring(L, -1);
-            }
-            lua_pop(L, 1);
-        }
-        if (model.empty() || model == "." || model == ".." ||
-            model.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@") !=
-                std::string::npos) {
-            luaL_error(L, "invalid model ID for %s", host.config_.provider.c_str());
-        }
-        url += model + found->model_suffix;
-    }
-    if (!host.curl_) {
-        host.curl_.reset(curl_easy_init());
-    }
-    CURL* curl = host.curl_.get();
-    if (curl == nullptr) {
-        return fail(L, "cannot start an HTTP request");
-    }
-    std::size_t length = 0;
-    const char* body = lua_tolstring(L, 2, &length);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(length));
+namespace {
 
+const Endpoint& find_post_endpoint(lua_State* L, const HostConfig& config, std::string_view name) {
+    const auto found = std::ranges::find(config.endpoints, name, &Endpoint::name);
+    if (found != config.endpoints.end()) {
+        return *found;
+    }
+    std::string known;
+    for (std::size_t i = 0; i < config.endpoints.size(); ++i) {
+        if (i > 0) {
+            known += i + 1 == config.endpoints.size() ? " and " : ", ";
+        }
+        known += config.endpoints[i].name;
+    }
+    luaL_error(L, "host.post: no endpoint %s; the endpoints are %s", std::string(name).c_str(),
+               known.c_str());
+}
+
+std::string post_url_of(lua_State* L, const HostConfig& config, const Endpoint& endpoint) {
+    std::string url = endpoint.url;
+    if (endpoint.model_suffix.empty()) {
+        return url;
+    }
+    std::string model = config.model;
+    if (!lua_isnoneornil(L, 3)) {
+        lua_getfield(L, 3, "model");
+        if (!lua_isnil(L, -1)) {
+            model = check_cstring(L, -1);
+        }
+        lua_pop(L, 1);
+    }
+    if (model.empty() || model == "." || model == ".." ||
+        model.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@") !=
+            std::string::npos) {
+        luaL_error(L, "invalid model ID for %s", config.provider.c_str());
+    }
+    url += model + endpoint.model_suffix;
+    return url;
+}
+
+std::string post_content_type_of(lua_State* L, bool is_chat) {
+    std::string content_type = "application/json";
+    if (lua_isnoneornil(L, 3)) {
+        return content_type;
+    }
+    lua_getfield(L, 3, "boundary");
+    if (!lua_isnil(L, -1)) {
+        if (is_chat) {
+            luaL_error(L, "ChatGPT requests require JSON");
+        }
+        const std::string_view boundary = check_cstring(L, -1);
+        if (boundary.empty() || boundary.size() > 70 ||
+            boundary.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") !=
+                std::string_view::npos) {
+            luaL_error(L, "host.post: invalid multipart boundary");
+        }
+        content_type = std::format("multipart/form-data; boundary={}", boundary);
+    }
+    lua_pop(L, 1);
+    return content_type;
+}
+
+std::unique_ptr<curl_slist, SlistDeleter> build_post_headers(lua_State* L, const Endpoint& endpoint,
+                                                             const chatsub::Session* chat,
+                                                             std::string_view body,
+                                                             double& timeout_secs) {
     std::unique_ptr<curl_slist, SlistDeleter> headers;
-    const auto* chat = name == kSessionEndpoint && host.config_.chat ? &host.config_.chat.value() : nullptr;
-    if (chat) {
+    if (chat != nullptr) {
         const double started = now();
         try {
-            auto [token, session_id] = chat->authorize({body, length}, timeout);
+            auto [token, session_id] = chat->authorize(body, timeout_secs);
             add_header(headers, "Authorization: Bearer " + token);
             add_header(headers, "Accept: text/event-stream");
             if (!session_id.empty()) {
@@ -586,40 +617,32 @@ int Host::l_post(lua_State* L) {
         } catch (const std::exception& error) {
             luaL_error(L, "%s", error.what());
         }
-        timeout -= now() - started;
-        if (timeout <= 0) {
+        timeout_secs -= now() - started;
+        if (timeout_secs <= 0) {
             luaL_error(L, "ChatGPT request stopped");
         }
-    } else if (!found->key.empty()) {
-        add_header(headers, std::format("{}{}", key_header(found->auth), found->key));
+    } else if (!endpoint.key.empty()) {
+        add_header(headers, std::format("{}{}", key_header(endpoint.auth), endpoint.key));
     }
-    std::string content_type = "application/json";
-    if (!lua_isnoneornil(L, 3)) {
-        lua_getfield(L, 3, "boundary");
-        if (!lua_isnil(L, -1)) {
-            if (chat) {
-                luaL_error(L, "ChatGPT requests require JSON");
-            }
-            const std::string_view boundary = check_cstring(L, -1);
-            if (boundary.empty() || boundary.size() > 70 ||
-                boundary.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") !=
-                    std::string_view::npos) {
-                luaL_error(L, "host.post: invalid multipart boundary");
-            }
-            content_type = std::format("multipart/form-data; boundary={}", boundary);
-        }
-        lua_pop(L, 1);
-    }
-    add_header(headers, "Content-Type: " + content_type);
-    HttpResponse response(kMaxResponse);
-    std::array<char, CURL_ERROR_SIZE> error_buffer{};
+    add_header(headers, "Content-Type: " + post_content_type_of(L, chat != nullptr));
+    return headers;
+}
+
+void configure_post_curl(CURL* curl, const std::string& url, std::string_view body,
+                         curl_slist* headers, double timeout_secs, const std::string& ca_bundle,
+                         HttpResponse& response, std::array<char, CURL_ERROR_SIZE>& error_buffer) {
+    HX_ASSERT(curl != nullptr);
+    HX_ASSERT(!url.empty());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS,
+                     body.data());  // NOLINT(bugprone-suspicious-stringview-data-usage)
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 #if LIBCURL_VERSION_NUM >= 0x075500
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
 #else
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
 #endif
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 60L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 30L);
@@ -630,12 +653,48 @@ int Host::l_post(lua_State* L) {
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, std::max(1L, static_cast<long>(std::ceil(timeout * 1000.0))));
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,
+                     std::max(1L, static_cast<long>(std::ceil(timeout_secs * 1000.0))));
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error_buffer.data());
-    if (!host.config_.ca_bundle.empty()) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, host.config_.ca_bundle.c_str());
+    if (!ca_bundle.empty()) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, ca_bundle.c_str());
     }
-    if (chat && chat->quota->load() == chatsub::Quota::Exhausted) {
+}
+
+}
+
+int Host::l_post(lua_State* L) {
+    Host& host = of(L);
+    const std::string_view name = check_cstring(L, 1);
+    const Endpoint& endpoint = find_post_endpoint(L, host.config_, name);
+    luaL_checktype(L, 2, LUA_TSTRING);
+    double timeout_secs = within_limit(host.deadline_, option(L, 3, "timeout", 600));
+    raise_if_signaled(L);
+    if (endpoint.key.empty() && !endpoint.key_env.empty()) {
+        return fail(
+            L, std::format(
+                   "no {}: hx was started without one, so host.post cannot reach the {} endpoint",
+                   endpoint.key_env, endpoint.name));
+    }
+    const std::string url = post_url_of(L, host.config_, endpoint);
+    if (!host.curl_) {
+        host.curl_.reset(curl_easy_init());
+    }
+    CURL* curl = host.curl_.get();
+    if (curl == nullptr) {
+        return fail(L, "cannot start an HTTP request");
+    }
+    std::size_t length = 0;
+    const char* body_ptr = lua_tolstring(L, 2, &length);
+    const std::string_view body(body_ptr, length);
+    const auto* chat =
+        name == kSessionEndpoint && host.config_.chat ? &host.config_.chat.value() : nullptr;
+    const auto headers = build_post_headers(L, endpoint, chat, body, timeout_secs);
+    HttpResponse response(kMaxResponse);
+    std::array<char, CURL_ERROR_SIZE> error_buffer{};
+    configure_post_curl(curl, url, body, headers.get(), timeout_secs, host.config_.ca_bundle,
+                        response, error_buffer);
+    if (chat != nullptr && chat->quota->load() == chatsub::Quota::Exhausted) {
         luaL_error(L, "%s", chatsub::kUsageLimit);
     }
     const CURLcode code = curl_easy_perform(curl);
@@ -653,11 +712,12 @@ int Host::l_post(lua_State* L) {
         if (code == CURLE_FILESIZE_EXCEEDED || (code == CURLE_WRITE_ERROR && response.too_large)) {
             return fail(L, "the response body exceeds 256 MiB");
         }
-        if (!chat || response.body.empty()) {
-            return fail(L, error_buffer.front() != '\0' ? error_buffer.data() : curl_easy_strerror(code));
+        if (chat == nullptr || response.body.empty()) {
+            return fail(
+                L, error_buffer.front() != '\0' ? error_buffer.data() : curl_easy_strerror(code));
         }
     }
-    if (chat) {
+    if (chat != nullptr) {
         try {
             chat->decode(status, response.body);
         } catch (const std::exception& error) {
@@ -710,8 +770,8 @@ class TempDirGuard {
     std::string path_;
 };
 
-std::expected<std::string, std::string> denial_target(const std::vector<Rule>& grants, std::string_view path,
-                                                      Access access) {
+std::expected<std::string, std::string> denial_target(const std::vector<Rule>& grants,
+                                                      std::string_view path, Access access) {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::path target = fs::absolute(path, ec);
@@ -737,7 +797,8 @@ std::expected<std::string, std::string> denial_target(const std::vector<Rule>& g
 
 bool Host::file_denied(lua_State* L, std::string_view path, Access access, int error) {
     Host& host = of(L);
-    if (host.watch_state_ != WatchState::Watching || host.is_child_ || (error != EACCES && error != EPERM)) {
+    if (host.watch_state_ != WatchState::Watching || host.is_child_ ||
+        (error != EACCES && error != EPERM)) {
         return false;
     }
     const auto target = denial_target(host.config_.file_grants, path, access);
@@ -808,7 +869,8 @@ int Host::l_file_permission(lua_State* L) {
     request += pending->path;
     request.push_back('\0');
     request += check_cstring(L, 2);
-    if (send(fd, request.data(), request.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(request.size())) {
+    if (send(fd, request.data(), request.size(), MSG_NOSIGNAL) !=
+        static_cast<ssize_t>(request.size())) {
         raise_if_signaled(L);
         return 0;
     }
@@ -819,71 +881,93 @@ int Host::l_file_permission(lua_State* L) {
     return 1;
 }
 
+namespace {
+
+struct SpawnOptions {
+    std::string cwd;
+    bool inherit_grants = true;
+};
+
+SpawnOptions parse_spawn_options(lua_State* L, const HostConfig& config, bool sandboxed) {
+    SpawnOptions opts;
+    if (!lua_istable(L, 1)) {
+        return opts;
+    }
+    lua_getfield(L, 1, "inherit_grants");
+    if (!lua_isnil(L, -1)) {
+        luaL_checktype(L, -1, LUA_TBOOLEAN);
+        opts.inherit_grants = lua_toboolean(L, -1) != 0;
+        if (!opts.inherit_grants && !sandboxed) {
+            luaL_error(L, "host.spawn: dropping grants requires the sandbox");
+        }
+    }
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "cwd");
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        luaL_error(L, "host.spawn: the options are { cwd = DIR }");
+    }
+    std::error_code ec;
+    const char* requested = check_cstring(L, -1);
+    const auto dir = std::filesystem::canonical(requested, ec);
+    if (ec || !std::filesystem::is_directory(dir, ec)) {
+        luaL_error(L, "host.spawn: cwd %s is not a directory", requested);
+    }
+    if (beneath(dir, config.project) || beneath(config.project, dir)) {
+        luaL_error(
+            L, "host.spawn: cwd must be outside the project, which a child given one cannot write");
+    }
+    opts.cwd = dir.string();
+    lua_pop(L, 1);
+    lua_remove(L, 1);
+    return opts;
+}
+
+std::optional<Wall> prepare_spawn_wall(lua_State* L, const HostConfig& config, bool sandboxed,
+                                       const SpawnOptions& opts, const std::string& tmp) {
+    if (!sandboxed || opts.cwd.empty()) {
+        return std::nullopt;
+    }
+    std::vector<Rule> rules = config.confined_rules.system;
+    if (opts.inherit_grants) {
+        rules.append_range(config.confined_rules.grants);
+    }
+    rules.push_back({.path = opts.cwd, .access = Access::Write, .required = true});
+    rules.push_back({.path = tmp, .access = Access::Write, .required = true});
+    try {
+        return Wall::prepare(rules);
+    } catch (const SandboxError& error) {
+        luaL_error(L, "host.spawn: %s", error.what());
+    }
+}
+
+}
+
 int Host::l_spawn(lua_State* L) {
     Host& host = of(L);
-    std::string cwd;
-    std::string tmp;
-    bool inherit_grants = true;
-    std::optional<Wall> wall;
-    if (lua_istable(L, 1)) {
-        lua_getfield(L, 1, "inherit_grants");
-        if (!lua_isnil(L, -1)) {
-            luaL_checktype(L, -1, LUA_TBOOLEAN);
-            inherit_grants = lua_toboolean(L, -1) != 0;
-            if (!inherit_grants && !host.sandboxed_) {
-                luaL_error(L, "host.spawn: dropping grants requires the sandbox");
-            }
-        }
-        lua_pop(L, 1);
-        lua_getfield(L, 1, "cwd");
-        if (lua_type(L, -1) != LUA_TSTRING) {
-            luaL_error(L, "host.spawn: the options are { cwd = DIR }");
-        }
-        std::error_code ec;
-        const char* requested = check_cstring(L, -1);
-        const auto dir = std::filesystem::canonical(requested, ec);
-        if (ec || !std::filesystem::is_directory(dir, ec)) {
-            luaL_error(L, "host.spawn: cwd %s is not a directory", requested);
-        }
-        if (beneath(dir, host.config_.project) || beneath(host.config_.project, dir)) {
-            luaL_error(L, "host.spawn: cwd must be outside the project, which a child given one cannot write");
-        }
-        cwd = dir.string();
-        lua_pop(L, 1);
-        lua_remove(L, 1);
-    }
+    const SpawnOptions opts = parse_spawn_options(L, host.config_, host.sandboxed_);
     luaL_checktype(L, 1, LUA_TFUNCTION);
     if (host.is_child_) {
         luaL_error(L, "host.spawn: a spawned child cannot spawn");
     }
     if (host.spawned_.size() >= kMaxSpawned) {
         luaL_error(L,
-                   "host.spawn: %d children are running or not yet waited for, which is the most; host.wait "
+                   "host.spawn: %d children are running or not yet waited for, which is the most; "
+                   "host.wait "
                    "takes one off the list",
                    static_cast<int>(kMaxSpawned));
     }
     raise_if_signaled(L);
+    std::string tmp;
     std::optional<TempDirGuard> tmp_guard;
-    if (!cwd.empty()) {
+    if (!opts.cwd.empty()) {
         tmp = (std::filesystem::path(env_or("TMPDIR", "/tmp")) / "spawn-XXXXXX").string();
         if (mkdtemp(tmp.data()) == nullptr) {
             luaL_error(L, "host.spawn: cannot make the child's TMPDIR: %s", error_text().c_str());
         }
         tmp_guard.emplace(tmp);
-        if (host.sandboxed_) {
-            std::vector<Rule> rules = host.config_.confined_rules.system;
-            if (inherit_grants) {
-                rules.append_range(host.config_.confined_rules.grants);
-            }
-            rules.push_back({.path = cwd, .access = Access::Write, .required = true});
-            rules.push_back({.path = tmp, .access = Access::Write, .required = true});
-            try {
-                wall = Wall::prepare(rules);
-            } catch (const SandboxError& error) {
-                luaL_error(L, "host.spawn: %s", error.what());
-            }
-        }
     }
+    const std::optional<Wall> wall =
+        prepare_spawn_wall(L, host.config_, host.sandboxed_, opts, tmp);
     auto [reader, writer] = make_pipe(L);
     host.curl_.reset();
     static_cast<void>(std::fflush(nullptr));
@@ -896,51 +980,60 @@ int Host::l_spawn(lua_State* L) {
             tmp_guard->release();
         }
         reader.reset();
-        int status = 1;
-        try {
-            host.is_child_ = true;
-            host.spawned_.clear();
-            host.config_.permission_channel.reset();
-            host.watch_state_ = WatchState::Idle;
-            host.pending_permission_.reset();
-            host.deadline_ = 0;
-            ++host.tries_;
-            if (!cwd.empty()) {
-                if (chdir(cwd.c_str()) != 0 || (wall && !wall->enter())) {
-                    throw std::runtime_error("host.spawn: cannot move the child into its cwd");
-                }
-                setenv("TMPDIR", tmp.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
-                lua_getfield(L, LUA_GLOBALSINDEX, "host");
-                lua_setreadonly(L, -1, 0);
-                set_text(L, "cwd", cwd);
-                lua_setreadonly(L, -1, 1);
-                lua_pop(L, 1);
-            }
-            renew_limit_timer();
-            prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-            [[maybe_unused]] const FILE* const in = std::freopen("/dev/null", "r", stdin);
-            std::cin.clear();
-            reseed_rng(L);
-            bool returned = lua_pcall(L, lua_gettop(L) - 1, 1, 0) == 0;
-            const std::string text = result_text(L, returned);
-            kill_descendants();
-            static_cast<void>(std::fflush(nullptr));
-            if (write_all(writer.get(), frame(returned, text)) && returned) {
-                status = 0;
-            }
-        } catch (...) {
-            status = 1;
-        }
-        _exit(status);
+        host.run_spawned_child(L, opts.cwd, tmp, wall, writer);
     }
     if (tmp_guard) {
         tmp_guard->release();
     }
     fcntl(reader.get(), F_SETFL, O_NONBLOCK);
     const int id = ++host.spawn_count_;
-    host.spawned_.push_back({.id = id, .pid = pid, .result = std::move(reader), .data = {}, .ended = false});
+    host.spawned_.push_back(
+        {.id = id, .pid = pid, .result = std::move(reader), .data = {}, .ended = false});
     lua_pushinteger(L, id);
     return 1;
+}
+
+[[noreturn]] void Host::run_spawned_child(lua_State* L, const std::string& cwd,
+                                          const std::string& tmp, const std::optional<Wall>& wall,
+                                          const UniqueFd& writer) noexcept {
+    HX_ASSERT(L != nullptr);
+    HX_ASSERT(writer.valid());
+    int status = 1;
+    try {
+        is_child_ = true;
+        spawned_.clear();
+        config_.permission_channel.reset();
+        watch_state_ = WatchState::Idle;
+        pending_permission_.reset();
+        deadline_ = 0;
+        ++tries_;
+        if (!cwd.empty()) {
+            if (chdir(cwd.c_str()) != 0 || (wall && !wall->enter())) {
+                throw std::runtime_error("host.spawn: cannot move the child into its cwd");
+            }
+            setenv("TMPDIR", tmp.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
+            lua_getfield(L, LUA_GLOBALSINDEX, "host");
+            lua_setreadonly(L, -1, 0);
+            set_text(L, "cwd", cwd);
+            lua_setreadonly(L, -1, 1);
+            lua_pop(L, 1);
+        }
+        renew_limit_timer();
+        prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        [[maybe_unused]] const FILE* const in = std::freopen("/dev/null", "r", stdin);
+        std::cin.clear();
+        reseed_rng(L);
+        bool returned = lua_pcall(L, lua_gettop(L) - 1, 1, 0) == 0;
+        const std::string text = result_text(L, returned);
+        kill_descendants();
+        static_cast<void>(std::fflush(nullptr));
+        if (write_all(writer.get(), frame(returned, text)) && returned) {
+            status = 0;
+        }
+    } catch (...) {
+        status = 1;
+    }
+    _exit(status);
 }
 
 namespace {
@@ -967,9 +1060,11 @@ void drain_spawned(UniqueFd& result, std::string& data, bool& ended) {
 
 int Host::l_wait(lua_State* L) {
     Host& host = of(L);
-    double until = !lua_isnoneornil(L, 1) ? now() + within_limit(host.deadline_, luaL_checknumber(L, 1)) : 0;
+    double until =
+        !lua_isnoneornil(L, 1) ? now() + within_limit(host.deadline_, luaL_checknumber(L, 1)) : 0;
     if (host.deadline_ > 0) {
-        until = until > 0 ? std::min(until, host.deadline_ - kDeadlineSlack) : host.deadline_ - kDeadlineSlack;
+        until = until > 0 ? std::min(until, host.deadline_ - kDeadlineSlack)
+                          : host.deadline_ - kDeadlineSlack;
     }
     const bool filter = !lua_isnoneornil(L, 2);
     if (filter) {
@@ -997,7 +1092,8 @@ int Host::l_wait(lua_State* L) {
             host.spawned_.erase(done);
             reap_exited();
             bool returned = false;
-            std::string_view text = "the child ended without a result: it was killed, or ran out of memory";
+            std::string_view text =
+                "the child ended without a result: it was killed, or ran out of memory";
             static_cast<void>(unframe(child.data, returned, text));
             lua_pushinteger(L, child.id);
             lua_pushboolean(L, returned ? 1 : 0);
@@ -1019,7 +1115,8 @@ int Host::l_stop(lua_State* L) {
     if (child != host.spawned_.end()) {
         drain_spawned(child->result, child->data, child->ended);
     }
-    const bool asked = child != host.spawned_.end() && !child->ended && kill(child->pid, SIGTERM) == 0;
+    const bool asked =
+        child != host.spawned_.end() && !child->ended && kill(child->pid, SIGTERM) == 0;
     lua_pushboolean(L, asked ? 1 : 0);
     return 1;
 }
@@ -1084,7 +1181,56 @@ int Host::l_timed(lua_State* L) {
     return protect(L, 2, now() + duration(luaL_checknumber(L, 1)));
 }
 
+namespace {
+
+void cache_randomseed(lua_State* L) {
+    const int top = lua_gettop(L);
+    lua_rawgetfield(L, LUA_GLOBALSINDEX, "math");
+    if (lua_istable(L, -1)) {
+        lua_rawgetfield(L, -1, "randomseed");
+        if (lua_isfunction(L, -1)) {
+            lua_setfield(L, LUA_REGISTRYINDEX, "hx.randomseed");
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    HX_ASSERT(lua_gettop(L) == top);
+}
+
+void register_host_tables(lua_State* L, const HostConfig& config) {
+    const int top = lua_gettop(L);
+    push_strings(L, config.args);
+    lua_setreadonly(L, -1, 1);
+    lua_setfield(L, -2, "args");
+
+    lua_createtable(L, 0, static_cast<int>(config.endpoints.size()));
+    for (const Endpoint& each : config.endpoints) {
+        set_flag(L, each.name.c_str(), each.key_env.empty() || !each.key.empty());
+    }
+    lua_setreadonly(L, -1, 1);
+    lua_setfield(L, -2, "endpoints");
+
+    for (const auto& [field, texts] : {
+             std::pair{"extensions", &config.extensions},
+             std::pair{"skills", &config.skills},
+             std::pair{"initializers", &config.initializers},
+         }) {
+        lua_createtable(L, 0, static_cast<int>(texts->size()));
+        for (const auto& [name, text] : *texts) {
+            set_text(L, name.c_str(), text);
+        }
+        lua_setreadonly(L, -1, 1);
+        lua_setfield(L, -2, field);
+    }
+    HX_ASSERT(lua_gettop(L) == top);
+}
+
+}
+
 void Host::open(lua_State* L) {
+    HX_ASSERT(L != nullptr);
+    const int entry_top = lua_gettop(L);
     lua_Callbacks* callbacks = lua_callbacks(L);
     callbacks->userdata = this;
     callbacks->interrupt = on_interrupt;
@@ -1114,21 +1260,7 @@ void Host::open(lua_State* L) {
         {.name = nullptr, .func = nullptr},
     };
     luaL_register(L, "host", kFunctions);
-
-    lua_rawgetfield(L, LUA_GLOBALSINDEX, "math");
-    if (lua_istable(L, -1)) {
-        lua_rawgetfield(L, -1, "randomseed");
-        if (lua_isfunction(L, -1)) {
-            lua_setfield(L, LUA_REGISTRYINDEX, "hx.randomseed");
-        } else {
-            lua_pop(L, 1);
-        }
-    }
-    lua_pop(L, 1);
-
-    push_strings(L, config_.args);
-    lua_setreadonly(L, -1, 1);
-    lua_setfield(L, -2, "args");
+    cache_randomseed(L);
 
     std::error_code ec;
     set_text(L, "cwd", std::filesystem::current_path(ec).string());
@@ -1152,12 +1284,6 @@ void Host::open(lua_State* L) {
     set_text(L, "model", config_.model);
     set_flag(L, "model_explicit", config_.model_explicit);
     set_text(L, "effort", config_.effort);
-    lua_createtable(L, 0, static_cast<int>(config_.endpoints.size()));
-    for (const Endpoint& each : config_.endpoints) {
-        set_flag(L, each.name.c_str(), each.key_env.empty() || !each.key.empty());
-    }
-    lua_setreadonly(L, -1, 1);
-    lua_setfield(L, -2, "endpoints");
     if (!config_.copies.empty()) {
         set_text(L, "copies", config_.copies.string());
     }
@@ -1167,19 +1293,9 @@ void Host::open(lua_State* L) {
     if (!config_.resume.empty()) {
         set_text(L, "resume", config_.resume);
     }
-    for (const auto& [field, texts] : {
-             std::pair{"extensions", &config_.extensions},
-             std::pair{"skills", &config_.skills},
-             std::pair{"initializers", &config_.initializers},
-         }) {
-        lua_createtable(L, 0, static_cast<int>(texts->size()));
-        for (const auto& [name, text] : *texts) {
-            set_text(L, name.c_str(), text);
-        }
-        lua_setreadonly(L, -1, 1);
-        lua_setfield(L, -2, field);
-    }
+    register_host_tables(L, config_);
     lua_pop(L, 1);
+    HX_ASSERT(lua_gettop(L) == entry_top);
 }
 
 }

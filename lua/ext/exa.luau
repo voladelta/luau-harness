@@ -43,7 +43,7 @@ local function research_text(r: Research): string
 end
 local ResearchText = { __tostring = research_text }
 
-function M.deep(query: string, objective: string, options: DeepOptions?)
+local function parse_deep_options(query: string, objective: string, options: DeepOptions?): (number, { string }?, { [string]: any }?)
 	http.check("exa.deep", query, 1, "query", "string")
 	http.check("exa.deep", objective, 2, "objective", "string")
 	http.check("exa.deep", options, 3, "options", "table", true)
@@ -78,6 +78,11 @@ function M.deep(query: string, objective: string, options: DeepOptions?)
 			error('exa.deep: a schema is of type "object"; leave it out for a text answer', 0)
 		end
 	end
+	return count, queries, schema
+end
+
+function M.deep(query: string, objective: string, options: DeepOptions?)
+	local count, queries, schema = parse_deep_options(query, objective, options)
 	if not host.endpoints.exa then
 		error("exa: hx was started without EXA_API_KEY, so Exa's Deep Search cannot be used", 0)
 	end

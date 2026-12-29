@@ -14,7 +14,8 @@
 namespace hx::chatsub {
 
 inline constexpr auto kResponsesUrl = "https://api.openai.com/v1/responses";
-inline constexpr auto kUsageLimit = "ChatGPT plan usage limit reached. See https://chatgpt.com/settings/usage";
+inline constexpr auto kUsageLimit =
+    "ChatGPT plan usage limit reached. See https://chatgpt.com/settings/usage";
 
 struct Model {
     std::string slug;

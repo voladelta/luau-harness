@@ -36,6 +36,9 @@ constexpr int kExitTerminated = 143;
 constexpr std::size_t kMaxVmMemory = std::size_t{1} << 30;
 constexpr std::size_t kVmStep = std::size_t{64} << 20;
 constexpr std::size_t kSystemReserve = std::size_t{128} << 20;
+static_assert(kVmStep > 0);
+static_assert(kMaxVmMemory >= kVmStep);
+static_assert(kSystemReserve > 0);
 
 std::optional<std::size_t> system_available() noexcept {
     const UniqueFd file(open("/proc/meminfo", O_RDONLY | O_CLOEXEC));
@@ -85,14 +88,19 @@ bool grant(VmMemory& memory, std::size_t growth) noexcept {
     if (growth > room) {
         return false;
     }
-    memory.granted = std::min(kMaxVmMemory, memory.used + std::min(room, std::max(growth, kVmStep)));
+    memory.granted =
+        std::min(kMaxVmMemory, memory.used + std::min(room, std::max(growth, kVmStep)));
+    HX_ASSERT(memory.granted <= kMaxVmMemory);
+    HX_ASSERT(memory.granted >= memory.used + growth);
     return true;
 }
 
 // NOLINTBEGIN(cppcoreguidelines-no-malloc)
 void* limited_alloc(void* user, void* block, std::size_t old_size, std::size_t new_size) {
+    HX_ASSERT(user != nullptr);
     auto& memory = *static_cast<VmMemory*>(user);
     std::size_t& used = memory.used;
+    HX_ASSERT(used >= old_size);
     if (new_size == 0) {
         std::free(block);
         used -= old_size;
@@ -107,6 +115,7 @@ void* limited_alloc(void* user, void* block, std::size_t old_size, std::size_t n
     void* const grown = std::realloc(block, new_size);  // NOLINT(misc-const-correctness)
     if (grown != nullptr) {
         used = used - old_size + new_size;
+        HX_ASSERT(used <= kMaxVmMemory);
     }
     return grown;
 }
@@ -134,7 +143,8 @@ bool load_chunk(lua_State* L, std::string_view source, const std::string& name) 
 std::string pop_message(lua_State* L) {
     std::size_t length = 0;
     const char* text = lua_tolstring(L, -1, &length);
-    std::string message = text != nullptr ? std::string(text, length) : std::string("(error is not a string)");
+    std::string message =
+        text != nullptr ? std::string(text, length) : std::string("(error is not a string)");
     lua_pop(L, 1);
     return message;
 }
@@ -202,7 +212,8 @@ int execute_loop(lua_State* L, bool built_in) {
     } else {
         return run_main(L);
     }
-    std::println(stderr, "hx: {} {}. Fix it, or pass --built-in-loop to run without it.", kProjectLoop, why);
+    std::println(stderr, "hx: {} {}. Fix it, or pass --built-in-loop to run without it.",
+                 kProjectLoop, why);
     return kExitUsage;
 }
 
@@ -241,12 +252,15 @@ int run_vm(HostConfig config, const Sandbox& sandbox, const Body& body) {
 
 }
 
-int run_module(HostConfig config, const Sandbox& sandbox, std::string_view source, const std::string& name) {
-    return run_vm(std::move(config), sandbox, [&](lua_State* L) { return execute_module(L, source, name); });
+int run_module(HostConfig config, const Sandbox& sandbox, std::string_view source,
+               const std::string& name) {
+    return run_vm(std::move(config), sandbox,
+                  [&](lua_State* L) { return execute_module(L, source, name); });
 }
 
 int run_loop(HostConfig config, const Sandbox& sandbox, bool built_in) {
-    return run_vm(std::move(config), sandbox, [&](lua_State* L) { return execute_loop(L, built_in); });
+    return run_vm(std::move(config), sandbox,
+                  [&](lua_State* L) { return execute_loop(L, built_in); });
 }
 
 }

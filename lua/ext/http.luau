@@ -71,8 +71,7 @@ local function safe_url(url: string): string
 	return prefix .. (clean:sub(#prefix + 1):gsub("^[^/]*@", ""))
 end
 
-function M.request(url: string, options: Options?): { status: number, headers: { [string]: string }, body: string }
-	check(url, "url", "string", true)
+local function parse_request_options(options: Options?): (number, string?, string?, { [string]: string })
 	check(options, "options", "table")
 	local opts: Options = options or {}
 	check(opts.method, "method", "string")
@@ -82,7 +81,6 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	if opts.body ~= nil and opts.json ~= nil then
 		error("http.request: give body or json, not both", 0)
 	end
-
 	local timeout = opts.timeout or 60
 	if not (timeout > 0 and timeout < math.huge) then
 		error("http.request: timeout must be a positive finite number", 0)
@@ -110,17 +108,18 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	if opts.json ~= nil and not has_content_type then
 		headers["Content-Type"] = "application/json"
 	end
+	return timeout, method, body, headers
+end
 
-	local display = safe_url(url)
-	if not host.quiet then
-		host.log(("  http %s %s"):format(method or (if body ~= nil then "POST" else "GET"), display))
-	end
-
-	seq += 1
-	local prefix = ("%s/hx-http-%d-%x"):format(temp_dir(), seq, math.random(0, 0x7fffffff))
-	local head_file, body_file = prefix .. ".head", prefix .. ".body"
-	table.insert(stale, head_file)
-	table.insert(stale, body_file)
+local function build_curl_command(
+	url: string,
+	timeout: number,
+	method: string?,
+	body: string?,
+	headers: { [string]: string },
+	head_file: string,
+	body_file: string
+): { string }
 	local command: { string } = {
 		"curl",
 		"-sS",
@@ -155,6 +154,23 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	end
 	table.insert(command, "--")
 	table.insert(command, url)
+	return command
+end
+
+function M.request(url: string, options: Options?): { status: number, headers: { [string]: string }, body: string }
+	check(url, "url", "string", true)
+	local timeout, method, body, headers = parse_request_options(options)
+	local display = safe_url(url)
+	if not host.quiet then
+		host.log(("  http %s %s"):format(method or (if body ~= nil then "POST" else "GET"), display))
+	end
+
+	seq += 1
+	local prefix = ("%s/hx-http-%d-%x"):format(temp_dir(), seq, math.random(0, 0x7fffffff))
+	local head_file, body_file = prefix .. ".head", prefix .. ".body"
+	table.insert(stale, head_file)
+	table.insert(stale, body_file)
+	local command = build_curl_command(url, timeout, method, body, headers, head_file, body_file)
 
 	local ok, result, head, head_err, data, data_err = pcall(function()
 		local ran = host.sh(command, { input = body, timeout = timeout + 10 })

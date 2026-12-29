@@ -41,6 +41,9 @@ constexpr std::size_t kCaptureHalf = std::size_t{8} << 20;
 constexpr double kNoPidfdPoll = 0.05;
 constexpr int kKillRounds = 100;
 constexpr std::size_t kMaxKilled = 4096;
+static_assert(kCaptureHalf > 0);
+static_assert(kKillRounds > 0);
+static_assert(kMaxKilled > 0);
 
 struct LimitTimer {
     timer_t timer{};
@@ -127,8 +130,9 @@ void on_alarm(int) {
 
 std::vector<pid_t> descendants_now() {
     std::vector<std::pair<pid_t, pid_t>> parents;
-    for_each_process(
-        [&](int proc, std::string_view name, pid_t pid) { parents.emplace_back(pid, parent_of(proc, name)); });
+    for_each_process([&](int proc, std::string_view name, pid_t pid) {
+        parents.emplace_back(pid, parent_of(proc, name));
+    });
     std::vector<pid_t> found{getpid()};
     for (std::size_t at = 0; at < found.size(); ++at) {
         for (const auto& [pid, parent] : parents) {
@@ -193,11 +197,13 @@ class OutputPipe {
             return {.text = head_ + tail_, .omitted = 0};
         }
         const std::string_view head = cut_head(head_);
-        const std::string_view tail = cut_tail(std::string_view(tail_).substr(tail_.size() - kCaptureHalf));
-        const std::size_t omitted = dropped_ + head_.size() + tail_.size() - head.size() - tail.size();
+        const std::string_view tail =
+            cut_tail(std::string_view(tail_).substr(tail_.size() - kCaptureHalf));
+        const std::size_t omitted =
+            dropped_ + head_.size() + tail_.size() - head.size() - tail.size();
         return {
-            .text = std::format("{}{}[... {} bytes of output omitted ...]\n{}", head, head.ends_with('\n') ? "" : "\n",
-                                omitted, tail),
+            .text = std::format("{}{}[... {} bytes of output omitted ...]\n{}", head,
+                                head.ends_with('\n') ? "" : "\n", omitted, tail),
             .omitted = omitted,
         };
     }
@@ -332,8 +338,9 @@ std::optional<std::vector<std::string>> environment_of(lua_State* L, int idx) {
             luaL_error(L, "host.sh: env has a name that is not a variable's");
         }
         std::size_t length = 0;
-        const char* value =
-            lua_type(L, -1) == LUA_TSTRING || lua_type(L, -1) == LUA_TNUMBER ? lua_tolstring(L, -1, &length) : nullptr;
+        const char* value = lua_type(L, -1) == LUA_TSTRING || lua_type(L, -1) == LUA_TNUMBER
+                                ? lua_tolstring(L, -1, &length)
+                                : nullptr;
         const bool removed = lua_type(L, -1) == LUA_TBOOLEAN && lua_toboolean(L, -1) == 0;
         if (value == nullptr && !removed) {
             luaL_error(L, "host.sh: env.%s is text, or false to remove it", name);
@@ -341,7 +348,8 @@ std::optional<std::vector<std::string>> environment_of(lua_State* L, int idx) {
         if (value != nullptr && std::strlen(value) != length) {
             luaL_error(L, "host.sh: env.%s contains a NUL byte", name);
         }
-        changes.emplace_back(name, value == nullptr ? std::nullopt : std::optional<std::string>(value));
+        changes.emplace_back(name,
+                             value == nullptr ? std::nullopt : std::optional<std::string>(value));
         lua_pop(L, 1);
     }
     lua_pop(L, 1);
@@ -462,7 +470,8 @@ void arm_limit(double deadline) noexcept {
     if (!limit.made) {
         return;
     }
-    const itimerspec at{.it_interval = {.tv_sec = 0, .tv_nsec = 0}, .it_value = timespec_of(deadline)};
+    const itimerspec at{.it_interval = {.tv_sec = 0, .tv_nsec = 0},
+                        .it_value = timespec_of(deadline)};
     timer_settime(limit.timer, TIMER_ABSTIME, &at, nullptr);
 }
 
@@ -503,7 +512,9 @@ void kill_descendants(std::span<const pid_t> spared) noexcept {
     const pid_t self = getpid();
     std::array<pid_t, kMaxKilled> killed{};
     std::size_t count = 0;
-    const auto was_killed = [&](pid_t pid) { return std::ranges::contains(std::span(killed).first(count), pid); };
+    const auto was_killed = [&](pid_t pid) {
+        return std::ranges::contains(std::span(killed).first(count), pid);
+    };
     for (int round = 0; round < kKillRounds; ++round) {
         bool found = false;
         const bool listed = for_each_process([&](int proc, std::string_view name, pid_t pid) {
@@ -527,8 +538,8 @@ void kill_descendants(std::span<const pid_t> spared) noexcept {
     const double deadline = now() + kReapSeconds;
     for (;;) {
         reap_exited();
-        const bool left =
-            std::ranges::any_of(std::span(killed).first(count), [](pid_t pid) { return kill(pid, 0) == 0; });
+        const bool left = std::ranges::any_of(std::span(killed).first(count),
+                                              [](pid_t pid) { return kill(pid, 0) == 0; });
         if (!left || now() >= deadline) {
             return;
         }
@@ -554,22 +565,32 @@ void install_signal_handlers() {
     static_cast<void>(std::signal(SIGPIPE, SIG_IGN));
 }
 
-int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules) {
-    const std::string command = command_of(L);
-    const double timeout = within_limit(deadline, option(L, 2, "timeout", 120));
-    const std::optional<Wall> wall = narrower_wall(L, 2, system_rules);
+namespace {
+
+struct ShOptions {
+    std::string command;
+    double timeout_secs = 120.0;
+    std::optional<Wall> wall;
     std::optional<std::string> cwd;
     std::optional<std::vector<std::string>> env_entries;
     std::optional<std::string_view> input_data;
     bool hangup = false;
     bool split = false;
     bool network = true;
+};
+
+ShOptions parse_sh_options(lua_State* L, double deadline, const std::vector<Rule>& system_rules) {
+    HX_ASSERT(L != nullptr);
+    ShOptions opts;
+    opts.command = command_of(L);
+    opts.timeout_secs = within_limit(deadline, option(L, 2, "timeout", 120));
+    opts.wall = narrower_wall(L, 2, system_rules);
     if (lua_istable(L, 2)) {
-        cwd = cwd_of(L, 2);
-        env_entries = environment_of(L, 2);
-        hangup = flag(L, 2, "hangup");
-        split = flag(L, 2, "split");
-        network = network_of(L, 2);
+        opts.cwd = cwd_of(L, 2);
+        opts.env_entries = environment_of(L, 2);
+        opts.hangup = flag(L, 2, "hangup");
+        opts.split = flag(L, 2, "split");
+        opts.network = network_of(L, 2);
         lua_getfield(L, 2, "input");
         if (lua_isnil(L, -1)) {
             lua_pop(L, 1);
@@ -579,94 +600,71 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
             if (text == nullptr) {
                 luaL_error(L, "host.sh: input is the text to send to the command's stdin");
             }
-            input_data = std::string_view(text, length);
+            opts.input_data = std::string_view(text, length);
         }
     }
-    const std::vector<pid_t> before = wall ? descendants_now() : std::vector<pid_t>{};
-    raise_if_signaled(L);
-    if (hangup) {
-        pollfd already{.fd = STDIN_FILENO, .events = POLLRDHUP, .revents = 0};
-        if (poll(&already, 1, 0) > 0 && (already.revents & (POLLRDHUP | POLLHUP)) != 0) {
-            raise_error(L, "hung up");
-        }
-    }
-    reap_exited();
+    return opts;
+}
 
-    std::vector<char*> env_ptrs;
-    if (env_entries) {
-        env_ptrs.reserve(env_entries->size() + 1);
-        for (std::string& entry : *env_entries) {
-            env_ptrs.push_back(entry.data());
-        }
-        env_ptrs.push_back(nullptr);
+[[noreturn]] void exec_sh_child(const ShOptions& opts, std::vector<char*>& env_ptrs,
+                                const UniqueFd& in_r, const UniqueFd& out_w,
+                                const UniqueFd& err_w) noexcept {
+    HX_ASSERT(out_w.valid());
+    setsid();
+    const int err_fd = opts.split ? err_w.get() : out_w.get();
+    if (opts.wall && !opts.wall->enter()) {
+        quit(err_fd, "hx: cannot put up the command's wall\n", 126);
     }
+    if (!opts.network && !block_network()) {
+        quit(err_fd, "hx: cannot block network for command\n", 126);
+    }
+    if (opts.cwd && chdir(opts.cwd->c_str()) != 0) {
+        quit(err_fd, "hx: cannot enter the command's cwd\n", 126);
+    }
+    if (opts.env_entries) {
+        environ = env_ptrs.data();
+    }
+    const int in_fd = in_r.valid() ? in_r.get() : open("/dev/null", O_RDONLY);
+    if (in_fd > STDIN_FILENO) {
+        dup2(in_fd, STDIN_FILENO);
+    }
+    dup2(out_w.get(), STDOUT_FILENO);
+    dup2(err_fd, STDERR_FILENO);
+    static_cast<void>(cloexec_above_stderr());
+    for (const int sig : {SIGINT, SIGTERM, SIGHUP, SIGPIPE}) {
+        static_cast<void>(std::signal(sig, SIG_DFL));
+    }
+    execlp("bash", "bash", "-c", opts.command.c_str(), static_cast<char*>(nullptr));
+    quit(STDERR_FILENO, "hx: cannot run bash\n", 127);
+}
 
-    auto [out_r, out_w] = make_pipe(L);
-    auto [err_r, err_w] = split ? make_pipe(L) : std::pair<UniqueFd, UniqueFd>{};
-    auto [in_r, in_w] = input_data ? make_pipe(L) : std::pair<UniqueFd, UniqueFd>{};
-    const double started = now();
-    const pid_t pid = fork();
-    if (pid < 0) {
-        luaL_error(L, "fork: %s", error_text().c_str());
+void give_up_sh_child(pid_t pid, Ending ending, Outcome& outcome) noexcept {
+    HX_ASSERT(pid > 0);
+    outcome.ending = ending;
+    if (kill(-pid, SIGKILL) != 0) {
+        kill(pid, SIGKILL);
     }
-    if (pid == 0) {
-        setsid();
-        const int err_fd = split ? err_w.get() : out_w.get();
-        if (wall && !wall->enter()) {
-            quit(err_fd, "hx: cannot put up the command's wall\n", 126);
+    const double reap_until = now() + kReapSeconds;
+    outcome.reaped = false;
+    for (;;) {
+        const pid_t done = waitpid(pid, &outcome.status, WNOHANG);
+        if (done == pid) {
+            outcome.reaped = true;
+            break;
         }
-        if (!network && !block_network()) {
-            quit(err_fd, "hx: cannot block network for command\n", 126);
+        if ((done < 0 && errno != EINTR) || now() >= reap_until) {
+            break;
         }
-        if (cwd && chdir(cwd->c_str()) != 0) {
-            quit(err_fd, "hx: cannot enter the command's cwd\n", 126);
-        }
-        if (env_entries) {
-            environ = env_ptrs.data();
-        }
-        const int in_fd = in_r.valid() ? in_r.get() : open("/dev/null", O_RDONLY);
-        if (in_fd > STDIN_FILENO) {
-            dup2(in_fd, STDIN_FILENO);
-        }
-        dup2(out_w.get(), STDOUT_FILENO);
-        dup2(err_fd, STDERR_FILENO);
-        static_cast<void>(cloexec_above_stderr());
-        for (const int sig : {SIGINT, SIGTERM, SIGHUP, SIGPIPE}) {
-            static_cast<void>(std::signal(sig, SIG_DFL));
-        }
-        execlp("bash", "bash", "-c", command.c_str(), static_cast<char*>(nullptr));
-        quit(STDERR_FILENO, "hx: cannot run bash\n", 127);
+        nap(10);
     }
-    out_w.reset();
-    err_w.reset();
-    in_r.reset();
+    outcome.ended = now();
+}
 
-    OutputPipe output(std::move(out_r));
-    OutputPipe errors(std::move(err_r));
-    InputPipe input(std::move(in_w), input_data.value_or(std::string_view{}));
+Outcome wait_sh_child(pid_t pid, double limit, bool hangup, OutputPipe& output, OutputPipe& errors,
+                      InputPipe& input) {
+    HX_ASSERT(pid > 0);
     const UniqueFd exited(static_cast<int>(syscall(SYS_pidfd_open, pid, 0)));
-    const double limit = now() + timeout;
     Outcome outcome;
-    const auto give_up = [&](Ending ending) {
-        outcome.ending = ending;
-        if (kill(-pid, SIGKILL) != 0) {
-            kill(pid, SIGKILL);
-        }
-        const double reap_until = now() + kReapSeconds;
-        outcome.reaped = false;
-        for (;;) {
-            const pid_t done = waitpid(pid, &outcome.status, WNOHANG);
-            if (done == pid) {
-                outcome.reaped = true;
-                break;
-            }
-            if ((done < 0 && errno != EINTR) || now() >= reap_until) {
-                break;
-            }
-            nap(10);
-        }
-        outcome.ended = now();
-    };
     output.drain();
     errors.drain();
     for (;;) {
@@ -675,7 +673,8 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
             break;
         }
         if (pending_signal() != 0 || now() >= limit) {
-            give_up(pending_signal() != 0 ? Ending::Signaled : Ending::TimedOut);
+            give_up_sh_child(pid, pending_signal() != 0 ? Ending::Signaled : Ending::TimedOut,
+                             outcome);
             break;
         }
         std::array<pollfd, 5> waiters{
@@ -694,28 +693,19 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
             errors.drain();
         }
         if ((waiters[1].revents & (POLLRDHUP | POLLHUP)) != 0) {
-            give_up(Ending::HungUp);
+            give_up_sh_child(pid, Ending::HungUp, outcome);
             break;
         }
         if (waiters[3].revents != 0) {
             input.feed();
         }
     }
-    if (wall) {
-        kill_descendants(before);
-    }
-    output.drain();
-    errors.drain();
-    if (outcome.ending == Ending::Signaled) {
-        raise_if_signaled(L);
-    }
-    if (outcome.ending == Ending::HungUp) {
-        raise_error(L, "hung up");
-    }
-    if (outcome.ending == Ending::TimedOut && deadline > 0 && now() >= deadline) {
-        keep_limit_check();
-        raise_error(L, "timeout");
-    }
+    return outcome;
+}
+
+int push_sh_result(lua_State* L, const Outcome& outcome, double started, OutputPipe& output,
+                   OutputPipe& errors) {
+    HX_ASSERT(L != nullptr);
     const Captured out_cap = output.result();
     lua_createtable(L, 0, 8);
     set_text(L, "out", out_cap.text);
@@ -739,6 +729,67 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
     set_flag(L, "timed_out", outcome.ending == Ending::TimedOut);
     set_number(L, "seconds", outcome.ended - started);
     return 1;
+}
+
+}
+
+int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules) {
+    ShOptions opts = parse_sh_options(L, deadline, system_rules);
+    const std::vector<pid_t> before = opts.wall ? descendants_now() : std::vector<pid_t>{};
+    raise_if_signaled(L);
+    if (opts.hangup) {
+        pollfd already{.fd = STDIN_FILENO, .events = POLLRDHUP, .revents = 0};
+        if (poll(&already, 1, 0) > 0 && (already.revents & (POLLRDHUP | POLLHUP)) != 0) {
+            raise_error(L, "hung up");
+        }
+    }
+    reap_exited();
+
+    std::vector<char*> env_ptrs;
+    if (opts.env_entries) {
+        env_ptrs.reserve(opts.env_entries->size() + 1);
+        for (std::string& entry : *opts.env_entries) {
+            env_ptrs.push_back(entry.data());
+        }
+        env_ptrs.push_back(nullptr);
+    }
+
+    auto [out_r, out_w] = make_pipe(L);
+    auto [err_r, err_w] = opts.split ? make_pipe(L) : std::pair<UniqueFd, UniqueFd>{};
+    auto [in_r, in_w] = opts.input_data ? make_pipe(L) : std::pair<UniqueFd, UniqueFd>{};
+    const double started = now();
+    const pid_t pid = fork();
+    if (pid < 0) {
+        luaL_error(L, "fork: %s", error_text().c_str());
+    }
+    if (pid == 0) {
+        exec_sh_child(opts, env_ptrs, in_r, out_w, err_w);
+    }
+    out_w.reset();
+    err_w.reset();
+    in_r.reset();
+
+    OutputPipe output(std::move(out_r));
+    OutputPipe errors(std::move(err_r));
+    InputPipe input(std::move(in_w), opts.input_data.value_or(std::string_view{}));
+    const Outcome outcome =
+        wait_sh_child(pid, now() + opts.timeout_secs, opts.hangup, output, errors, input);
+    if (opts.wall) {
+        kill_descendants(before);
+    }
+    output.drain();
+    errors.drain();
+    if (outcome.ending == Ending::Signaled) {
+        raise_if_signaled(L);
+    }
+    if (outcome.ending == Ending::HungUp) {
+        raise_error(L, "hung up");
+    }
+    if (outcome.ending == Ending::TimedOut && deadline > 0 && now() >= deadline) {
+        keep_limit_check();
+        raise_error(L, "timeout");
+    }
+    return push_sh_result(L, outcome, started, output, errors);
 }
 
 }

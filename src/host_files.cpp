@@ -37,6 +37,8 @@ namespace {
 constexpr std::size_t kMaxFile = std::size_t{64} << 20;
 constexpr double kNoReaderPoll = 0.05;
 constexpr std::size_t kMaxWalk = 100000;
+static_assert(kMaxFile > 0);
+static_assert(kMaxWalk > 0);
 
 bool wait_ready(lua_State* L, int fd, short events, double until) {
     for (;;) {
@@ -132,8 +134,10 @@ mode_t new_file_mode() {
     return 0666 & ~mask;
 }
 
-bool replace_file(const std::filesystem::path& target, mode_t mode, std::string_view data, bool& unable) {
-    std::string temp = (target.parent_path() / std::format(".{}.hx-XXXXXX", target.filename().string())).string();
+bool replace_file(const std::filesystem::path& target, mode_t mode, std::string_view data,
+                  bool& unable) {
+    std::string temp =
+        (target.parent_path() / std::format(".{}.hx-XXXXXX", target.filename().string())).string();
     const UniqueFd file(mkostemp(temp.data(), O_CLOEXEC));
     unable = !file.valid() || fchmod(file.get(), mode) != 0;
     if (unable || !write_all(file.get(), data) || rename(temp.c_str(), target.c_str()) != 0) {
@@ -254,17 +258,20 @@ int read_file_lua(lua_State* L, double deadline) {
                 luaL_error(L, "host.read: max_bytes requires beneath");
             }
             const double bytes = luaL_checknumber(L, -1);
-            if (!(bytes >= 0 && bytes <= static_cast<double>(kMaxFile) && bytes == std::floor(bytes))) {
+            if (!(bytes >= 0 && bytes <= static_cast<double>(kMaxFile) &&
+                  bytes == std::floor(bytes))) {
                 luaL_error(L, "host.read: max_bytes must be a byte limit from 0 to 64 MiB");
             }
             limit = static_cast<std::size_t>(bytes);
         }
         lua_pop(L, 1);
     }
-    const open_how how{
-        .flags = static_cast<std::uint64_t>(flags), .mode = 0, .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
-    const UniqueFd file(beneath ? static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)))
-                                : ::open(path, flags));
+    const open_how how{.flags = static_cast<std::uint64_t>(flags),
+                       .mode = 0,
+                       .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+    const UniqueFd file(
+        beneath ? static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)))
+                : ::open(path, flags));
     if (!file.valid()) {
         return fail_file(L, path, Access::Read);
     }
@@ -326,7 +333,8 @@ int write_file_lua(lua_State* L, double deadline) {
     if ((exists && S_ISREG(st.st_mode) && st.st_nlink == 1 && access(path, W_OK) == 0) || missing) {
         const std::filesystem::path target = exists ? std::filesystem::canonical(path, ec) : path;
         bool unable = false;
-        if (!ec && replace_file(target, exists ? st.st_mode & 07777 : new_file_mode(), data, unable)) {
+        if (!ec &&
+            replace_file(target, exists ? st.st_mode & 07777 : new_file_mode(), data, unable)) {
             lua_pushboolean(L, 1);
             return 1;
         }
@@ -358,7 +366,8 @@ int l_list(lua_State* L) {
     const char* path = check_cstring(L, 1);
     std::error_code ec;
     std::vector<std::string> names;
-    for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+    for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end;
+         it.increment(ec)) {
         std::string name = it->path().filename().string();
         std::error_code type_ec;
         if (it->is_directory(type_ec)) {
@@ -384,10 +393,13 @@ int l_stat(lua_State* L) {
     lua_createtable(L, 0, 6);
     set_text(L, "type", kind_of(st.st_mode));
     set_number(L, "size", static_cast<double>(st.st_size));
-    set_number(L, "mtime", static_cast<double>(st.st_mtim.tv_sec) + (static_cast<double>(st.st_mtim.tv_nsec) * 1e-9));
-    set_text(L, "revision",
-             std::format("{}:{}:{}:{}:{}:{}:{}", st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
-                         st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec));
+    set_number(
+        L, "mtime",
+        static_cast<double>(st.st_mtim.tv_sec) + (static_cast<double>(st.st_mtim.tv_nsec) * 1e-9));
+    set_text(
+        L, "revision",
+        std::format("{}:{}:{}:{}:{}:{}:{}", st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
+                    st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec));
     set_text(L, "mode", std::format("{:o}", st.st_mode & 07777));
     if (S_ISLNK(st.st_mode)) {
         std::error_code ec;
@@ -399,48 +411,86 @@ int l_stat(lua_State* L) {
     return 1;
 }
 
-int l_walk(lua_State* L) {
-    const char* root = check_cstring(L, 1);
-    const double depth = option(L, 2, "depth", kLongest);
-    if (!std::isfinite(depth) || depth < 1 || std::floor(depth) != depth) {
+namespace {
+
+struct WalkOptions {
+    const char* root = nullptr;
+    double depth = kLongest;
+    std::string glob;
+    bool by_name = true;
+};
+
+struct WalkFrame {
+    UniqueDir dir;
+    int fd = -1;
+    std::size_t rel_len = 0;
+};
+
+WalkOptions parse_walk_options(lua_State* L) {
+    HX_ASSERT(L != nullptr);
+    WalkOptions options;
+    options.root = check_cstring(L, 1);
+    options.depth = option(L, 2, "depth", kLongest);
+    if (!std::isfinite(options.depth) || options.depth < 1 ||
+        std::floor(options.depth) != options.depth) {
         luaL_error(L, "host.walk: depth is a whole number, 1 or more");
     }
-    std::string glob;
     if (lua_istable(L, 2)) {
         lua_getfield(L, 2, "glob");
         if (!lua_isnil(L, -1)) {
-            glob = check_cstring(L, -1);
+            options.glob = check_cstring(L, -1);
         }
         lua_pop(L, 1);
     }
-    const bool by_name = !glob.contains('/');
-    PathGlob pattern(glob);
+    options.by_name = !options.glob.contains('/');
+    HX_ASSERT(options.root != nullptr);
+    return options;
+}
 
-    const int root_raw = ::open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (root_raw < 0) {
-        const int error = errno;
-        if (error == EACCES || error == EPERM) {
-            if (Host::file_denied(L, root, Access::Read, error)) {
-                return fail(L, std::format("{}: {}", root, error_text(error)));
-            }
-            lua_createtable(L, 0, 0);
-            return 1;
+bool walk_entry_is_dir(const WalkFrame& frame, const dirent* entry) {
+    HX_ASSERT(frame.fd >= 0);
+    HX_ASSERT(entry != nullptr);
+    if (entry->d_type == DT_DIR) {
+        return true;
+    }
+    if (entry->d_type == DT_UNKNOWN) {
+        struct stat st{};
+        return fstatat(frame.fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+               S_ISDIR(st.st_mode);
+    }
+    return false;
+}
+
+int walk_descend(lua_State* L, const char* root, const char* name, std::vector<WalkFrame>& stack,
+                 std::vector<std::string>& ancestors, std::string& rel) {
+    HX_ASSERT(!stack.empty());
+    const int sub_fd =
+        openat(stack.back().fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sub_fd < 0) {
+        if (errno == EACCES || errno == EPERM || errno == ENOENT || errno == ENOTDIR ||
+            errno == ELOOP) {
+            return 0;
         }
-        return fail(L, std::format("{}: {}", root, error_text(error)));
+        return fail(L, std::format("{}: {}", root, error_text()));
     }
-    UniqueDir root_dir(fdopendir(root_raw));
-    if (!root_dir) {
+    UniqueDir sub_dir(fdopendir(sub_fd));
+    if (!sub_dir) {
         const int error = errno;
-        ::close(root_raw);
+        ::close(sub_fd);
         return fail(L, std::format("{}: {}", root, error_text(error)));
     }
+    const std::size_t prev_len = rel.size();
+    rel.append(name);
+    rel.push_back('/');
+    ancestors.emplace_back(name);
+    stack.push_back({.dir = std::move(sub_dir), .fd = sub_fd, .rel_len = prev_len});
+    HX_ASSERT(ancestors.size() + 1 == stack.size());
+    return 0;
+}
 
-    struct WalkFrame {
-        UniqueDir dir;
-        int fd;
-        std::size_t rel_len;
-    };
-
+int walk_collect_entries(lua_State* L, const WalkOptions& options, UniqueDir root_dir,
+                         int root_raw) {
+    PathGlob pattern(options.glob);
     std::vector<WalkFrame> stack;
     stack.reserve(16);
     stack.push_back({.dir = std::move(root_dir), .fd = root_raw, .rel_len = 0});
@@ -451,13 +501,13 @@ int l_walk(lua_State* L) {
     std::vector<std::string> paths;
 
     while (!stack.empty()) {
-        WalkFrame& frame = stack.back();
+        const WalkFrame& frame = stack.back();
         errno = 0;
         const dirent* entry = readdir(frame.dir.get());
         if (entry == nullptr) {
             const int error = errno;
             if (error != 0) {
-                return fail(L, std::format("{}: {}", root, error_text(error)));
+                return fail(L, std::format("{}: {}", options.root, error_text(error)));
             }
             rel.resize(frame.rel_len);
             if (!ancestors.empty()) {
@@ -472,22 +522,17 @@ int l_walk(lua_State* L) {
         }
         Host::check_deadline(L);
 
-        bool dir = false;
-        if (entry->d_type == DT_DIR) {
-            dir = true;
-        } else if (entry->d_type == DT_UNKNOWN) {
-            struct stat st{};
-            dir = fstatat(frame.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
-        }
+        const bool dir = walk_entry_is_dir(frame, entry);
         if (dir && std::strcmp(name, ".git") == 0) {
             continue;
         }
-
         const bool matched =
-            by_name ? (glob.empty() || fnmatch(glob.c_str(), name, 0) == 0) : pattern.matches(ancestors, name);
+            options.by_name ? (options.glob.empty() || fnmatch(options.glob.c_str(), name, 0) == 0)
+                            : pattern.matches(ancestors, name);
         if (matched) {
             if (paths.size() == kMaxWalk) {
-                return fail(L, std::format("{}: more than {} entries; narrow it with depth or glob", root, kMaxWalk));
+                return fail(L, std::format("{}: more than {} entries; narrow it with depth or glob",
+                                           options.root, kMaxWalk));
             }
             const std::size_t name_len = std::strlen(name);
             std::string relative;
@@ -499,31 +544,41 @@ int l_walk(lua_State* L) {
             }
             paths.push_back(std::move(relative));
         }
-
-        if (dir && static_cast<double>(stack.size()) < depth) {
-            const int sub_fd = openat(frame.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (sub_fd < 0) {
-                if (errno == EACCES || errno == EPERM || errno == ENOENT || errno == ENOTDIR || errno == ELOOP) {
-                    continue;
-                }
-                return fail(L, std::format("{}: {}", root, error_text()));
+        if (dir && static_cast<double>(stack.size()) < options.depth) {
+            if (const int failed = walk_descend(L, options.root, name, stack, ancestors, rel);
+                failed != 0) {
+                return failed;
             }
-            UniqueDir sub_dir(fdopendir(sub_fd));
-            if (!sub_dir) {
-                const int error = errno;
-                ::close(sub_fd);
-                return fail(L, std::format("{}: {}", root, error_text(error)));
-            }
-            const std::size_t prev_len = rel.size();
-            rel.append(name);
-            rel.push_back('/');
-            ancestors.emplace_back(name);
-            stack.push_back({.dir = std::move(sub_dir), .fd = sub_fd, .rel_len = prev_len});
         }
     }
     std::sort(paths.begin(), paths.end());
     push_strings(L, paths);
     return 1;
+}
+
+}
+
+int l_walk(lua_State* L) {
+    const WalkOptions options = parse_walk_options(L);
+    const int root_raw = ::open(options.root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root_raw < 0) {
+        const int error = errno;
+        if (error == EACCES || error == EPERM) {
+            if (Host::file_denied(L, options.root, Access::Read, error)) {
+                return fail(L, std::format("{}: {}", options.root, error_text(error)));
+            }
+            lua_createtable(L, 0, 0);
+            return 1;
+        }
+        return fail(L, std::format("{}: {}", options.root, error_text(error)));
+    }
+    UniqueDir root_dir(fdopendir(root_raw));
+    if (!root_dir) {
+        const int error = errno;
+        ::close(root_raw);
+        return fail(L, std::format("{}: {}", options.root, error_text(error)));
+    }
+    return walk_collect_entries(L, options, std::move(root_dir), root_raw);
 }
 
 }

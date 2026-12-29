@@ -45,13 +45,16 @@ using hx::UsageError;
 
 void remove_tree(const fs::path& root) noexcept {
     std::error_code ec;
-    fs::permissions(root, fs::perms::owner_all, fs::perm_options::add | fs::perm_options::nofollow, ec);
-    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+    fs::permissions(root, fs::perms::owner_all, fs::perm_options::add | fs::perm_options::nofollow,
+                    ec);
+    for (fs::recursive_directory_iterator
+             it(root, fs::directory_options::skip_permission_denied, ec),
+         end;
          !ec && it != end; it.increment(ec)) {
         std::error_code perm_ec;
         if (!it->is_symlink(perm_ec) && it->is_directory(perm_ec)) {
-            fs::permissions(it->path(), fs::perms::owner_all, fs::perm_options::add | fs::perm_options::nofollow,
-                            perm_ec);
+            fs::permissions(it->path(), fs::perms::owner_all,
+                            fs::perm_options::add | fs::perm_options::nofollow, perm_ec);
         }
     }
     fs::remove_all(root, ec);
@@ -63,7 +66,8 @@ void sweep_unheld(const fs::path& base) noexcept {
     for (fs::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code age_ec;
         const auto changed = fs::last_write_time(it->path(), age_ec);
-        const hx::UniqueFd held(open(it->path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        const hx::UniqueFd held(
+            open(it->path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (!age_ec && changed < fs::file_time_type::clock::now() - kSettled && held.valid() &&
             flock(held.get(), LOCK_EX | LOCK_NB) == 0) {
             remove_tree(it->path());
@@ -76,7 +80,8 @@ fs::path make_dir(const fs::path& base, std::string_view prefix) {
     fs::create_directories(base, ec);
     std::string pattern = (base / std::format("{}-XXXXXX", prefix)).string();
     if (mkdtemp(pattern.data()) == nullptr) {
-        throw UsageError(std::format("cannot create a directory in {}: {}", base.string(), hx::error_text()));
+        throw UsageError(
+            std::format("cannot create a directory in {}: {}", base.string(), hx::error_text()));
     }
     fs::path resolved = fs::canonical(pattern, ec);
     if (ec) {
@@ -130,7 +135,8 @@ class SessionDirs {
                     copies_.clear();
                     if (!quiet) {
                         std::println(stderr,
-                                     "hx: note: agents' copies of the project go in the temporary directory, since {}",
+                                     "hx: note: agents' copies of the project go in the temporary "
+                                     "directory, since {}",
                                      error.what());
                     }
                 }
@@ -237,7 +243,8 @@ void close_inherited_fds() {
         }
     }
     if (hx::cloexec_above_stderr() != 0) {
-        throw std::runtime_error(std::format("cannot mark inherited descriptors close-on-exec: {}", hx::error_text()));
+        throw std::runtime_error(
+            std::format("cannot mark inherited descriptors close-on-exec: {}", hx::error_text()));
     }
 }
 
@@ -259,8 +266,8 @@ void sweep_worker_copies(const fs::path& dir) noexcept {
     bool kept = false;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code entry_ec;
-        const bool is_patch =
-            !it->is_symlink(entry_ec) && it->is_regular_file(entry_ec) && it->path().extension() == ".patch";
+        const bool is_patch = !it->is_symlink(entry_ec) && it->is_regular_file(entry_ec) &&
+                              it->path().extension() == ".patch";
         if (is_patch) {
             kept = true;
             continue;
@@ -272,13 +279,14 @@ void sweep_worker_copies(const fs::path& dir) noexcept {
     }
 }
 
-int run_worker(const hx::Options& options, const fs::path& project, const SessionDirs* shared = nullptr,
-               const fs::path& worker_copies = {}, hx::UniqueFd permission_channel = {},
-               std::string permission_resume = {}) {
+int run_worker(const hx::Options& options, const fs::path& project,
+               const SessionDirs* shared = nullptr, const fs::path& worker_copies = {},
+               hx::UniqueFd permission_channel = {}, std::string permission_resume = {}) {
     hx::HostConfig config = hx::build_host_config(options);
     const std::optional<std::string> script = hx::read_script(options);
 
-    const hx::WallPolicy policy(project, options.read_paths, options.write_paths, options.unix_sockets);
+    const hx::WallPolicy policy(project, options.read_paths, options.write_paths,
+                                options.unix_sockets);
     std::optional<SessionDirs> owned;
     if (shared == nullptr) {
         shared = &owned.emplace(project, options.quiet);
@@ -305,12 +313,15 @@ int run_worker(const hx::Options& options, const fs::path& project, const Sessio
         if (!options.sandbox) {
             throw UsageError("chatsub requires the sandbox");
         }
-        config.chat = hx::chatsub::start(config.model, policy.agent_rules(dirs.tmp(), copies, copies_read));
+        config.chat =
+            hx::chatsub::start(config.model, policy.agent_rules(dirs.tmp(), copies, copies_read));
     }
-    const hx::Sandbox sandbox = options.sandbox ? policy.confine(dirs.tmp(), copies, copies_read) : hx::Sandbox::none();
+    const hx::Sandbox sandbox =
+        options.sandbox ? policy.confine(dirs.tmp(), copies, copies_read) : hx::Sandbox::none();
     if (sandbox.confined() && !sandbox.blocks_unix_sockets()) {
         std::println(stderr,
-                     "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from connecting to unix sockets "
+                     "hx: note: this kernel's Landlock (ABI {}) cannot stop commands from "
+                     "connecting to unix sockets "
                      "such as the D-Bus session bus or ssh-agent; ABI {} can. See docs/wall.md.",
                      sandbox.abi(), hx::Sandbox::kUnixSocketAbi);
     }
@@ -320,7 +331,8 @@ int run_worker(const hx::Options& options, const fs::path& project, const Sessio
     config.project = project;
     config.copies = copies;
     if (script) {
-        return hx::run_module(std::move(config), sandbox, *script, std::format("={}", options.script));
+        return hx::run_module(std::move(config), sandbox, *script,
+                              std::format("={}", options.script));
     }
     return hx::run_loop(std::move(config), sandbox, options.built_in_loop);
 }
@@ -405,10 +417,13 @@ struct PermissionRequest {
 
 enum class SupervisorPhase : std::uint8_t { Idle, Approved, Restarting };
 
-std::optional<PermissionRequest> permission_request(std::string_view message, const hx::Options& options,
-                                                    const fs::path& project, const fs::path& copies_root) {
+std::optional<PermissionRequest> permission_request(std::string_view message,
+                                                    const hx::Options& options,
+                                                    const fs::path& project,
+                                                    const fs::path& copies_root) {
     const std::size_t split = message.find('\0');
-    if (split == std::string_view::npos || split < 2 || (message.front() != 'r' && message.front() != 'w')) {
+    if (split == std::string_view::npos || split < 2 ||
+        (message.front() != 'r' && message.front() != 'w')) {
         return std::nullopt;
     }
     PermissionRequest request{
@@ -421,7 +436,9 @@ std::optional<PermissionRequest> permission_request(std::string_view message, co
     constexpr std::string_view kLog = ".hx/log/";
     const std::string_view log(request.log);
     if (ec || path != request.path || !log.starts_with(kLog) || !log.ends_with(".json") ||
-        log.substr(kLog.size()).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") !=
+        log.substr(kLog.size())
+                .find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") !=
             std::string_view::npos) {
         return std::nullopt;
     }
@@ -440,7 +457,8 @@ std::optional<PermissionRequest> permission_request(std::string_view message, co
 }
 
 bool confirm_permission(const PermissionRequest& request) {
-    std::print(stderr, "hx: grant {} {:?} and resume? [y/N] ", request.write ? "--rw" : "--ro", request.path);
+    std::print(stderr, "hx: grant {} {:?} and resume? [y/N] ", request.write ? "--rw" : "--ro",
+               request.path);
     static_cast<void>(std::fflush(stderr));
     char first = 0;
     if (read(STDIN_FILENO, &first, 1) != 1 || first == '\n') {
@@ -456,13 +474,52 @@ bool confirm_permission(const PermissionRequest& request) {
     return false;
 }
 
+std::pair<SupervisorPhase, std::optional<PermissionRequest>> handle_permission_channel(
+    int parent_fd, const SignalRelay& relay, const hx::Options& options, const fs::path& project,
+    const fs::path& copies) {
+    HX_ASSERT(parent_fd >= 0);
+    SupervisorPhase phase = SupervisorPhase::Idle;
+    std::optional<PermissionRequest> approved;
+    std::array<char, 8192> buffer{};
+    for (;;) {
+        const ssize_t got = recv(parent_fd, buffer.data(), buffer.size(), MSG_TRUNC);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            break;
+        }
+        if (std::cmp_less_equal(got, buffer.size())) {
+            const std::string_view message(buffer.data(), static_cast<std::size_t>(got));
+            if (message == "+" && phase == SupervisorPhase::Approved) {
+                relay.block();
+                phase = SupervisorPhase::Restarting;
+                break;
+            }
+            approved = permission_request(message, options, project, copies);
+            if (approved && !confirm_permission(*approved)) {
+                approved.reset();
+            }
+            phase = approved ? SupervisorPhase::Approved : SupervisorPhase::Idle;
+        } else {
+            approved.reset();
+            phase = SupervisorPhase::Idle;
+        }
+        const char reply = phase == SupervisorPhase::Approved ? 'y' : 'n';
+        if (send(parent_fd, &reply, 1, MSG_NOSIGNAL) != 1) {
+            break;
+        }
+    }
+    return {phase, std::move(approved)};
+}
+
 int supervise_permissions(hx::Options options, const fs::path& project) {
     const SessionDirs dirs(project, options.quiet);
     const SignalRelay relay;
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     const pid_t supervisor = getpid();
     std::string resume;
-    while (true) {
+    for (;;) {
         const fs::path worker_copies = make_dir(dirs.copies(), "worker");
         std::array<int, 2> ends{};
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends.data()) != 0) {
@@ -470,6 +527,8 @@ int supervise_permissions(hx::Options options, const fs::path& project) {
         }
         hx::UniqueFd parent(ends[0]);
         hx::UniqueFd child(ends[1]);
+        HX_ASSERT(parent.valid());
+        HX_ASSERT(child.valid());
         const pid_t pid = fork();
         if (pid < 0) {
             throw std::runtime_error(std::format("fork: {}", hx::error_text()));
@@ -482,7 +541,8 @@ int supervise_permissions(hx::Options options, const fs::path& project) {
             }
             int status = kExitFailure;
             try {
-                status = run_worker(options, project, &dirs, worker_copies, std::move(child), resume);
+                status =
+                    run_worker(options, project, &dirs, worker_copies, std::move(child), resume);
             } catch (const UsageError& error) {
                 status = report(error.what(), kExitUsage);
             } catch (const std::exception& error) {
@@ -493,38 +553,8 @@ int supervise_permissions(hx::Options options, const fs::path& project) {
         }
         relay.attach(pid);
         child.reset();
-        SupervisorPhase phase = SupervisorPhase::Idle;
-        std::optional<PermissionRequest> approved;
-        std::array<char, 8192> buffer{};
-        while (true) {
-            const ssize_t got = recv(parent.get(), buffer.data(), buffer.size(), MSG_TRUNC);
-            if (got < 0 && errno == EINTR) {
-                continue;
-            }
-            if (got <= 0) {
-                break;
-            }
-            if (std::cmp_less_equal(got, buffer.size())) {
-                const std::string_view message(buffer.data(), static_cast<std::size_t>(got));
-                if (message == "+" && phase == SupervisorPhase::Approved) {
-                    relay.block();
-                    phase = SupervisorPhase::Restarting;
-                    break;
-                }
-                approved = permission_request(message, options, project, dirs.copies());
-                if (approved && !confirm_permission(*approved)) {
-                    approved.reset();
-                }
-                phase = approved ? SupervisorPhase::Approved : SupervisorPhase::Idle;
-            } else {
-                approved.reset();
-                phase = SupervisorPhase::Idle;
-            }
-            const char reply = phase == SupervisorPhase::Approved ? 'y' : 'n';
-            if (send(parent.get(), &reply, 1, MSG_NOSIGNAL) != 1) {
-                break;
-            }
-        }
+        auto [phase, approved] =
+            handle_permission_channel(parent.get(), relay, options, project, dirs.copies());
         parent.reset();
         int status = 0;
         pid_t waited = 0;
@@ -540,7 +570,8 @@ int supervise_permissions(hx::Options options, const fs::path& project) {
         }
         sweep_worker_copies(worker_copies);
         resume = std::format("{} {:?}", approved->write ? "--rw" : "--ro", approved->path);
-        (approved->write ? options.write_paths : options.read_paths).push_back(std::move(approved->path));
+        (approved->write ? options.write_paths : options.read_paths)
+            .push_back(std::move(approved->path));
         options.resume = std::move(approved->log);
     }
 }
@@ -573,14 +604,16 @@ int run(const std::vector<std::string_view>& argv) {
             if (fs::path cwd = fs::canonical(fs::current_path(ec), ec); !ec) {
                 project = std::move(cwd);
             } else if (options.config.scope != hx::ConfigScope::Global) {
-                throw UsageError(std::format("cannot resolve the current directory: {}", ec.message()));
+                throw UsageError(
+                    std::format("cannot resolve the current directory: {}", ec.message()));
             }
         }
         return hx::run_config(options.config, project);
     }
     const fs::path project = project_path();
     hx::apply_config(options, hx::load_config(project, options.write_paths), project);
-    if (options.mode == hx::Mode::Agent && !options.no_input && options.sandbox && isatty(STDIN_FILENO) != 0) {
+    if (options.mode == hx::Mode::Agent && !options.no_input && options.sandbox &&
+        isatty(STDIN_FILENO) != 0) {
         return supervise_permissions(std::move(options), project);
     }
     return run_worker(options, project);

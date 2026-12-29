@@ -113,22 +113,24 @@ constexpr void for_each_field(Fn&& fn) {
     std::apply([&](const auto&... field) { (fn(field), ...); }, kConfigFields);
 }
 
-void read_field(std::optional<std::string>& dest, const yyjson_val* value, std::string_view key, const fs::path& path) {
+void read_field(std::optional<std::string>& dest, const yyjson_val* value, std::string_view key,
+                const fs::path& path) {
     if (!yyjson_is_str(value)) {
         throw UsageError(std::format("{}: {:?} must be a string", path.string(), key));
     }
     dest.emplace(yyjson_get_str(value), yyjson_get_len(value));
 }
 
-void read_field(std::optional<bool>& dest, const yyjson_val* value, std::string_view key, const fs::path& path) {
+void read_field(std::optional<bool>& dest, const yyjson_val* value, std::string_view key,
+                const fs::path& path) {
     if (!yyjson_is_bool(value)) {
         throw UsageError(std::format("{}: {:?} must be a boolean", path.string(), key));
     }
     dest = yyjson_get_bool(value);
 }
 
-void read_field(std::optional<std::vector<std::string>>& dest, const yyjson_val* value, std::string_view key,
-                const fs::path& path) {
+void read_field(std::optional<std::vector<std::string>>& dest, const yyjson_val* value,
+                std::string_view key, const fs::path& path) {
     if (!yyjson_is_arr(value)) {
         throw UsageError(std::format("{}: {:?} must be an array of strings", path.string(), key));
     }
@@ -146,7 +148,8 @@ void read_field(std::optional<std::vector<std::string>>& dest, const yyjson_val*
     dest = std::move(list);
 }
 
-void parse_layer_field(ConfigLayer& layer, std::string_view key, const yyjson_val* value, const fs::path& path) {
+void parse_layer_field(ConfigLayer& layer, std::string_view key, const yyjson_val* value,
+                       const fs::path& path) {
     bool matched = false;
     for_each_field([&](const auto& field) {
         if (key == field.name) {
@@ -169,7 +172,8 @@ ConfigLayer parse_layer(const yyjson_val* object, const fs::path& path, std::str
     const yyjson_val* key = nullptr;
     const yyjson_val* val = nullptr;
     yyjson_obj_foreach(object, idx, max, key, val) {
-        parse_layer_field(layer, std::string_view(yyjson_get_str(key), yyjson_get_len(key)), val, path);
+        parse_layer_field(layer, std::string_view(yyjson_get_str(key), yyjson_get_len(key)), val,
+                          path);
     }
     return layer;
 }
@@ -178,7 +182,8 @@ ConfigFile read_config_file(const fs::path& path, bool ignore_denied = false) {
     auto text = read_file(path);
     if (!text) {
         const auto ec = text.error();
-        if (ec == std::errc::no_such_file_or_directory || (ignore_denied && ec == std::errc::permission_denied)) {
+        if (ec == std::errc::no_such_file_or_directory ||
+            (ignore_denied && ec == std::errc::permission_denied)) {
             return {};
         }
         throw UsageError(std::format("cannot read {}: {}", path.string(), ec.message()));
@@ -186,8 +191,8 @@ ConfigFile read_config_file(const fs::path& path, bool ignore_denied = false) {
     yyjson_read_err err{};
     const Doc doc(yyjson_read_opts(text->data(), text->size(), 0, nullptr, &err));
     if (!doc) {
-        throw UsageError(
-            std::format("{}: invalid JSON: {}", path.string(), err.msg != nullptr ? err.msg : "parse error"));
+        throw UsageError(std::format("{}: invalid JSON: {}", path.string(),
+                                     err.msg != nullptr ? err.msg : "parse error"));
     }
     const yyjson_val* root = yyjson_doc_get_root(doc.get());
     if (!yyjson_is_obj(root)) {
@@ -202,7 +207,8 @@ ConfigFile read_config_file(const fs::path& path, bool ignore_denied = false) {
         const std::string_view name(yyjson_get_str(key), yyjson_get_len(key));
         if (name == "projects") {
             if (!yyjson_is_obj(val)) {
-                throw UsageError(std::format("{}: \"projects\" must be a JSON object", path.string()));
+                throw UsageError(
+                    std::format("{}: \"projects\" must be a JSON object", path.string()));
             }
             std::size_t p_idx = 0;
             std::size_t p_max = 0;
@@ -226,7 +232,8 @@ void write_field(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* key,
     }
 }
 
-void write_field(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* key, const std::optional<bool>& value) {
+void write_field(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* key,
+                 const std::optional<bool>& value) {
     if (value) {
         yyjson_mut_obj_add_bool(doc, object, key, *value);
     }
@@ -245,7 +252,8 @@ void write_field(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* key,
 }
 
 void populate_layer(yyjson_mut_doc* doc, yyjson_mut_val* object, const ConfigLayer& layer) {
-    for_each_field([&](const auto& field) { write_field(doc, object, field.name, layer.*field.member); });
+    for_each_field(
+        [&](const auto& field) { write_field(doc, object, field.name, layer.*field.member); });
 }
 
 void write_config_file(const fs::path& path, const ConfigFile& file) {
@@ -261,7 +269,8 @@ void write_config_file(const fs::path& path, const ConfigFile& file) {
             }
             yyjson_mut_val* entry = yyjson_mut_obj(doc.get());
             populate_layer(doc.get(), entry, layer);
-            yyjson_mut_val* key_node = yyjson_mut_strncpy(doc.get(), project_key.data(), project_key.size());
+            yyjson_mut_val* key_node =
+                yyjson_mut_strncpy(doc.get(), project_key.data(), project_key.size());
             yyjson_mut_obj_add(projects, key_node, entry);
         }
         if (yyjson_mut_obj_size(projects) > 0) {
@@ -271,10 +280,11 @@ void write_config_file(const fs::path& path, const ConfigFile& file) {
 
     std::size_t length = 0;
     yyjson_write_err err{};
-    const JsonBuf raw(yyjson_mut_write_opts(doc.get(), YYJSON_WRITE_PRETTY_TWO_SPACES, nullptr, &length, &err));
+    const JsonBuf raw(
+        yyjson_mut_write_opts(doc.get(), YYJSON_WRITE_PRETTY_TWO_SPACES, nullptr, &length, &err));
     if (!raw) {
-        throw UsageError(
-            std::format("cannot serialize {}: {}", path.string(), err.msg != nullptr ? err.msg : "write error"));
+        throw UsageError(std::format("cannot serialize {}: {}", path.string(),
+                                     err.msg != nullptr ? err.msg : "write error"));
     }
     std::string data(raw.get(), length);
     data.push_back('\n');
@@ -282,7 +292,8 @@ void write_config_file(const fs::path& path, const ConfigFile& file) {
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     if (ec) {
-        throw UsageError(std::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
+        throw UsageError(
+            std::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
     }
 
     const fs::path tmp = path.parent_path() / std::format(".config.{}.tmp", getpid());
@@ -356,7 +367,8 @@ void print_layer(const ConfigLayer& layer) {
 }
 
 bool is_empty(const ConfigLayer& layer) noexcept {
-    return std::apply([&](const auto&... field) { return (!(layer.*field.member) && ...); }, kConfigFields);
+    return std::apply([&](const auto&... field) { return (!(layer.*field.member) && ...); },
+                      kConfigFields);
 }
 
 std::string_view config_usage() noexcept {
@@ -378,7 +390,8 @@ ConfigStore load_config(const fs::path& project, const std::vector<std::string>&
     }
     const std::vector<fs::path> writable = writable_roots(project, cli_write_paths);
     const std::optional<fs::path> trusted = resolve_trusted(*store.path, writable);
-    if (!trusted || std::ranges::any_of(writable, [&](const fs::path& root) { return beneath(*trusted, root); })) {
+    if (!trusted || std::ranges::any_of(
+                        writable, [&](const fs::path& root) { return beneath(*trusted, root); })) {
         store.path.reset();
         return store;
     }
@@ -434,11 +447,14 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
     if (mutating && !path) {
         throw UsageError("cannot find config directory: set HOME or XDG_CONFIG_HOME");
     }
-    if (mutating && project && (action.scope == ConfigScope::Local || (*project != "/" && !holds_home(*project)))) {
+    if (mutating && project &&
+        (action.scope == ConfigScope::Local || (*project != "/" && !holds_home(*project)))) {
         const std::vector<fs::path> writable{*project};
         const std::optional<fs::path> trusted = resolve_trusted(*path, writable);
         if (!trusted || beneath(*trusted, *project)) {
-            throw UsageError("refusing to write config inside the project directory: the model could rewrite it");
+            throw UsageError(
+                "refusing to write config inside the project directory: the model could rewrite "
+                "it");
         }
     }
 

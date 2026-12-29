@@ -3,9 +3,9 @@
 
 local M = {}
 
-local val_type, to_number, to_string = type, tonumber, tostring
-local tbl_create, tbl_sort, tbl_concat, tbl_insert = table.create, table.sort, table.concat, table.insert
-local str_find, math_huge, json_null = string.find, math.huge, json.null
+local val_type, to_string = type, tostring
+local tbl_create, tbl_sort = table.create, table.sort
+local json_null = json.null
 
 local check = ext("_check")
 
@@ -93,21 +93,14 @@ local summary_mt = {
 	end,
 }
 
-function M.summary(rows: { any }, n: number?): any
-	check("data.summary", rows, 1, "rows", "table")
-	check("data.summary", n, 2, "n", "number", true)
-	if n ~= nil and (n < 0 or n % 1 ~= 0) then
-		error(("data.summary: argument 2 (n) must be a non-negative integer, not %s"):format(tostring(n)), 0)
-	end
-	local sample_count = math.min(if n == nil then 3 else n, #rows)
-	local sample: { any } = {}
-	for i = 1, sample_count do
-		sample[i] = rows[i]
-	end
+type ColumnStat = { non_empty: number, types: { [string]: boolean } }
 
-	local col_map: { [string]: { non_empty: number, types: { [string]: boolean } } } = {}
+local function summary_collect_columns(
+	rows: { any }
+): ({ [string]: ColumnStat }, { string }, { [number]: ColumnStat }, number)
+	local col_map: { [string]: ColumnStat } = {}
 	local col_names: { string } = {}
-	local pos_map: { [number]: { non_empty: number, types: { [string]: boolean } } } = {}
+	local pos_map: { [number]: ColumnStat } = {}
 	local max_pos = 0
 	for i = 1, #rows do
 		local row = rows[i]
@@ -146,9 +139,24 @@ function M.summary(rows: { any }, n: number?): any
 		end
 	end
 	table.sort(col_names)
+	return col_map, col_names, pos_map, max_pos
+end
 
+function M.summary(rows: { any }, n: number?): any
+	check("data.summary", rows, 1, "rows", "table")
+	check("data.summary", n, 2, "n", "number", true)
+	if n ~= nil and (n < 0 or n % 1 ~= 0) then
+		error(("data.summary: argument 2 (n) must be a non-negative integer, not %s"):format(tostring(n)), 0)
+	end
+	local sample_count = math.min(if n == nil then 3 else n, #rows)
+	local sample: { any } = {}
+	for i = 1, sample_count do
+		sample[i] = rows[i]
+	end
+
+	local col_map, col_names, pos_map, max_pos = summary_collect_columns(rows)
 	local columns: { { name: string | number, non_empty: number, types: { string } } } = {}
-	local function append_column(name: string | number, info: { non_empty: number, types: { [string]: boolean } })
+	local function append_column(name: string | number, info: ColumnStat)
 		local kinds: { string } = {}
 		for t in info.types do
 			table.insert(kinds, t)
@@ -318,14 +326,12 @@ local function less_than(a: any, b: any): boolean
 	return ta < tb
 end
 
-function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
-	check("data.sort_by", rows, 1, "rows", "table")
-	check("data.sort_by", desc, 3, "desc", "boolean", true)
+type SortEntry = { row: any, key: any, index: number }
+
+local function decorate_sort_rows(rows: { any }, key: any?): { SortEntry }
 	local extract = make_extractor("sort_by", key, true)
-	local reverse = desc == true
 	local row_count = #rows
-	type Entry = { row: any, key: any, index: number }
-	local decorated: { Entry } = tbl_create(row_count)
+	local decorated: { SortEntry } = tbl_create(row_count) :: { SortEntry }
 	local key_type = val_type(key)
 	if key_type == "string" or key_type == "number" or key_type == "boolean" then
 		for i = 1, row_count do
@@ -352,8 +358,17 @@ function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
 			decorated[i] = { row = row, key = k, index = i }
 		end
 	end
+	return decorated
+end
+
+function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
+	check("data.sort_by", rows, 1, "rows", "table")
+	check("data.sort_by", desc, 3, "desc", "boolean", true)
+	local reverse = desc == true
+	local row_count = #rows
+	local decorated = decorate_sort_rows(rows, key)
 	if reverse then
-		tbl_sort(decorated, function(a: Entry, b: Entry)
+		tbl_sort(decorated, function(a: SortEntry, b: SortEntry)
 			local ak, bk = a.key, b.key
 			if ak == bk then
 				return a.index < b.index
@@ -371,7 +386,7 @@ function M.sort_by(rows: { any }, key: any?, desc: boolean?): { any }
 			return less_than(bk, ak)
 		end)
 	else
-		tbl_sort(decorated, function(a: Entry, b: Entry)
+		tbl_sort(decorated, function(a: SortEntry, b: SortEntry)
 			local ak, bk = a.key, b.key
 			if ak == bk then
 				return a.index < b.index

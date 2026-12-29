@@ -31,16 +31,20 @@ std::string google_model(const Options& options, const char* fallback) {
 std::string vertex_url(const std::string& project) {
     const auto location = env_or("HX_VERTEX_LOCATION", "global");
     const auto valid = [](const std::string& value) {
-        return !value.empty() &&
-               std::ranges::all_of(value, [](unsigned char c) { return std::isalnum(c) != 0 || c == '-'; });
+        return !value.empty() && std::ranges::all_of(value, [](unsigned char c) {
+            return std::isalnum(c) != 0 || c == '-';
+        });
     };
     if (!valid(project) || !valid(location)) {
         throw UsageError(
-            "Vertex AI requires HX_VERTEX_PROJECT and HX_VERTEX_LOCATION with letters, digits and hyphens");
+            "Vertex AI requires HX_VERTEX_PROJECT and HX_VERTEX_LOCATION with letters, digits and "
+            "hyphens");
     }
     const auto prefix = location == "global" ? std::string() : location + "-";
-    const auto base = env_or("HX_VERTEX_BASE_URL", "https://" + prefix + "aiplatform.googleapis.com");
-    return std::format("{}/v1/projects/{}/locations/{}/publishers/google/models/", base, project, location);
+    const auto base =
+        env_or("HX_VERTEX_BASE_URL", "https://" + prefix + "aiplatform.googleapis.com");
+    return std::format("{}/v1/projects/{}/locations/{}/publishers/google/models/", base, project,
+                       location);
 }
 
 }
@@ -63,7 +67,8 @@ Provider resolve_provider(const Options& options) {
     } else if (provider.name == "gemini") {
         provider.model = google_model(options, "gemini-4-helium");
         provider.key_optional = true;
-        session.url = env_or("HX_API_URL", "https://generativelanguage.googleapis.com/v1/interactions");
+        session.url =
+            env_or("HX_API_URL", "https://generativelanguage.googleapis.com/v1/interactions");
         session.auth = Auth::GoogleKey;
         session.key_env = kGeminiKey;
     } else if (provider.name == "vertex") {
@@ -75,8 +80,9 @@ Provider resolve_provider(const Options& options) {
     } else {
         const auto endpoint = std::ranges::find(options.endpoints, provider.name, &Endpoint::name);
         if (endpoint == options.endpoints.end()) {
-            throw UsageError(std::format("HX_PROVIDER={0}: configure --endpoint {0}=URL and .hx/ext/_provider_{0}.luau",
-                                         provider.name));
+            throw UsageError(std::format(
+                "HX_PROVIDER={0}: configure --endpoint {0}=URL and .hx/ext/_provider_{0}.luau",
+                provider.name));
         }
         if (!options.model || options.model->empty()) {
             throw UsageError(std::format("HX_PROVIDER={} requires --model NAME", provider.name));

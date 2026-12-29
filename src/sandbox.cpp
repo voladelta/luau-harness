@@ -84,14 +84,16 @@ struct [[gnu::packed]] PathBeneathAttr {
 };
 
 constexpr uint64_t kRead = kExecute | kReadFile | kReadDir | kResolveUnix;
-constexpr uint64_t kWrite = kRead | kWriteFile | kRemoveDir | kRemoveFile | kMakeDir | kMakeReg | kMakeSock |
-                            kMakeFifo | kMakeSym | kRefer | kTruncate;
+constexpr uint64_t kWrite = kRead | kWriteFile | kRemoveDir | kRemoveFile | kMakeDir | kMakeReg |
+                            kMakeSock | kMakeFifo | kMakeSym | kRefer | kTruncate;
 constexpr uint64_t kDevice = kReadFile | kReadDir | kWriteFile | kIoctlDev;
-constexpr uint64_t kFileRights = kExecute | kWriteFile | kReadFile | kTruncate | kIoctlDev | kResolveUnix;
+constexpr uint64_t kFileRights =
+    kExecute | kWriteFile | kReadFile | kTruncate | kIoctlDev | kResolveUnix;
 
 uint64_t handled_rights(int abi) {
-    uint64_t rights = kExecute | kReadFile | kReadDir | kWriteFile | kRemoveDir | kRemoveFile | kMakeChar | kMakeDir |
-                      kMakeReg | kMakeSock | kMakeFifo | kMakeBlock | kMakeSym;
+    uint64_t rights = kExecute | kReadFile | kReadDir | kWriteFile | kRemoveDir | kRemoveFile |
+                      kMakeChar | kMakeDir | kMakeReg | kMakeSock | kMakeFifo | kMakeBlock |
+                      kMakeSym;
     if (abi >= 2) {
         rights |= kRefer;
     }
@@ -123,7 +125,8 @@ uint64_t rights_of(Access access) {
     throw SandboxError(std::format("{}: {}", what, error_text()));
 }
 
-#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(__ILP32__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(__ILP32__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 
 #ifdef __x86_64__
 constexpr uint32_t kAuditArch = AUDIT_ARCH_X86_64;
@@ -148,9 +151,11 @@ bool install_seccomp(std::span<sock_filter> program, bool no_new_privs, bool tsy
     if (no_new_privs && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return false;
     }
-    const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()), .filter = program.data()};
+    const sock_fprog fprog{.len = static_cast<unsigned short>(program.size()),
+                           .filter = program.data()};
     if (tsync) {
-        return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &fprog) == 0;
+        return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &fprog) ==
+               0;
     }
     return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) == 0;
 }
@@ -239,7 +244,9 @@ bool block_network_impl() noexcept {
 std::pair<UniqueFd, int> make_ruleset(const std::vector<Rule>& rules) {
     const long version = syscall(kCreateRuleset, nullptr, 0, kCreateRulesetVersion);
     if (version < 1) {
-        throw SandboxError("this kernel has no Landlock (needs Linux 5.13 or later with the landlock LSM enabled)");
+        throw SandboxError(
+            "this kernel has no Landlock (needs Linux 5.13 or later with the landlock LSM "
+            "enabled)");
     }
     const int abi = static_cast<int>(version);
 
@@ -261,6 +268,7 @@ std::pair<UniqueFd, int> make_ruleset(const std::vector<Rule>& rules) {
     }
 
     for (const Rule& rule : rules) {
+        HX_ASSERT(!rule.path.empty());
         const UniqueFd target(open(rule.path.c_str(), O_PATH | O_CLOEXEC));
         if (!target.valid()) {
             if (!rule.required && (errno == ENOENT || errno == ENOTDIR || errno == EACCES)) {
@@ -289,10 +297,13 @@ std::pair<UniqueFd, int> make_ruleset(const std::vector<Rule>& rules) {
             fail(std::format("landlock_add_rule {}", rule.path));
         }
     }
+    HX_ASSERT(ruleset.valid());
+    HX_ASSERT(abi >= 1);
     return {std::move(ruleset), abi};
 }
 
 bool restrict_self(int ruleset) noexcept {
+    HX_ASSERT(ruleset >= 0);
     return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && syscall(kRestrictSelf, ruleset, 0) == 0;
 }
 
@@ -300,6 +311,8 @@ bool restrict_self(int ruleset) noexcept {
 
 Sandbox Sandbox::confine(const std::vector<Rule>& rules, bool unix_sockets) {
     const auto [ruleset, abi] = make_ruleset(rules);
+    HX_ASSERT(ruleset.valid());
+    HX_ASSERT(abi >= 1);
     if (!restrict_self(ruleset.get())) {
         fail("landlock_restrict_self");
     }
@@ -308,10 +321,13 @@ Sandbox Sandbox::confine(const std::vector<Rule>& rules, bool unix_sockets) {
 }
 
 Wall Wall::prepare(const std::vector<Rule>& rules) {
-    return Wall(make_ruleset(rules).first);
+    UniqueFd ruleset = make_ruleset(rules).first;
+    HX_ASSERT(ruleset.valid());
+    return Wall(std::move(ruleset));
 }
 
 bool Wall::enter() const noexcept {
+    HX_ASSERT(ruleset_.valid());
     return restrict_self(ruleset_.get());
 }
 
@@ -384,7 +400,8 @@ LinkEntry probe_link(const fs::path& path) {
             return {};
         }
         std::error_code ec;
-        return fs::is_symlink(path, ec) ? LinkEntry{.kind = LinkKind::Error, .target = {}} : LinkEntry{};
+        return fs::is_symlink(path, ec) ? LinkEntry{.kind = LinkKind::Error, .target = {}}
+                                        : LinkEntry{};
     }
     if (static_cast<std::size_t>(n) < small.size()) {
         return {.kind = LinkKind::Symlink,
@@ -409,7 +426,8 @@ struct DirCloser {
 };
 
 std::optional<fs::path> resolve_trusted_from(fs::path resolved, const fs::path& tail,
-                                             const std::vector<fs::path>& writable, LinkCache* cache = nullptr) {
+                                             const std::vector<fs::path>& writable,
+                                             LinkCache* cache = nullptr) {
     constexpr int kMaxLinks = 40;
     std::deque<fs::path> pending(std::from_range, tail);
     int links = 0;
@@ -453,97 +471,126 @@ std::optional<fs::path> resolve_trusted_from(fs::path resolved, const fs::path& 
     return resolved;
 }
 
+struct PathRuleContext {
+    const std::vector<fs::path>* writable = nullptr;
+    std::vector<fs::path> readable;
+    fs::path home_dir;
+    bool has_home = false;
+    LinkCache link_cache;
+    std::set<fs::path> opened;
+    std::set<fs::path> checked_dirs;
+};
+
+[[nodiscard]] std::optional<fs::path> path_rule_trusted_dir(PathRuleContext& ctx,
+                                                            const fs::path& dir) {
+    HX_ASSERT(ctx.writable != nullptr);
+    std::optional<fs::path> whole = resolve_trusted_from("/", dir, *ctx.writable, &ctx.link_cache);
+    std::error_code ec;
+    const bool holds_home_dir = ctx.has_home && whole && beneath(ctx.home_dir, *whole);
+    if (!whole || !fs::is_directory(*whole, ec) || *whole == "/" || holds_home_dir) {
+        return std::nullopt;
+    }
+    return whole;
+}
+
+void path_rule_open_dir(PathRuleContext& ctx, const fs::path& dir) {
+    if (!ctx.checked_dirs.insert(dir).second) {
+        return;
+    }
+    if (const std::optional<fs::path> whole = path_rule_trusted_dir(ctx, dir);
+        whole && !within(*whole, ctx.readable)) {
+        ctx.opened.insert(*whole);
+    }
+}
+
+void scan_path_dir_symlinks(const fs::path& dir, PathRuleContext& ctx,
+                            std::set<fs::path>& checked_homes) {
+    HX_ASSERT(ctx.writable != nullptr);
+    const std::unique_ptr<DIR, DirCloser> handle(opendir(dir.c_str()));
+    if (!handle) {
+        return;
+    }
+    for (const dirent* item = readdir(handle.get()); item != nullptr;
+         item = readdir(handle.get())) {
+        const std::string_view name(item->d_name);
+        if (name == "." || name == "..") {
+            continue;
+        }
+        if (item->d_type != DT_LNK && item->d_type != DT_UNKNOWN) {
+            continue;
+        }
+        const fs::path entry_path = dir / name;
+        const auto [it, inserted] = ctx.link_cache.try_emplace(entry_path.native());
+        if (inserted) {
+            it->second = probe_link(entry_path);
+        }
+        if (it->second.kind != LinkKind::Symlink) {
+            continue;
+        }
+        const std::optional<fs::path> target =
+            resolve_trusted_from(dir, name, *ctx.writable, &ctx.link_cache);
+        if (!target) {
+            continue;
+        }
+        const fs::path home = target->parent_path();
+        if (checked_homes.contains(home)) {
+            continue;
+        }
+        std::error_code link_ec;
+        if (!fs::exists(*target, link_ec)) {
+            continue;
+        }
+        checked_homes.insert(home);
+        path_rule_open_dir(ctx, home);
+        if (home.filename() == "bin") {
+            for (const char* sibling : {"lib", "lib64", "libexec"}) {
+                path_rule_open_dir(ctx, home.parent_path() / sibling);
+            }
+        }
+    }
+}
+
 void add_path_rules(std::vector<Rule>& rules, const std::vector<fs::path>& writable) {
-    std::vector<fs::path> readable = writable;
-    readable.reserve(writable.size() + rules.size());
+    std::error_code home_ec;
+    const fs::path home_dir = fs::canonical(env_or("HOME", ""), home_ec);
+    PathRuleContext ctx{
+        .writable = &writable,
+        .readable = writable,
+        .home_dir = home_dir,
+        .has_home = !home_ec && !home_dir.empty(),
+        .link_cache = {},
+        .opened = {},
+        .checked_dirs = {},
+    };
+    ctx.readable.reserve(writable.size() + rules.size());
     for (const Rule& rule : rules) {
         std::error_code ec;
         if (fs::path whole = fs::canonical(rule.path, ec); !ec) {
-            readable.push_back(std::move(whole));
+            ctx.readable.push_back(std::move(whole));
         }
     }
-    std::error_code home_ec;
-    const fs::path home_dir = fs::canonical(env_or("HOME", ""), home_ec);
-    const bool has_home = !home_ec && !home_dir.empty();
-    const auto dir_holds_home = [&](const fs::path& dir) { return has_home && beneath(home_dir, dir); };
+    ctx.link_cache.reserve(512);
 
-    LinkCache link_cache;
-    link_cache.reserve(512);
-    std::set<fs::path> opened;
-    std::set<fs::path> checked_dirs;
-    const auto trusted_dir = [&](const fs::path& dir) -> std::optional<fs::path> {
-        std::optional<fs::path> whole = resolve_trusted_from("/", dir, writable, &link_cache);
-        std::error_code ec;
-        if (!whole || !fs::is_directory(*whole, ec) || *whole == "/" || dir_holds_home(*whole)) {
-            return std::nullopt;
-        }
-        return whole;
-    };
-    const auto open_dir = [&](const fs::path& dir) {
-        if (!checked_dirs.insert(dir).second) {
-            return;
-        }
-        if (const std::optional<fs::path> whole = trusted_dir(dir); whole && !within(*whole, readable)) {
-            opened.insert(*whole);
-        }
-    };
     std::set<fs::path> listed;
     std::set<std::string_view> seen_entries;
     const std::string path_env = env_or("PATH", "");
     for (const auto part : std::views::split(path_env, ':')) {
-        if (const std::string_view entry(part); entry.starts_with('/') && seen_entries.insert(entry).second) {
-            if (const std::optional<fs::path> whole = trusted_dir(entry); whole && !within(*whole, writable)) {
+        if (const std::string_view entry(part);
+            entry.starts_with('/') && seen_entries.insert(entry).second) {
+            if (const std::optional<fs::path> whole = path_rule_trusted_dir(ctx, entry);
+                whole && !within(*whole, writable)) {
                 listed.insert(*whole);
-                if (!within(*whole, readable)) {
-                    opened.insert(*whole);
+                if (!within(*whole, ctx.readable)) {
+                    ctx.opened.insert(*whole);
                 }
             }
         }
     }
     std::set<fs::path> checked_homes;
     for (const fs::path& dir : listed) {
-        const std::unique_ptr<DIR, DirCloser> handle(opendir(dir.c_str()));
-        if (!handle) {
-            continue;
-        }
-        for (const dirent* item = readdir(handle.get()); item != nullptr; item = readdir(handle.get())) {
-            const std::string_view name(item->d_name);
-            if (name == "." || name == "..") {
-                continue;
-            }
-            if (item->d_type != DT_LNK && item->d_type != DT_UNKNOWN) {
-                continue;
-            }
-            const fs::path entry_path = dir / name;
-            const auto [it, inserted] = link_cache.try_emplace(entry_path.native());
-            if (inserted) {
-                it->second = probe_link(entry_path);
-            }
-            if (it->second.kind != LinkKind::Symlink) {
-                continue;
-            }
-            const std::optional<fs::path> target = resolve_trusted_from(dir, name, writable, &link_cache);
-            if (!target) {
-                continue;
-            }
-            const fs::path home = target->parent_path();
-            if (checked_homes.contains(home)) {
-                continue;
-            }
-            std::error_code link_ec;
-            if (!fs::exists(*target, link_ec)) {
-                continue;
-            }
-            checked_homes.insert(home);
-            open_dir(home);
-            if (home.filename() == "bin") {
-                for (const char* sibling : {"lib", "lib64", "libexec"}) {
-                    open_dir(home.parent_path() / sibling);
-                }
-            }
-        }
+        scan_path_dir_symlinks(dir, ctx, checked_homes);
     }
-    for (const fs::path& dir : opened) {
+    for (const fs::path& dir : ctx.opened) {
         rules.push_back({.path = dir.string(), .access = Access::Read, .required = false});
     }
 }
@@ -563,8 +610,12 @@ void keep_off(std::vector<Rule>& rules, Rule rule, const fs::path& project) {
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code link_ec;
             const fs::path real = fs::canonical(it->path(), link_ec);
-            if (it->path().filename() != part && !link_ec && !beneath(real, project) && !beneath(project, real)) {
-                rules.push_back({.path = real.string(), .access = rule.access, .required = false, .inert = rule.inert});
+            if (it->path().filename() != part && !link_ec && !beneath(real, project) &&
+                !beneath(project, real)) {
+                rules.push_back({.path = real.string(),
+                                 .access = rule.access,
+                                 .required = false,
+                                 .inert = rule.inert});
             }
         }
         dir /= part;
@@ -579,11 +630,13 @@ bool holds_home(const fs::path& project) {
     return !ec && !home.empty() && beneath(home, project);
 }
 
-std::optional<fs::path> resolve_trusted(const fs::path& path, const std::vector<fs::path>& writable) {
+std::optional<fs::path> resolve_trusted(const fs::path& path,
+                                        const std::vector<fs::path>& writable) {
     return resolve_trusted_from("/", path, writable);
 }
 
-std::vector<fs::path> writable_roots(const fs::path& project, const std::vector<std::string>& write_paths) {
+std::vector<fs::path> writable_roots(const fs::path& project,
+                                     const std::vector<std::string>& write_paths) {
     std::vector<fs::path> roots{project};
     for (const std::string& path : write_paths) {
         std::error_code ec;
@@ -594,8 +647,8 @@ std::vector<fs::path> writable_roots(const fs::path& project, const std::vector<
     return roots;
 }
 
-WallPolicy::WallPolicy(fs::path project, std::vector<std::string> read_paths, std::vector<std::string> write_paths,
-                       bool unix_sockets)
+WallPolicy::WallPolicy(fs::path project, std::vector<std::string> read_paths,
+                       std::vector<std::string> write_paths, bool unix_sockets)
     : project_(std::move(project)),
       read_paths_(std::move(read_paths)),
       write_paths_(std::move(write_paths)),
@@ -603,16 +656,18 @@ WallPolicy::WallPolicy(fs::path project, std::vector<std::string> read_paths, st
 
 void WallPolicy::check() const {
     if (project_ == "/" || holds_home(project_)) {
-        throw UsageError(
-            std::format("refusing to treat {} as a project: the sandbox would leave your home directory open. "
-                        "Run hx inside a project directory.",
-                        project_.string()));
+        throw UsageError(std::format(
+            "refusing to treat {} as a project: the sandbox would leave your home directory open. "
+            "Run hx inside a project directory.",
+            project_.string()));
     }
-    for (const auto& [flag, paths] : {std::pair{"--ro", &read_paths_}, std::pair{"--rw", &write_paths_}}) {
+    for (const auto& [flag, paths] :
+         {std::pair{"--ro", &read_paths_}, std::pair{"--rw", &write_paths_}}) {
         for (const std::string& path : *paths) {
             std::error_code ec;
             if (!fs::exists(path, ec)) {
-                throw UsageError(std::format("{} {}: {}", flag, path, ec ? ec.message() : "no such file or directory"));
+                throw UsageError(std::format("{} {}: {}", flag, path,
+                                             ec ? ec.message() : "no such file or directory"));
             }
             const fs::path whole = fs::canonical(path, ec);
             if (!ec && (whole == "/" || holds_home(whole))) {
@@ -647,7 +702,8 @@ std::vector<Rule> WallPolicy::system_rules() const {
          }) {
         rules.push_back({.path = path, .access = Access::Read, .required = false});
     }
-    for (const char* path : {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom"}) {
+    for (const char* path :
+         {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom"}) {
         rules.push_back({.path = path, .access = Access::Device, .required = false});
     }
     const std::string home = env_or("HOME", "");
@@ -656,7 +712,9 @@ std::vector<Rule> WallPolicy::system_rules() const {
     }
     if (const std::optional<fs::path> config = xdg_dir("XDG_CONFIG_HOME", ".config")) {
         for (const char* name : {"config", "ignore", "attributes"}) {
-            rules.push_back({.path = (*config / "git" / name).string(), .access = Access::Read, .required = false});
+            rules.push_back({.path = (*config / "git" / name).string(),
+                             .access = Access::Read,
+                             .required = false});
         }
     }
     for (const char* name : {
@@ -725,12 +783,14 @@ ConfinedRules WallPolicy::confined_rules() const {
     return rules;
 }
 
-Sandbox WallPolicy::confine(const fs::path& tmp, const fs::path& copies, const fs::path& copies_read) const {
+Sandbox WallPolicy::confine(const fs::path& tmp, const fs::path& copies,
+                            const fs::path& copies_read) const {
     check();
     try {
         return Sandbox::confine(agent_rules(tmp, copies, copies_read), unix_sockets_);
     } catch (const SandboxError& error) {
-        throw UsageError(std::format("no sandbox: {}. Pass --no-sandbox to run without one.", error.what()));
+        throw UsageError(
+            std::format("no sandbox: {}. Pass --no-sandbox to run without one.", error.what()));
     }
 }
 
@@ -746,7 +806,8 @@ std::vector<Rule> WallPolicy::agent_rules(const fs::path& tmp, const fs::path& c
 
 bool allows_file(const std::vector<Rule>& rules, const fs::path& path, Access access) {
     return std::ranges::any_of(rules, [&](const Rule& rule) {
-        return (access == Access::Read || rule.access != Access::Read) && beneath(path, fs::path(rule.path));
+        return (access == Access::Read || rule.access != Access::Read) &&
+               beneath(path, fs::path(rule.path));
     });
 }
 
