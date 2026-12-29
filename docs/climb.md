@@ -41,6 +41,7 @@ and `state.json`.
 | `unit` | no | `""` | Metric unit label for prompts and logs |
 | `hint_first_leg` | no | `false` | Issue a stretch target on leg 1 (set `true` for pre-optimized seeds) |
 | `targets` | no | `{}` | Optional strictly monotonic milestone overrides |
+| `min_score` / `max_score` | no | `±1e100` | Optional valid score bounds; out-of-range evaluations are rejected and stretch targets are clamped |
 | `eval_timeout_secs` | no | `180` | Per-evaluation timeout in seconds |
 | `state_dir` | no | `".hx/climb"` | Host state directory, always excluded from worker copies |
 
@@ -61,15 +62,15 @@ Runs single-agent relays (`workers = 1`) or asynchronous parallel swarms (`worke
 | `referee_model` | leg model | Model ID for stateless referee and stretch-target calls |
 | `referee_effort` | `"medium"` | Thinking effort for stateless referee and stretch-target calls |
 | `max_legs` | `5 * workers` (when no total cap) | Cap on total legs launched |
-| `max_requests` / `leg_max_requests` | unset / `80` | Total and per-leg model request caps |
+| `max_requests` / `leg_max_requests` | unset / `160` | Total and per-leg model request caps |
 | `max_output_tokens` / `leg_max_output_tokens` | unset | Total and per-leg output (including reasoning) token caps |
-| `max_seconds` / `leg_max_seconds` | unset / `1800` | Total and per-leg wall-clock caps |
+| `max_seconds` / `leg_max_seconds` | unset / `3600` | Total and per-leg wall-clock caps |
 | `budget_usd` / `leg_budget_usd` / `rates` | unset | Optional dollar caps using per-1M token `{input, cached?, output}` rates |
 | `referee` | `true` | Enable the live Two-Gate qualitative plateau referee and early-exit guard |
 | `plateau_threshold` | `80` | Minimum `plateau_score` (`0..100`) required with `"RESET"` |
 | `referee_wall_secs` | `720` | Max quiet wall-clock seconds between referee checks (`0` disables) |
 | `min_calls_before_referee` | `8` | Minimum worker tool steps before referee checks can fire |
-| `context_window` | `M.compact_at` | Context window size used for +5% check cadence and +10% stall headroom |
+| `context_window` | model default | Context window size used for +5% check cadence, +10% stall headroom, and raising worker `M.compact_at` |
 | `seed_dirs` | `{}` | Optional external checkpoint directories verified against `base/` before launch |
 | `apply` | `true` | Copy winning `best/` `keep` files back into the repository working tree |
 

@@ -5,6 +5,7 @@ export type Direction = "minimize" | "maximize"
 export type SwarmMode = "greedy" | "isolated"
 export type HintTier = "tight" | "medium" | "bold"
 export type StopReason = "completed" | "plateau_reset" | "budget_reached" | "timed_out" | "failed"
+export type BudgetDecision = "grant" | "wait" | "exhausted"
 
 export type TokenRates = {
 	input: number,
@@ -29,6 +30,8 @@ export type Plan = {
 	baseline_score: number,
 	hint_first_leg: boolean,
 	targets: { number },
+	min_score: number?,
+	max_score: number?,
 	eval_timeout_secs: number,
 	leg_max_requests: number?,
 	max_requests: number?,
@@ -131,6 +134,18 @@ type Assignment = {
 	consecutive_stalls: number,
 }
 
+type IpcState =
+	{ phase: "connecting" }
+	| { phase: "connected", dir: string, last_rev: string?, last_tel_rev: string?, last_poll: number }
+
+type RefereeState =
+	{ phase: "idle" }
+	| { phase: "checking", child_id: number, for_finish: boolean }
+
+type LegLifecycle =
+	{ phase: "running" }
+	| { phase: "stopping", reason: StopReason }
+
 type ActiveLeg = {
 	leg_number: number,
 	slot_idx: number,
@@ -142,10 +157,11 @@ type ActiveLeg = {
 	seed_hash: string,
 	consecutive_stalls: number,
 	plateau_threshold: number,
+	context_window: number,
 	leg_dir: string,
 	work_dir: string,
 	host_leg_dir: string,
-	ipc_dir: string?,
+	ipc: IpcState,
 	worker_child: number,
 	started_at: number,
 	turns: number,
@@ -161,18 +177,15 @@ type ActiveLeg = {
 	eval_events: { EvalEvent },
 	referee_checks: { RefereeRecord },
 	leg_best_score: number?,
-	referee_inflight: number?,
+	referee: RefereeState,
 	eval_children: { [number]: boolean },
-	pending_finish: boolean,
-	last_finish_steps: number,
-	last_ipc_rev: string?,
-	last_tel_rev: string?,
-	last_ipc_poll: number,
-	stop_reason: StopReason?,
+	last_finish_steps: number?,
+	lifecycle: LegLifecycle,
 }
 
 type SlotState =
-	{ phase: "idle", failures: number, retry_after: number }
+	{ phase: "idle" }
+	| { phase: "backoff", failures: number, retry_after: number }
 	| { phase: "hinting", failures: number }
 	| { phase: "running", leg: ActiveLeg, failures: number }
 	| { phase: "done" }
@@ -180,7 +193,7 @@ type SlotState =
 type HintChild = { kind: "hint", slot_idx: number, assignment: Assignment, tier: HintTier }
 type WorkerChild = { kind: "worker", slot_idx: number, leg: ActiveLeg }
 type EvalChild = { kind: "eval", leg: ActiveLeg, req_id: string, stage_dir: string }
-type RefereeChild = { kind: "referee", leg: ActiveLeg, for_finish: boolean, live_ctx: number, tool_calls: number }
+type RefereeChild = { kind: "referee", leg: ActiveLeg, live_ctx: number, tool_calls: number }
 type ChildEntry = HintChild | WorkerChild | EvalChild | RefereeChild
 
 local DEFAULT_STATE_DIR = ".hx/climb"
@@ -188,8 +201,10 @@ local DEFAULT_PLATEAU_THRESHOLD = 80
 local DEFAULT_REFEREE_WALL_SECS = 720
 local DEFAULT_MIN_CALLS_BEFORE_REFEREE = 8
 local DEFAULT_EVAL_TIMEOUT_SECS = 180
-local DEFAULT_LEG_MAX_REQUESTS = 80
-local DEFAULT_LEG_MAX_SECONDS = 1800
+local DEFAULT_LEG_MAX_REQUESTS = 160
+local DEFAULT_LEG_MAX_SECONDS = 3600
+local DEFAULT_CONTEXT_WINDOW = 200000
+local MAX_PLAUSIBLE_SCORE = 1e100
 local CONTEXT_CHECK_DIVISOR = 20
 local STALL_HEADROOM_DIVISOR = 10
 local MAX_STALL_HEADROOM_STEPS = 4
@@ -200,10 +215,18 @@ local RECENT_EVALS_KEPT = 8
 local MAX_EARLIER_BESTS = 8
 local MIN_REMAINING_STEP_FRACTION = 0.25
 local MIN_ABSOLUTE_SCORE_DELTA = 1e-9
+local COMMAND_SUMMARY_MAX = 500
+local OUTPUT_SUMMARY_MAX = 300
 local OUTPUT_TAIL_MAX = 1200
 local MAX_SLOT_RETRIES = 4
 local MAX_ACTIVE_SPAWNS = 56
 local POLL_SECS = 0.05
+local USD_MIN_FLOOR = 0.25
+local USD_MIN_CAP = 3.5
+local REQ_MIN_FLOOR = 2
+local REQ_MIN_CAP = 8
+local OUT_MIN_FLOOR = 500
+local OUT_MIN_CAP = 4000
 
 local ALWAYS_EXCLUDED: { [string]: boolean } = {
 	[".git"] = true,
@@ -362,6 +385,102 @@ function climb.comparator_phrase(direction: Direction): string
 	return if direction == "minimize" then "below" else "above"
 end
 
+function climb.score_in_bounds(score: number, min_score: number?, max_score: number?): boolean
+	if not is_finite(score) or math.abs(score) > MAX_PLAUSIBLE_SCORE then
+		return false
+	end
+	if min_score ~= nil and score < min_score then
+		return false
+	end
+	if max_score ~= nil and score > max_score then
+		return false
+	end
+	return true
+end
+
+function climb.clamp_target(target: number, min_score: number?, max_score: number?): number
+	local out = target
+	if min_score ~= nil and out < min_score then
+		out = min_score
+	end
+	if max_score ~= nil and out > max_score then
+		out = max_score
+	end
+	return out
+end
+
+function climb.default_context_window(model: string?): number
+	local raw = trim(tostring(model or "")):lower()
+	local base = raw:match("([^/]+)$") or raw
+	if base:find("opus%-5")
+		or base:find("sonnet%-5")
+		or base:find("haiku%-5")
+		or base:find("fable%-5")
+		or base:find("mythos%-5")
+		or base:find("opus%-4%-8")
+		or base:find("opus%-4%-7")
+		or base:find("gemini")
+		or base:find("deepseek%-v4")
+		or (base:find("deepseek") and base:find("flash")) then
+		return 1000000
+	end
+	if base:find("6%.3%-astra")
+		or base:find("6%.2%-sol")
+		or base:find("6%.2%-astra")
+		or base:find("6%-astra")
+		or base:find("6%.1%-sol")
+		or base:find("6%.1%-terra") then
+		return 500000
+	end
+	if base:find("^gpt%-") or base:find("^o1") or base:find("^o3") or base:find("^o4") then
+		return 272000
+	end
+	return DEFAULT_CONTEXT_WINDOW
+end
+
+function climb.greedy_budget_decision(
+	total_cap: number,
+	per_leg_cap: number?,
+	committed: number,
+	completed_count: number,
+	sibling_inflight: { number },
+	workers: number,
+	abs_min_floor: number,
+	cap_min_floor: number
+): BudgetDecision
+	local leg_ref = if per_leg_cap ~= nil then math.min(per_leg_cap, total_cap) else total_cap
+	local min_leg = math.min(leg_ref, math.max(abs_min_floor, math.min(cap_min_floor, leg_ref * 0.25)))
+	local inflight_sum = 0
+	for _, v in sibling_inflight do
+		inflight_sum += v
+	end
+	local live_unspent = total_cap - (committed + inflight_sum)
+	if live_unspent < min_leg then
+		return "exhausted"
+	end
+	if #sibling_inflight == 0 then
+		return "grant"
+	end
+	local expected_leg: number
+	if completed_count <= 0 then
+		local w1 = if per_leg_cap ~= nil then per_leg_cap / 3 else total_cap / math.max(1, workers)
+		expected_leg = math.max(min_leg, math.min(w1, total_cap / math.max(1, workers)))
+	else
+		local mean_leg = committed / completed_count
+		expected_leg = math.max(min_leg, if per_leg_cap ~= nil then math.min(mean_leg, per_leg_cap) else mean_leg)
+	end
+	local expected_reserved = 0
+	for _, v in sibling_inflight do
+		expected_reserved += math.max(v, expected_leg)
+	end
+	local unreserved = total_cap - committed - expected_reserved
+	local min_grant = math.max(min_leg, expected_leg / 2)
+	if unreserved >= min_grant then
+		return "grant"
+	end
+	return "wait"
+end
+
 function climb.is_better(direction: Direction, candidate: number, incumbent: number): boolean
 	if not is_finite(candidate) or not is_finite(incumbent) then
 		return false
@@ -441,7 +560,7 @@ end
 
 local function cleanup_leg_dirs(leg: ActiveLeg)
 	remove_tree(leg.leg_dir)
-	local tmp = if leg.ipc_dir then parent_dir(leg.ipc_dir) else nil
+	local tmp = if leg.ipc.phase == "connected" then parent_dir(leg.ipc.dir) else nil
 	if tmp and tmp:find("/spawn%-") then
 		remove_tree(tmp)
 	end
@@ -1003,7 +1122,9 @@ function climb.evaluate_clean(
 	keep: { string },
 	eval_command: string,
 	scratch_parent: string,
-	timeout_secs: number
+	timeout_secs: number,
+	min_score: number?,
+	max_score: number?
 ): EvalOutcome
 	assert(#keep > 0, "keep must be non-empty")
 	assert(timeout_secs >= 1, "timeout_secs must be >= 1")
@@ -1064,7 +1185,29 @@ function climb.evaluate_clean(
 			error = "evaluator exited 0 but printed no finite numeric score\n" .. tail,
 		}
 	end
+	if not climb.score_in_bounds(score, min_score, max_score) then
+		local lo = if min_score ~= nil then climb.format_score(min_score) else "-1e100"
+		local hi = if max_score ~= nil then climb.format_score(max_score) else "1e100"
+		return {
+			ok = false,
+			duration_ms = duration_ms,
+			output_tail = tail,
+			error = ("score %s outside valid bounds [%s, %s]\n%s"):format(climb.format_score(score), lo, hi, tail),
+		}
+	end
 	return { ok = true, score = score, duration_ms = duration_ms, output_tail = tail }
+end
+
+local function validate_score_bounds(min_score: number?, max_score: number?)
+	if min_score ~= nil then
+		assert(is_finite(min_score) and math.abs(min_score) <= MAX_PLAUSIBLE_SCORE, "min_score must be finite")
+	end
+	if max_score ~= nil then
+		assert(is_finite(max_score) and math.abs(max_score) <= MAX_PLAUSIBLE_SCORE, "max_score must be finite")
+	end
+	if min_score ~= nil and max_score ~= nil then
+		assert(min_score <= max_score, "min_score must be <= max_score")
+	end
 end
 
 local function validate_plan(plan: Plan)
@@ -1077,11 +1220,12 @@ local function validate_plan(plan: Plan)
 		plan.keep[i] = norm
 	end
 	assert(type(plan.eval_command) == "string" and trim(plan.eval_command) ~= "", "eval must not be empty")
-	assert(is_finite(plan.baseline_score), "baseline_score must be finite")
+	validate_score_bounds(plan.min_score, plan.max_score)
+	assert(climb.score_in_bounds(plan.baseline_score, plan.min_score, plan.max_score), "baseline_score outside valid bounds")
 	assert(plan.eval_timeout_secs >= 1, "eval_timeout_secs must be >= 1")
 	local prev = plan.baseline_score
 	for _, target in plan.targets do
-		assert(is_finite(target), "target must be finite")
+		assert(climb.score_in_bounds(target, plan.min_score, plan.max_score), "target outside valid bounds: " .. tostring(target))
 		assert(climb.is_better(plan.direction, target, prev),
 			("targets must strictly %s from %s, got %s"):format(plan.direction, tostring(prev), tostring(target)))
 		prev = target
@@ -1141,11 +1285,16 @@ local function decode_stateless_reply(ok: boolean, raw: string): (string?, Usage
 	return tostring(payload.text or ""), usage
 end
 
-local function is_code_write_lua(code: string): boolean
+function climb.is_code_write_lua(code: string): boolean
 	return code:find("write%s*%(") ~= nil
 		or code:find("edit%s*%(") ~= nil
-		or code:find("host%.write%s*%(") ~= nil
-		or code:find(">%s*[%w%./_%-]") ~= nil
+		or code:find("patch%s*%(") ~= nil
+		or code:find("open%s*%([^%)]*,%s*[\"'][^\"']*[wa]") ~= nil
+		or code:find(">>?%s*[%w%./_%-\"']") ~= nil
+		or code:find("%f[%w]tee%s") ~= nil
+		or code:find("%f[%w]sed%s+%-i") ~= nil
+		or code:find("%f[%w]perl%s+%-i") ~= nil
+		or code:find("cat%s*<<") ~= nil
 end
 
 local function resolve_safe_stage(ipc_dir: string, raw_rel: string): string
@@ -1206,6 +1355,7 @@ local function run_worker_process(
 	model: string,
 	effort: string?,
 	leg_max_seconds: number,
+	context_window: number,
 	rates: TokenRates?
 ): string
 	local leg_prefix = ("[leg %02d] "):format(leg_number)
@@ -1223,6 +1373,7 @@ local function run_worker_process(
 	end
 	M.model = model
 	M.effort = effort or M.effort
+	M.compact_at = math.max(M.compact_at or 150000, math.floor(context_window * 0.85))
 	M.call_seconds = 600
 	M.wait = nil
 	M.before_finish = nil
@@ -1319,9 +1470,9 @@ local function run_worker_process(
 			local digest: StepDigest = {
 				note = pending_note,
 				tool = tool_name,
-				command_summary = sanitize_snippet(summary_src, 280),
+				command_summary = sanitize_snippet(summary_src, COMMAND_SUMMARY_MAX),
 				output_summary = "",
-				is_code_write = if tool_name == "lua" then is_code_write_lua(summary_src) else false,
+				is_code_write = if tool_name == "lua" then climb.is_code_write_lua(summary_src) else false,
 				at_secs = started - leg_started,
 				duration_secs = nil,
 			}
@@ -1330,7 +1481,7 @@ local function run_worker_process(
 			flush_telemetry()
 			local out, is_err, extra = orig_tool_run(args)
 			digest.duration_secs = os.clock() - started
-			digest.output_summary = sanitize_snippet(tostring(out or ""), 220)
+			digest.output_summary = sanitize_snippet(tostring(out or ""), OUTPUT_SUMMARY_MAX)
 			flush_telemetry()
 			return out, is_err, extra
 		end
@@ -1392,11 +1543,14 @@ function climb.bind(M: any)
 		local direction = climb.parse_direction(opts.direction)
 		local eval_timeout = if opts.eval_timeout_secs ~= nil then opts.eval_timeout_secs else DEFAULT_EVAL_TIMEOUT_SECS
 		assert(type(eval_timeout) == "number" and eval_timeout >= 1, "eval_timeout_secs must be >= 1")
+		local min_score: number? = if opts.min_score ~= nil then opts.min_score else nil
+		local max_score: number? = if opts.max_score ~= nil then opts.max_score else nil
+		validate_score_bounds(min_score, max_score)
 
 		local base_dir = state_dir .. "/base"
 		copy_clean_tree(host.cwd, base_dir, state_dir)
 
-		local baseline = climb.evaluate_clean(base_dir, base_dir, keep, trim(opts.eval), host.copies, eval_timeout)
+		local baseline = climb.evaluate_clean(base_dir, base_dir, keep, trim(opts.eval), host.copies, eval_timeout, min_score, max_score)
 		if not baseline.ok or baseline.score == nil then
 			remove_tree(base_dir)
 			error("climb.init baseline eval failed: " .. tostring(baseline.error), 0)
@@ -1421,6 +1575,8 @@ function climb.bind(M: any)
 			baseline_score = baseline.score,
 			hint_first_leg = opts.hint_first_leg == true,
 			targets = targets,
+			min_score = min_score,
+			max_score = max_score,
 			eval_timeout_secs = eval_timeout,
 			leg_max_requests = opts.leg_max_requests,
 			max_requests = opts.max_requests,
@@ -1480,7 +1636,8 @@ function climb.bind(M: any)
 			end
 		end
 		local outcome = climb.evaluate_clean(
-			state_dir .. "/base", cand_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs)
+			state_dir .. "/base", cand_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+			plan.min_score, plan.max_score)
 		if cleanup_dir then
 			remove_tree(cleanup_dir)
 		end
@@ -1530,7 +1687,7 @@ function climb.bind(M: any)
 		local plateau_threshold: number = if type(opts.plateau_threshold) == "number" then opts.plateau_threshold else DEFAULT_PLATEAU_THRESHOLD
 		local referee_wall_secs: number = if type(opts.referee_wall_secs) == "number" then opts.referee_wall_secs else DEFAULT_REFEREE_WALL_SECS
 		local min_calls_referee: number = if type(opts.min_calls_before_referee) == "number" then opts.min_calls_before_referee else DEFAULT_MIN_CALLS_BEFORE_REFEREE
-		local context_window: number = if type(opts.context_window) == "number" then opts.context_window else math.max(20000, M.compact_at or 150000)
+		local context_window_override: number? = if type(opts.context_window) == "number" then math.max(20000, opts.context_window) else nil
 		local worker_effort = if type(opts.effort) == "string" then opts.effort else M.effort
 		local referee_effort = if type(opts.referee_effort) == "string" then opts.referee_effort else "medium"
 		local referee_model_override = if type(opts.referee_model) == "string" and opts.referee_model ~= "" then opts.referee_model else nil
@@ -1564,7 +1721,9 @@ function climb.bind(M: any)
 		local verified_seeds: { { dir: string, score: number, hash: string } } = {}
 		if type(opts.seed_dirs) == "table" then
 			for idx, seed_dir in opts.seed_dirs do
-				local ev = climb.evaluate_clean(base_dir, seed_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs)
+				local ev = climb.evaluate_clean(
+					base_dir, seed_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+					plan.min_score, plan.max_score)
 				assert(ev.ok and ev.score ~= nil, ("seed #%d (%s) failed eval: %s"):format(idx, tostring(seed_dir), tostring(ev.error)))
 				local h = climb.hash_keep_files(seed_dir, plan.keep)
 				host.log(("climb: verified seed #%d (%s) -> %s%s")
@@ -1613,7 +1772,7 @@ function climb.bind(M: any)
 
 		local slots: { SlotState } = {}
 		for i = 1, workers do
-			slots[i] = { phase = "idle", failures = 0, retry_after = 0 }
+			slots[i] = { phase = "idle" }
 		end
 
 		local children: { [number]: ChildEntry } = {}
@@ -1658,6 +1817,56 @@ function climb.bind(M: any)
 				if cap_usd ~= nil then cap_usd / workers else nil,
 				rates
 			)
+		end
+
+		local function slot_budget_decision(slot_idx: number): BudgetDecision
+			local cap_req, cap_out, cap_sec, cap_usd = live_caps()
+			local elapsed = os.clock() - run_started
+			if cap_sec ~= nil and elapsed >= cap_sec then
+				return "exhausted"
+			end
+			if swarm_mode == "isolated" then
+				return if slot_budget_exceeded(slot_idx) then "exhausted" else "grant"
+			end
+			local sib_req: { number } = {}
+			local sib_out: { number } = {}
+			local sib_usd: { number } = {}
+			for i, slot in slots do
+				if i ~= slot_idx then
+					if slot.phase == "running" then
+						local u = leg_usage(slot.leg, rates)
+						table.insert(sib_req, u.requests)
+						table.insert(sib_out, u.output)
+						table.insert(sib_usd, u.usd)
+					elseif slot.phase == "hinting" then
+						table.insert(sib_req, 0)
+						table.insert(sib_out, 0)
+						table.insert(sib_usd, 0)
+					end
+				end
+			end
+			local decision: BudgetDecision = "grant"
+			local function combine(next_dec: BudgetDecision)
+				if next_dec == "exhausted" then
+					decision = "exhausted"
+				elseif next_dec == "wait" and decision ~= "exhausted" then
+					decision = "wait"
+				end
+			end
+			local done_count = #state.completed_legs
+			if cap_req ~= nil then
+				combine(climb.greedy_budget_decision(
+					cap_req, leg_max_requests, state.total_usage.requests, done_count, sib_req, workers, REQ_MIN_FLOOR, REQ_MIN_CAP))
+			end
+			if cap_out ~= nil then
+				combine(climb.greedy_budget_decision(
+					cap_out, leg_max_output, state.total_usage.output, done_count, sib_out, workers, OUT_MIN_FLOOR, OUT_MIN_CAP))
+			end
+			if cap_usd ~= nil and rates ~= nil then
+				combine(climb.greedy_budget_decision(
+					cap_usd, leg_budget_usd, state.total_usage.usd, done_count, sib_usd, workers, USD_MIN_FLOOR, USD_MIN_CAP))
+			end
+			return decision
 		end
 
 		local function leg_budget_exceeded(leg: ActiveLeg): boolean
@@ -1705,8 +1914,9 @@ function climb.bind(M: any)
 			host.log(("climb: leg %02d (island %02d) start · seed = %s%s · %s%s")
 				:format(leg_number, island_id, climb.format_score(assignment.starting_score), unit, hint_label, ref_note))
 
+			local leg_ctx_window = context_window_override or climb.default_context_window(assignment.model)
 			local child_id = host.spawn({ cwd = work_dir }, run_worker_process,
-				M, leg_number, plan, assignment.starting_score, target_hint, assignment.model, worker_effort, leg_max_seconds, rates)
+				M, leg_number, plan, assignment.starting_score, target_hint, assignment.model, worker_effort, leg_max_seconds, leg_ctx_window, rates)
 			active_spawns += 1
 			local now = os.clock()
 			local leg: ActiveLeg = {
@@ -1720,10 +1930,11 @@ function climb.bind(M: any)
 				seed_hash = seed_hash,
 				consecutive_stalls = assignment.consecutive_stalls,
 				plateau_threshold = plateau_threshold,
+				context_window = leg_ctx_window,
 				leg_dir = leg_dir,
 				work_dir = work_dir,
 				host_leg_dir = host_leg,
-				ipc_dir = nil,
+				ipc = { phase = "connecting" },
 				worker_child = child_id,
 				started_at = now,
 				turns = 0,
@@ -1739,14 +1950,10 @@ function climb.bind(M: any)
 				eval_events = {},
 				referee_checks = {},
 				leg_best_score = nil,
-				referee_inflight = nil,
+				referee = { phase = "idle" },
 				eval_children = {},
-				pending_finish = false,
-				last_finish_steps = -1,
-				last_ipc_rev = nil,
-				last_tel_rev = nil,
-				last_ipc_poll = 0,
-				stop_reason = nil,
+				last_finish_steps = nil,
+				lifecycle = { phase = "running" },
 			}
 			slots[slot_idx] = { phase = "running", leg = leg, failures = failures }
 			children[child_id] = { kind = "worker", slot_idx = slot_idx, leg = leg }
@@ -1791,11 +1998,24 @@ function climb.bind(M: any)
 
 		local function try_start_slot(slot_idx: number)
 			local slot = slots[slot_idx]
-			if slot.phase ~= "idle" or os.clock() < slot.retry_after then
+			local failures = 0
+			if slot.phase == "backoff" then
+				if os.clock() < slot.retry_after then
+					return
+				end
+				failures = slot.failures
+			elseif slot.phase ~= "idle" then
 				return
 			end
-			if (max_legs ~= nil and legs_launched >= max_legs) or slot_budget_exceeded(slot_idx) then
+			if max_legs ~= nil and legs_launched >= max_legs then
 				slots[slot_idx] = { phase = "done" }
+				return
+			end
+			local budget_dec = slot_budget_decision(slot_idx)
+			if budget_dec == "exhausted" then
+				slots[slot_idx] = { phase = "done" }
+				return
+			elseif budget_dec == "wait" then
 				return
 			end
 			if active_spawns >= MAX_ACTIVE_SPAWNS then
@@ -1804,28 +2024,28 @@ function climb.bind(M: any)
 			local assignment = build_assignment(slot_idx)
 			local choice = climb.select_target(plan, assignment.target_leg_idx, assignment.starting_score)
 			if choice.kind == "unhinted" then
-				launch_worker_for_assignment(slot_idx, assignment, nil, nil, zero_usage(), slot.failures)
+				launch_worker_for_assignment(slot_idx, assignment, nil, nil, zero_usage(), failures)
 			elseif choice.kind == "milestone" then
-				launch_worker_for_assignment(slot_idx, assignment, nil, choice.value, zero_usage(), slot.failures)
+				launch_worker_for_assignment(slot_idx, assignment, nil, choice.value, zero_usage(), failures)
 			else
 				local tier = climb.select_hint_tier(
 					slot_idx, assignment.slot_wave, assignment.consecutive_stalls, swarm_mode == "greedy" and workers > 1)
 				local prompt = climb.build_stretch_hint_prompt(plan, assignment.score_history, assignment.starting_score, tier)
 				local child_id = host.spawn(run_stateless_call, M, prompt, referee_model_override or assignment.model, referee_effort, rates)
 				active_spawns += 1
-				slots[slot_idx] = { phase = "hinting", failures = slot.failures }
+				slots[slot_idx] = { phase = "hinting", failures = failures }
 				children[child_id] = { kind = "hint", slot_idx = slot_idx, assignment = assignment, tier = tier }
 			end
 		end
 
-		local function spawn_referee(leg: ActiveLeg, for_finish: boolean)
-			if leg.referee_inflight ~= nil or active_spawns >= MAX_ACTIVE_SPAWNS then
-				return
+		local function spawn_referee(leg: ActiveLeg, for_finish: boolean): boolean
+			if leg.referee.phase ~= "idle" or active_spawns >= MAX_ACTIVE_SPAWNS then
+				return false
 			end
 			local prompt = climb.build_referee_prompt(plan, leg.starting_score, leg.eval_events, leg.steps, os.clock() - leg.started_at)
 			local child_id = host.spawn(run_stateless_call, M, prompt, referee_model_override or leg.model, referee_effort, rates)
 			active_spawns += 1
-			leg.referee_inflight = child_id
+			leg.referee = { phase = "checking", child_id = child_id, for_finish = for_finish }
 			leg.last_check_time = os.clock()
 			if leg.live_ctx > 0 then
 				leg.last_check_ctx = leg.live_ctx
@@ -1834,10 +2054,10 @@ function climb.bind(M: any)
 			children[child_id] = {
 				kind = "referee",
 				leg = leg,
-				for_finish = for_finish,
 				live_ctx = leg.live_ctx,
 				tool_calls = #leg.steps,
 			}
+			return true
 		end
 
 		local function poll_eval_requests(leg: ActiveLeg, ipc: string, entries: { string }): boolean
@@ -1879,7 +2099,8 @@ function climb.bind(M: any)
 				end
 				local eval_child = host.spawn(function()
 					return json.encode(climb.evaluate_clean(
-						base_dir, stage_copy, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs))
+						base_dir, stage_copy, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+						plan.min_score, plan.max_score))
 				end)
 				active_spawns += 1
 				leg.eval_children[eval_child] = true
@@ -1890,55 +2111,66 @@ function climb.bind(M: any)
 
 		local function poll_finish_request(leg: ActiveLeg, ipc: string, has_finish: boolean)
 			local finish_req = ipc .. "/finish-req.json"
-			if leg.pending_finish or not has_finish then
+			if not has_finish or (leg.referee.phase == "checking" and leg.referee.for_finish) then
 				return
 			end
-			rm_f(finish_req)
-			local empty_turn = #leg.steps == leg.last_finish_steps
-			leg.last_finish_steps = #leg.steps
-			if leg.stop_reason ~= nil or leg_budget_exceeded(leg) or not referee_enabled or empty_turn then
+			local empty_turn = leg.last_finish_steps ~= nil and #leg.steps == leg.last_finish_steps
+			if leg.lifecycle.phase ~= "running" or leg_budget_exceeded(leg) or not referee_enabled or empty_turn then
+				rm_f(finish_req)
+				leg.last_finish_steps = #leg.steps
 				reply_finish(ipc, true)
 				return
 			end
-			local min_ctx = climb.min_context_tokens_before_referee(context_window, leg.consecutive_stalls)
+			local min_ctx = climb.min_context_tokens_before_referee(leg.context_window, leg.consecutive_stalls)
 			if #leg.steps < min_calls_referee or leg.peak_ctx < min_ctx or #leg.steps <= leg.last_check_steps then
+				rm_f(finish_req)
+				leg.last_finish_steps = #leg.steps
 				reply_finish(ipc, false)
 				return
 			end
-			leg.pending_finish = true
-			if leg.referee_inflight == nil then
-				spawn_referee(leg, true)
+			if leg.referee.phase == "checking" then
+				rm_f(finish_req)
+				leg.last_finish_steps = #leg.steps
+				leg.referee = { phase = "checking", child_id = leg.referee.child_id, for_finish = true }
+			elseif spawn_referee(leg, true) then
+				rm_f(finish_req)
+				leg.last_finish_steps = #leg.steps
 			end
 		end
 
 		local function maybe_poll_leg_ipc(leg: ActiveLeg)
-			if not leg.ipc_dir then
+			if leg.ipc.phase == "connecting" then
 				local ptr = leg.work_dir .. "/.climb-ipc-ptr"
 				local raw = host.read(ptr)
 				if not raw or trim(raw) == "" then
-					if leg.stop_reason == nil and leg_budget_exceeded(leg) then
-						leg.stop_reason = if (os.clock() - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
+					if leg.lifecycle.phase == "running" and leg_budget_exceeded(leg) then
+						local reason: StopReason = if (os.clock() - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
+						leg.lifecycle = { phase = "stopping", reason = reason }
 						host.stop(leg.worker_child)
 					end
 					return
 				end
-				leg.ipc_dir = trim(raw)
+				leg.ipc = { phase = "connected", dir = trim(raw), last_rev = nil, last_tel_rev = nil, last_poll = 0 }
 				rm_f(ptr)
 			end
-			local ipc = leg.ipc_dir :: string
+			local ipc_state = leg.ipc
+			if ipc_state.phase ~= "connected" then
+				return
+			end
+			local ipc = ipc_state.dir
 			local now = os.clock()
 			local dir_stat = host.stat(ipc)
 			local dir_rev = if dir_stat then dir_stat.revision else nil
-			local ipc_changed = dir_rev == nil or dir_rev ~= leg.last_ipc_rev or (now - leg.last_ipc_poll) >= 0.25
+			local ipc_changed = dir_rev == nil or dir_rev ~= ipc_state.last_rev or (now - ipc_state.last_poll) >= 0.25
 
 			if ipc_changed then
-				leg.last_ipc_rev = dir_rev
-				leg.last_ipc_poll = now
+				ipc_state.last_rev = dir_rev
+				ipc_state.last_poll = now
 				local tel_path = ipc .. "/telemetry.json"
 				local tel_stat = host.stat(tel_path)
 				local tel_rev = if tel_stat then tel_stat.revision else nil
-				if tel_rev and tel_rev ~= leg.last_tel_rev then
-					leg.last_tel_rev = tel_rev
+				if tel_rev and tel_rev ~= ipc_state.last_tel_rev then
+					ipc_state.last_tel_rev = tel_rev
 					local tel_raw = host.read(tel_path)
 					local tel = if tel_raw then decode_table(tel_raw) else nil
 					if tel then
@@ -1959,8 +2191,9 @@ function climb.bind(M: any)
 				end
 			end
 
-			if leg.stop_reason == nil and leg_budget_exceeded(leg) then
-				leg.stop_reason = if (now - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
+			if leg.lifecycle.phase == "running" and leg_budget_exceeded(leg) then
+				local reason: StopReason = if (now - leg.started_at) >= leg_max_seconds then "timed_out" else "budget_reached"
+				leg.lifecycle = { phase = "stopping", reason = reason }
 				host.stop(leg.worker_child)
 				return
 			end
@@ -1971,13 +2204,13 @@ function climb.bind(M: any)
 				poll_finish_request(leg, ipc, has_finish)
 			end
 
-			if referee_enabled and leg.stop_reason == nil and leg.referee_inflight == nil and not leg.pending_finish
+			if referee_enabled and leg.lifecycle.phase == "running" and leg.referee.phase == "idle"
 				and #leg.steps >= min_calls_referee then
-				local interval = math.max(1, math.floor(context_window / CONTEXT_CHECK_DIVISOR))
+				local interval = math.max(1, math.floor(leg.context_window / CONTEXT_CHECK_DIVISOR))
 				if leg.live_ctx > 0 and leg.live_ctx + math.floor(interval / 2) < leg.last_check_ctx then
 					leg.last_check_ctx = leg.live_ctx
 				end
-				local min_ctx = climb.min_context_tokens_before_referee(context_window, leg.consecutive_stalls)
+				local min_ctx = climb.min_context_tokens_before_referee(leg.context_window, leg.consecutive_stalls)
 				if leg.peak_ctx >= min_ctx then
 					local wall_due = referee_wall_secs > 0 and (os.clock() - leg.last_check_time) >= referee_wall_secs
 					local token_due = leg.live_ctx > 0 and #leg.steps > leg.last_check_steps
@@ -1992,7 +2225,10 @@ function climb.bind(M: any)
 		local function handle_hint_done(entry: HintChild, ok: boolean, text: string)
 			local slot = slots[entry.slot_idx]
 			local failures = if slot.phase == "hinting" then slot.failures else 0
-			local target = climb.fallback_stretch_target(plan.direction, entry.assignment.starting_score, entry.tier)
+			local fallback = climb.clamp_target(
+				climb.fallback_stretch_target(plan.direction, entry.assignment.starting_score, entry.tier),
+				plan.min_score, plan.max_score)
+			local target: number? = if climb.is_better(plan.direction, fallback, entry.assignment.starting_score) then fallback else nil
 			local hint_usage = zero_usage()
 			local reply_text, usage = decode_stateless_reply(ok, text)
 			if usage then
@@ -2000,9 +2236,11 @@ function climb.bind(M: any)
 			end
 			if reply_text then
 				local raw = climb.extract_json_object(reply_text)
-				if type(raw) == "table" and is_finite(raw.target)
-					and climb.is_better(plan.direction, raw.target, entry.assignment.starting_score) then
-					target = raw.target
+				if type(raw) == "table" and is_finite(raw.target) then
+					local clamped = climb.clamp_target(raw.target, plan.min_score, plan.max_score)
+					if climb.is_better(plan.direction, clamped, entry.assignment.starting_score) then
+						target = clamped
+					end
 				end
 			end
 			if slot_budget_exceeded(entry.slot_idx) then
@@ -2068,8 +2306,8 @@ function climb.bind(M: any)
 				end
 			end
 
-			if leg.ipc_dir and host.stat(leg.ipc_dir) then
-				write_json_atomic(leg.ipc_dir .. "/resp-" .. entry.req_id .. ".json", {
+			if leg.ipc.phase == "connected" and host.stat(leg.ipc.dir) then
+				write_json_atomic(leg.ipc.dir .. "/resp-" .. entry.req_id .. ".json", {
 					ok = outcome.ok,
 					score = outcome.score,
 					improved = improved_leg,
@@ -2083,7 +2321,8 @@ function climb.bind(M: any)
 
 		local function handle_referee_done(entry: RefereeChild, ok: boolean, text: string)
 			local leg = entry.leg
-			leg.referee_inflight = nil
+			local is_finish = leg.referee.phase == "checking" and leg.referee.for_finish
+			leg.referee = { phase = "idle" }
 			local rec: RefereeRecord = {
 				live_context_tokens = entry.live_ctx,
 				tool_calls = entry.tool_calls,
@@ -2124,17 +2363,17 @@ function climb.bind(M: any)
 					rec.tool_calls, rec.decision, rec.plateau_score, rec.threshold,
 					if should_reset then " [RESET]" else "", rec.reason))
 
-			if entry.for_finish or leg.pending_finish then
-				leg.pending_finish = false
-				if leg.ipc_dir and host.stat(leg.ipc_dir) then
+			if is_finish then
+				if leg.ipc.phase == "connected" and host.stat(leg.ipc.dir) then
 					local stop = should_reset or leg_budget_exceeded(leg)
 					if stop then
-						leg.stop_reason = if should_reset then "plateau_reset" else "budget_reached"
+						local reason: StopReason = if should_reset then "plateau_reset" else "budget_reached"
+						leg.lifecycle = { phase = "stopping", reason = reason }
 					end
-					reply_finish(leg.ipc_dir, stop)
+					reply_finish(leg.ipc.dir, stop)
 				end
-			elseif should_reset and leg.stop_reason == nil then
-				leg.stop_reason = "plateau_reset"
+			elseif should_reset and leg.lifecycle.phase == "running" then
+				leg.lifecycle = { phase = "stopping", reason = "plateau_reset" }
 				host.stop(leg.worker_child)
 			end
 		end
@@ -2142,11 +2381,11 @@ function climb.bind(M: any)
 		local function finalize_leg(slot_idx: number, leg: ActiveLeg, worker_ok: boolean, worker_text: string)
 			local prev_slot = slots[slot_idx]
 			local failures = if prev_slot.phase == "running" then prev_slot.failures else 0
-			slots[slot_idx] = { phase = "idle", failures = 0, retry_after = 0 }
+			slots[slot_idx] = { phase = "idle" }
 
-			if leg.referee_inflight ~= nil then
-				local rid = leg.referee_inflight
-				leg.referee_inflight = nil
+			if leg.referee.phase == "checking" then
+				local rid = leg.referee.child_id
+				leg.referee = { phase = "idle" }
 				host.stop(rid)
 				local _, r_ok, r_txt = host.wait(5, { [rid] = true })
 				if children[rid] then
@@ -2184,13 +2423,15 @@ function climb.bind(M: any)
 					end
 					if payload.ok == false then
 						if payload.error == "timeout" then
-							leg.stop_reason = leg.stop_reason or "timed_out"
+							if leg.lifecycle.phase == "running" then
+								leg.lifecycle = { phase = "stopping", reason = "timed_out" }
+							end
 						else
 							worker_error = tostring(payload.error)
 						end
 					end
 				end
-			elseif leg.stop_reason == nil then
+			elseif leg.lifecycle.phase == "running" then
 				worker_error = worker_text
 			end
 
@@ -2200,7 +2441,9 @@ function climb.bind(M: any)
 
 			local cp_dir = leg.host_leg_dir .. "/best_candidate"
 			if host.stat(cp_dir) then
-				local ev = climb.evaluate_clean(base_dir, cp_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs)
+				local ev = climb.evaluate_clean(
+					base_dir, cp_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+					plan.min_score, plan.max_score)
 				if ev.ok and ev.score ~= nil then
 					best_score = ev.score
 					best_source = cp_dir
@@ -2210,7 +2453,9 @@ function climb.bind(M: any)
 
 			local ok_wh, work_hash = pcall(climb.hash_keep_files, leg.work_dir, plan.keep)
 			if ok_wh and work_hash ~= leg.seed_hash and work_hash ~= best_hash then
-				local ev = climb.evaluate_clean(base_dir, leg.work_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs)
+				local ev = climb.evaluate_clean(
+					base_dir, leg.work_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+					plan.min_score, plan.max_score)
 				if ev.ok and ev.score ~= nil and (best_score == nil or climb.is_better(plan.direction, ev.score, best_score)) then
 					best_score = ev.score
 					best_source = leg.work_dir
@@ -2228,7 +2473,7 @@ function climb.bind(M: any)
 					error(("climb: slot %02d failed repeatedly: %s"):format(slot_idx, worker_error), 0)
 				end
 				local delay = math.min(10, 0.5 * (2 ^ (next_failures - 1)))
-				slots[slot_idx] = { phase = "idle", failures = next_failures, retry_after = os.clock() + delay }
+				slots[slot_idx] = { phase = "backoff", failures = next_failures, retry_after = os.clock() + delay }
 				host.log(("climb: warning: slot %02d leg %02d failed before progress (%s); retrying in %.1fs [%d/%d]")
 					:format(slot_idx, leg.leg_number, sanitize_snippet(worker_error, 160), delay, next_failures, MAX_SLOT_RETRIES))
 				return
@@ -2264,7 +2509,10 @@ function climb.bind(M: any)
 			isl.consecutive_stalls = if improved_island then 0 else isl.consecutive_stalls + 1
 			state.pool_consecutive_stalls = if improved_incumbent then 0 else state.pool_consecutive_stalls + 1
 
-			local stop_reason: StopReason = leg.stop_reason or (if worker_error then "failed" else "completed")
+			local stop_reason: StopReason = if leg.lifecycle.phase == "stopping"
+				then leg.lifecycle.reason
+				elseif worker_error then "failed"
+				else "completed"
 			local record: LegRecord = {
 				leg = leg.leg_number,
 				island = isl.island,

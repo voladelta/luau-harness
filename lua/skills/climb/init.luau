@@ -7,7 +7,7 @@ return function(M: any)
 	table.insert(M.functions, {
 		name = "climb",
 		lead = true,
-		usage = "climb.init({keep, eval, direction, goal?, unit?, hint_first_leg?, targets?, eval_timeout_secs?, state_dir?, ...}), "
+		usage = "climb.init({keep, eval, direction, goal?, unit?, hint_first_leg?, targets?, min_score?, max_score?, eval_timeout_secs?, state_dir?, ...}), "
 			.. "climb.run({workers?, swarm_mode?, models?, effort?, referee_model?, referee_effort?, max_legs?, max_requests?, "
 			.. "leg_max_requests?, max_output_tokens?, leg_max_output_tokens?, max_seconds?, leg_max_seconds?, budget_usd?, "
 			.. "leg_budget_usd?, rates?, referee?, plateau_threshold?, referee_wall_secs?, min_calls_before_referee?, "

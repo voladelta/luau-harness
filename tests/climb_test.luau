@@ -81,6 +81,39 @@ check("headroom 1", climb.min_context_tokens_before_referee(200000, 1), 20000)
 check("headroom 4", climb.min_context_tokens_before_referee(200000, 4), 80000)
 check("headroom capped at 4", climb.min_context_tokens_before_referee(200000, 9), 80000)
 
+check("ctx deepseek flash 1M", climb.default_context_window("deepseek-v4p1-flash-1214-ultrafast"), 1000000)
+check("ctx fireworks prefixed deepseek flash 1M",
+	climb.default_context_window("accounts/fireworks/models/deepseek-v4p1-flash-1214-ultrafast"), 1000000)
+check("ctx deepseek-flash 1M", climb.default_context_window("deepseek-flash"), 1000000)
+check("ctx gemini 1M", climb.default_context_window("gemini-4-neon"), 1000000)
+check("ctx opus 5 1M", climb.default_context_window("claude-opus-5-5"), 1000000)
+check("ctx astra 500k", climb.default_context_window("gpt-6.3-astra"), 500000)
+check("ctx gpt default 272k", climb.default_context_window("gpt-5.4"), 272000)
+check("ctx unknown 200k", climb.default_context_window("custom-small-model"), 200000)
+
+check("bounds accept normal", climb.score_in_bounds(100, 0, 500), true)
+check("bounds reject below min", climb.score_in_bounds(-1, 0, nil), false)
+check("bounds reject above max", climb.score_in_bounds(501, 0, 500), false)
+check("bounds reject -DBL_MAX reward hack", climb.score_in_bounds(-1.7976931348623157e+308, nil, nil), false)
+check("clamp target min", climb.clamp_target(-5, 0, nil), 0)
+check("clamp target max", climb.clamp_target(120, 0, 100), 100)
+
+check("greedy budget wave1 grants 4th worker",
+	climb.greedy_budget_decision(40, 45, 0, 0, { 0, 0, 0 }, 4, 0.25, 3.5), "grant")
+check("greedy budget waits when siblings reserve remaining",
+	climb.greedy_budget_decision(40, 45, 24, 2, { 2, 1 }, 4, 0.25, 3.5), "wait")
+check("greedy budget exhausts below min leg floor",
+	climb.greedy_budget_decision(40, 45, 38, 3, {}, 4, 0.25, 3.5), "exhausted")
+check("greedy budget grants final solo leg above floor",
+	climb.greedy_budget_decision(40, 45, 35, 3, {}, 4, 0.25, 3.5), "grant")
+
+check("code write lua write()", climb.is_code_write_lua('write("a.py", "x")'), true)
+check("code write lua patch()", climb.is_code_write_lua('patch("a.py", diff)'), true)
+check("code write lua sed -i", climb.is_code_write_lua('bash("sed -i s/1/2/ a.py")'), true)
+check("code write lua python open w", climb.is_code_write_lua('bash("python3 -c \"open(\'a.py\', \'w\').write(\'x\')\"")'), true)
+check("code write lua tee", climb.is_code_write_lua('bash("echo hi | tee a.py")'), true)
+check("code write lua read only", climb.is_code_write_lua('return read("a.py")'), false)
+
 local many_evals = {}
 for i = 1, 20 do
 	table.insert(many_evals, { score = 500 - i * 5, improved = (i % 4 == 0), elapsed_secs = i * 30 })
@@ -542,6 +575,72 @@ assert(host.write(alt_b, "B = 15\n"))
 local multi_ev = api.eval(alt_b, ".hx/climb-multi")
 check("multi-file eval matches basename", multi_ev.ok and multi_ev.score == 75, true)
 host.sh({ "rm", "-f", alt_b, "a.py", "b.py", "eval_multi.py" })
+
+assert(host.write("eval_bounds.py", "import solution\nprint('SCORE:', solution.value())\n"))
+assert(host.write("solution.py", "def value():\n    return 100\n"))
+api.init({
+	goal = "Minimize bounded value()",
+	keep = { "solution.py" },
+	eval = "python3 eval_bounds.py",
+	direction = "minimize",
+	min_score = 10,
+	max_score = 200,
+	state_dir = ".hx/climb-bounds",
+})
+assert(host.write("solution.py", "def value():\n    return 5\n"))
+local low_ev = api.eval("workspace", ".hx/climb-bounds")
+check("bounds eval rejects below min_score", low_ev.ok, false)
+has("bounds error mentions valid bounds", tostring(low_ev.error), "outside valid bounds")
+assert(host.write("solution.py", "def value():\n    return -1.7976931348623157e+308\n"))
+local hack_ev = api.eval("workspace", ".hx/climb-bounds")
+check("bounds eval rejects -DBL_MAX", hack_ev.ok, false)
+assert(host.write("solution.py", "def value():\n    return 100\n"))
+host.sh({ "rm", "-f", "eval_bounds.py" })
+
+local orig_compact = loop.compact_at
+loop.compact_at = 150000
+local ctx_calls = 0
+loop.request = function()
+	ctx_calls += 1
+	if ctx_calls == 1 then
+		return {
+			status = "requires_action",
+			steps = {
+				{
+					type = "function_call",
+					id = "ctx1",
+					name = "lua",
+					arguments = { code = "return 'ok'" },
+				},
+			},
+			usage = { initial_input_tokens = 2000, total_input_tokens = 2000, total_cached_tokens = 0, total_output_tokens = 10, total_thought_tokens = 0 },
+		}
+	end
+	return {
+		status = "completed",
+		steps = { { type = "model_output", content = { { type = "text", text = "done" } } } },
+		usage = { initial_input_tokens = 2100, total_input_tokens = 2100, total_cached_tokens = 0, total_output_tokens = 10, total_thought_tokens = 0 },
+	}
+end
+local orig_sys = loop.system_prompt
+loop.system_prompt = function()
+	assert(loop.compact_at == 850000, "expected worker compact_at=850000, got " .. tostring(loop.compact_at))
+	return orig_sys()
+end
+local ctx_res = api.run({
+	state_dir = ".hx/climb-bounds",
+	workers = 1,
+	max_legs = 1,
+	models = "deepseek-v4p1-flash-1214-ultrafast",
+	referee = false,
+	apply = false,
+})
+loop.system_prompt = orig_sys
+loop.compact_at = orig_compact
+local ctx_state = json.decode(assert(host.read(".hx/climb-bounds/state.json")))
+check("1M worker ran 1 leg", ctx_res.completed_legs, 1)
+check("1M worker completed with compact_at=850000", ctx_state.completed_legs[1].stop_reason, "completed")
+check("1M worker model does not mutate lead compact_at", loop.compact_at, orig_compact)
 
 local leftovers = host.list(host.copies) or {}
 local stray_legs = 0
