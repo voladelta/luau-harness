@@ -1590,6 +1590,72 @@ end
         for req in worker_reqs:
             self.assertNotIn("follows the climb workflow", req["system_instruction"])
 
+    def test_climb_enforces_eval_network_env_and_concurrency_cap(self):
+        overlap_log = os.path.join(self.project, "eval_overlap.log")
+        with open(os.path.join(self.project, "eval.py"), "w") as f:
+            f.write(
+                "import os, socket, sys, time, solution\n"
+                "assert os.environ.get('CUSTOM_TAG') == 'ok', os.environ.get('CUSTOM_TAG')\n"
+                "assert os.environ.get('CLIMB_VERIFY') == '1', os.environ.get('CLIMB_VERIFY')\n"
+                "try:\n"
+                "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "    s.close()\n"
+                "    print('NET_LEAK', file=sys.stderr)\n"
+                "    sys.exit(2)\n"
+                "except OSError:\n"
+                "    pass\n"
+                "log_path = os.environ['OVERLAP_LOG']\n"
+                "with open(log_path, 'a') as lf:\n"
+                "    lf.write(f'S {time.monotonic():.4f}\\n')\n"
+                "    lf.flush()\n"
+                "time.sleep(0.35)\n"
+                "with open(log_path, 'a') as lf:\n"
+                "    lf.write(f'E {time.monotonic():.4f}\\n')\n"
+                "    lf.flush()\n"
+                "print('SCORE:', solution.val())\n"
+            )
+        with open(os.path.join(self.project, "solution.py"), "w") as f:
+            f.write("def val():\n    return 10\n")
+
+        seen = {"worker_evals": 0}
+
+        def answer(request):
+            task = task_of(request)
+            if "Submission file(s):" in task:
+                if "EVAL_DONE" not in json.dumps(request.get("input", [])):
+                    seen["worker_evals"] += 1
+                    return call("lua", {"code": "local r = climb_eval(); print('EVAL_DONE ' .. tostring(r.score))"}, f"w{seen['worker_evals']}")
+                return say("worker done")
+            return say("done")
+
+        self.model.answer = answer
+        script = (
+            'local loop = assert(host.load(host.default_loop, "=loop"))()\n'
+            'local climb = assert(host.load(host.extensions._climb, "=hx/ext/_climb"))().bind(loop)\n'
+            'loop.shell_network = false\n'
+            f'climb.init({{ goal = "Minimize val", keep = {{ "solution.py" }}, '
+            f'eval = "python3 eval.py", direction = "minimize", '
+            f'eval_env = {{ CUSTOM_TAG = "ok", CLIMB_VERIFY = "spoofed", OVERLAP_LOG = {json.dumps(overlap_log)} }} }})\n'
+            'local res = climb.run({ workers = 2, max_legs = 2, max_concurrent_evals = 1, referee = false, apply = false })\n'
+            'assert(res.completed_legs == 2, "expected 2 completed legs")\n'
+            'local leftover = 0\n'
+            'for _, entry in host.list(host.copies) or {} do\n'
+            '    local name = (entry:gsub("/$", ""))\n'
+            '    if name:find("^verify%-") or name:find("^eval%-tmp%-") then\n'
+            '        leftover += 1\n'
+            '    end\n'
+            'end\n'
+            'assert(leftover == 0, "leftover eval temp dirs: " .. tostring(leftover))\n'
+            'print("CLIMB_CAPS_OK")\n'
+        )
+        done = self.run_hx("--run", "-", stdin=script)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertIn("CLIMB_CAPS_OK", done.stdout)
+        with open(overlap_log) as lf:
+            events = [ln.strip().split()[0] for ln in lf if ln.strip()]
+        self.assertGreaterEqual(len(events), 6, events)
+        self.assertEqual(events, ["S", "E"] * (len(events) // 2), f"evals overlapped: {events}")
+
     def test_the_model_is_helium_unless_another_is_named(self):
         show = ["--run", "-"]
         script = "print(host.model)"

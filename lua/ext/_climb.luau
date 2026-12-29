@@ -5,6 +5,12 @@ export type SwarmMode = "greedy" | "isolated"
 export type HintTier = "tight" | "medium" | "bold"
 export type StopReason = "completed" | "plateau_reset" | "budget_reached" | "timed_out" | "failed"
 export type BudgetDecision = "grant" | "wait" | "exhausted"
+export type OverlayPurpose = "stage" | "checkpoint" | "seed" | "apply"
+
+export type EvalOptions = {
+	network: boolean?,
+	env: { [string]: string }?,
+}
 
 export type TokenRates = {
 	input: number,
@@ -32,6 +38,8 @@ export type Plan = {
 	min_score: number?,
 	max_score: number?,
 	eval_timeout_secs: number,
+	eval_network: boolean?,
+	eval_env: { [string]: string }?,
 	leg_max_requests: number?,
 	max_requests: number?,
 	leg_max_output_tokens: number?,
@@ -194,6 +202,7 @@ type WorkerChild = { kind: "worker", slot_idx: number, leg: ActiveLeg }
 type EvalChild = { kind: "eval", leg: ActiveLeg, req_id: string, stage_dir: string }
 type RefereeChild = { kind: "referee", leg: ActiveLeg, live_ctx: number, tool_calls: number }
 type ChildEntry = HintChild | WorkerChild | EvalChild | RefereeChild
+type PendingEval = { leg: ActiveLeg, req_id: string, stage_dir: string }
 
 local DEFAULT_STATE_DIR = ".hx/climb"
 local DEFAULT_PLATEAU_THRESHOLD = 80
@@ -526,6 +535,44 @@ function climb.validate_keep_path(raw: string): string
 	return table.concat(parts, "/")
 end
 
+local function normalize_eval_env(raw: any): { [string]: string }?
+	if raw == nil then
+		return nil
+	end
+	assert(type(raw) == "table", "eval_env must be a table")
+	local out: { [string]: string } = {}
+	local any_entry = false
+	for k, v in raw do
+		assert(type(k) == "string" and k ~= "", "eval_env keys must be non-empty strings")
+		local vt = type(v)
+		assert(vt == "string" or vt == "number" or vt == "boolean", "eval_env values must be string, number, or boolean: " .. k)
+		out[k] = tostring(v)
+		any_entry = true
+	end
+	return if any_entry then out else nil
+end
+
+local function merge_eval_env(base_env: { [string]: string }?, override_env: { [string]: string }?): { [string]: string }?
+	if base_env == nil and override_env == nil then
+		return nil
+	end
+	local out: { [string]: string } = {}
+	local any_entry = false
+	if base_env ~= nil then
+		for k, v in base_env do
+			out[k] = v
+			any_entry = true
+		end
+	end
+	if override_env ~= nil then
+		for k, v in override_env do
+			out[k] = v
+			any_entry = true
+		end
+	end
+	return if any_entry then out else nil
+end
+
 local function normalize_state_dir(raw: string?): string
 	local chosen = if raw and trim(raw) ~= "" then trim(raw) else DEFAULT_STATE_DIR
 	chosen = (chosen:gsub("/+$", ""))
@@ -637,7 +684,7 @@ local function copy_clean_tree(from_dir: string, to_dir: string, exclude_rel: st
 	host.sh(prune, { timeout = 120 })
 end
 
-function climb.overlay_keep_files(source_root: string, dest_root: string, keep: { string })
+function climb.overlay_keep_files(source_root: string, dest_root: string, keep: { string }, _purpose: OverlayPurpose?)
 	assert(#keep > 0, "keep must list at least one file")
 	for _, raw in keep do
 		local rel = climb.validate_keep_path(raw)
@@ -666,7 +713,7 @@ local function stage_candidate(raw_path: string?, base_dir: string, stage_dir: s
 	remove_tree(stage_dir)
 	mkdir_p(stage_dir)
 	if raw_path == nil then
-		climb.overlay_keep_files(base_dir, stage_dir, keep)
+		climb.overlay_keep_files(base_dir, stage_dir, keep, "stage")
 		return
 	end
 	assert(type(raw_path) == "string" and trim(raw_path) ~= "", "candidate path must be a non-empty string")
@@ -674,7 +721,7 @@ local function stage_candidate(raw_path: string?, base_dir: string, stage_dir: s
 	local st = host.stat(resolved)
 	assert(st, "candidate path not found: " .. raw_path)
 	if st.type == "dir" then
-		climb.overlay_keep_files(resolved, stage_dir, keep)
+		climb.overlay_keep_files(resolved, stage_dir, keep, "stage")
 		return
 	end
 	assert(st.type == "file", "candidate path must be a regular file or directory: " .. raw_path)
@@ -682,7 +729,7 @@ local function stage_candidate(raw_path: string?, base_dir: string, stage_dir: s
 	if #keep == 1 then
 		target_rel = climb.validate_keep_path(keep[1])
 	else
-		climb.overlay_keep_files(base_dir, stage_dir, keep)
+		climb.overlay_keep_files(base_dir, stage_dir, keep, "stage")
 		local cand_base = resolved:match("([^/]+)$")
 		local matched = {}
 		for _, k in keep do
@@ -1113,7 +1160,63 @@ function climb.build_worker_prompt(plan: Plan, starting_score: number, target: n
 	)
 end
 
-local verify_seq = 0
+local function stage_eval_dirs(base_dir: string, scratch_parent: string): (string, string)
+	local sources = {}
+	for _, entry in host.list(base_dir) or {} do
+		local bare = (entry:gsub("/$", ""))
+		if not ALWAYS_EXCLUDED[bare] then
+			table.insert(sources, quoted(base_dir .. "/" .. bare))
+		end
+	end
+	local copy_stmt = if #sources > 0
+		then ("(cp -a --reflink=auto -- %s \"$vdir/\" 2>/dev/null || cp -a -- %s \"$vdir/\") && "):format(
+			table.concat(sources, " "),
+			table.concat(sources, " ")
+		)
+		else ""
+	local cmd = (
+		"set -e; mkdir -p -- %s; "
+		.. "vdir=$(mktemp -d %s/verify-XXXXXX); "
+		.. "etmp=$(mktemp -d %s/eval-tmp-XXXXXX); "
+		.. "trap 'rm -rf -- \"$vdir\" \"$etmp\"' EXIT; "
+		.. "%s"
+		.. "find \"$vdir\" -mindepth 1 \\( %s \\) -prune -exec rm -rf {} +; "
+		.. "chmod -R u+rwX -- \"$vdir\"; "
+		.. "trap - EXIT; "
+		.. "printf '%%s\\n%%s\\n' \"$vdir\" \"$etmp\""
+	):format(
+		quoted(scratch_parent),
+		quoted(scratch_parent),
+		quoted(scratch_parent),
+		copy_stmt,
+		EXCLUDE_FIND_EXPR
+	)
+	local res = host.sh(cmd, { timeout = 300, split = true })
+	if res.code ~= 0 then
+		error("stage_eval_dirs failed: " .. trim(res.err or res.out), 0)
+	end
+	local lines = {}
+	for ln in (res.out or ""):gmatch("[^\r\n]+") do
+		table.insert(lines, ln)
+	end
+	assert(#lines >= 2 and lines[1] ~= "" and lines[2] ~= "", "stage_eval_dirs returned unexpected output")
+	return lines[1], lines[2]
+end
+
+local function cleanup_eval_dirs(verify_dir: string?, eval_tmp: string?)
+	local targets = {}
+	if verify_dir then
+		table.insert(targets, quoted(verify_dir))
+	end
+	if eval_tmp then
+		table.insert(targets, quoted(eval_tmp))
+	end
+	if #targets == 0 then
+		return
+	end
+	local joined = table.concat(targets, " ")
+	host.sh(("chmod -R u+rwX -- %s 2>/dev/null || true; rm -rf -- %s"):format(joined, joined), { timeout = 60 })
+end
 
 function climb.evaluate_clean(
 	base_dir: string,
@@ -1123,78 +1226,96 @@ function climb.evaluate_clean(
 	scratch_parent: string,
 	timeout_secs: number,
 	min_score: number?,
-	max_score: number?
+	max_score: number?,
+	eval_opts: EvalOptions?
 ): EvalOutcome
 	assert(#keep > 0, "keep must be non-empty")
 	assert(timeout_secs >= 1, "timeout_secs must be >= 1")
-	verify_seq += 1
-	local tag = ("%d-%d"):format(now_ms(), verify_seq)
-	local verify_dir = scratch_parent .. "/verify-" .. tag
-	local eval_tmp = scratch_parent .. "/eval-tmp-" .. tag
+	local verify_dir: string? = nil
+	local eval_tmp: string? = nil
 	local started = os.clock()
-	local staged, stage_err = pcall(function()
-		copy_clean_tree(base_dir, verify_dir, nil)
-		host.sh({ "chmod", "-R", "u+rwX", "--", verify_dir }, { timeout = 60 })
-		climb.overlay_keep_files(candidate_dir, verify_dir, keep)
-		mkdir_p(eval_tmp)
+	local network = if eval_opts ~= nil and eval_opts.network ~= nil then eval_opts.network else true
+	local ok_all, result_or_err = host.try(function(): EvalOutcome
+		local staged, vdir, etmp = pcall(stage_eval_dirs, base_dir, scratch_parent)
+		if not staged then
+			return {
+				ok = false,
+				duration_ms = math.floor((os.clock() - started) * 1000),
+				output_tail = "",
+				error = tostring(vdir),
+			}
+		end
+		verify_dir = vdir
+		eval_tmp = etmp
+
+		local overlaid, overlay_err = pcall(climb.overlay_keep_files, candidate_dir, vdir, keep, "stage")
+		if not overlaid then
+			return {
+				ok = false,
+				duration_ms = math.floor((os.clock() - started) * 1000),
+				output_tail = "",
+				error = tostring(overlay_err),
+			}
+		end
+
+		local env: { [string]: string } = {}
+		if eval_opts ~= nil and eval_opts.env ~= nil then
+			for k, v in eval_opts.env do
+				env[k] = v
+			end
+		end
+		env.CLIMB_VERIFY = "1"
+		env.GIT_CEILING_DIRECTORIES = vdir
+		env.TMPDIR = etmp
+		env.TMP = etmp
+		env.TEMP = etmp
+
+		local res = host.sh(eval_command, {
+			cwd = vdir,
+			timeout = timeout_secs,
+			split = true,
+			network = network,
+			env = env,
+		})
+		local duration_ms = math.floor((os.clock() - started) * 1000)
+		local out_txt = trim(res.out or "")
+		local err_txt = trim(res.err or "")
+		local combined = if out_txt ~= "" and err_txt ~= "" then err_txt .. "\n" .. out_txt
+			elseif out_txt ~= "" then out_txt else err_txt
+		local tail = tail_chars(combined, OUTPUT_TAIL_MAX)
+		local err_msg: string? = if res.timed_out
+			then ("evaluator timed out after %ds\n%s"):format(timeout_secs, tail)
+			elseif res.code ~= 0 then ("evaluator exited %s\n%s"):format(tostring(res.code), tail)
+			else nil
+		if err_msg then
+			return { ok = false, duration_ms = duration_ms, output_tail = tail, error = err_msg }
+		end
+		local score = climb.parse_score(res.out or "")
+		if score == nil then
+			return {
+				ok = false,
+				duration_ms = duration_ms,
+				output_tail = tail,
+				error = "evaluator exited 0 but printed no finite numeric score\n" .. tail,
+			}
+		end
+		if not climb.score_in_bounds(score, min_score, max_score) then
+			local lo = if min_score ~= nil then climb.format_score(min_score) else "-1e100"
+			local hi = if max_score ~= nil then climb.format_score(max_score) else "1e100"
+			return {
+				ok = false,
+				duration_ms = duration_ms,
+				output_tail = tail,
+				error = ("score %s outside valid bounds [%s, %s]\n%s"):format(climb.format_score(score), lo, hi, tail),
+			}
+		end
+		return { ok = true, score = score, duration_ms = duration_ms, output_tail = tail }
 	end)
-	if not staged then
-		remove_tree(verify_dir)
-		remove_tree(eval_tmp)
-		return {
-			ok = false,
-			duration_ms = math.floor((os.clock() - started) * 1000),
-			output_tail = "",
-			error = tostring(stage_err),
-		}
+	cleanup_eval_dirs(verify_dir, eval_tmp)
+	if not ok_all then
+		error(result_or_err, 0)
 	end
-	local res = host.sh(eval_command, {
-		cwd = verify_dir,
-		timeout = timeout_secs,
-		split = true,
-		env = {
-			CLIMB_VERIFY = "1",
-			GIT_CEILING_DIRECTORIES = verify_dir,
-			TMPDIR = eval_tmp,
-			TMP = eval_tmp,
-			TEMP = eval_tmp,
-		},
-	})
-	local duration_ms = math.floor((os.clock() - started) * 1000)
-	remove_tree(verify_dir)
-	remove_tree(eval_tmp)
-	local out_txt = trim(res.out or "")
-	local err_txt = trim(res.err or "")
-	local combined = if out_txt ~= "" and err_txt ~= "" then err_txt .. "\n" .. out_txt
-		elseif out_txt ~= "" then out_txt else err_txt
-	local tail = tail_chars(combined, OUTPUT_TAIL_MAX)
-	local err_msg: string? = if res.timed_out
-		then ("evaluator timed out after %ds\n%s"):format(timeout_secs, tail)
-		elseif res.code ~= 0 then ("evaluator exited %s\n%s"):format(tostring(res.code), tail)
-		else nil
-	if err_msg then
-		return { ok = false, duration_ms = duration_ms, output_tail = tail, error = err_msg }
-	end
-	local score = climb.parse_score(res.out or "")
-	if score == nil then
-		return {
-			ok = false,
-			duration_ms = duration_ms,
-			output_tail = tail,
-			error = "evaluator exited 0 but printed no finite numeric score\n" .. tail,
-		}
-	end
-	if not climb.score_in_bounds(score, min_score, max_score) then
-		local lo = if min_score ~= nil then climb.format_score(min_score) else "-1e100"
-		local hi = if max_score ~= nil then climb.format_score(max_score) else "1e100"
-		return {
-			ok = false,
-			duration_ms = duration_ms,
-			output_tail = tail,
-			error = ("score %s outside valid bounds [%s, %s]\n%s"):format(climb.format_score(score), lo, hi, tail),
-		}
-	end
-	return { ok = true, score = score, duration_ms = duration_ms, output_tail = tail }
+	return result_or_err
 end
 
 local function validate_score_bounds(min_score: number?, max_score: number?)
@@ -1219,6 +1340,8 @@ local function validate_plan(plan: Plan)
 		plan.keep[i] = norm
 	end
 	assert(type(plan.eval_command) == "string" and trim(plan.eval_command) ~= "", "eval must not be empty")
+	assert(plan.eval_network == nil or type(plan.eval_network) == "boolean", "eval_network must be a boolean")
+	plan.eval_env = normalize_eval_env(plan.eval_env)
 	validate_score_bounds(plan.min_score, plan.max_score)
 	assert(climb.score_in_bounds(plan.baseline_score, plan.min_score, plan.max_score), "baseline_score outside valid bounds")
 	assert(plan.eval_timeout_secs >= 1, "eval_timeout_secs must be >= 1")
@@ -1320,9 +1443,9 @@ end
 local function promote_incumbent(state_dir: string, source_dir: string, keep: { string }, apply: boolean)
 	local best_dir = state_dir .. "/best"
 	mkdir_p(best_dir)
-	climb.overlay_keep_files(source_dir, best_dir, keep)
+	climb.overlay_keep_files(source_dir, best_dir, keep, "checkpoint")
 	if apply then
-		climb.overlay_keep_files(source_dir, host.cwd, keep)
+		climb.overlay_keep_files(source_dir, host.cwd, keep, "apply")
 	end
 end
 
@@ -1355,6 +1478,7 @@ local function run_worker_process(
 	effort: string?,
 	leg_max_seconds: number,
 	context_window: number,
+	eval_wait_secs: number,
 	rates: TokenRates?
 ): string
 	local leg_prefix = ("[leg %02d] "):format(leg_number)
@@ -1373,7 +1497,7 @@ local function run_worker_process(
 	M.model = model
 	M.effort = effort or M.effort
 	M.compact_at = math.max(M.compact_at or 150000, math.floor(context_window * 0.85))
-	M.call_seconds = 600
+	M.call_seconds = math.max(600, eval_wait_secs + 30)
 	M.wait = nil
 	M.before_finish = nil
 	M.agent_before_finish = nil
@@ -1394,7 +1518,7 @@ local function run_worker_process(
 			req_id = req_id,
 			staged_rel = staged_rel,
 		})
-		local resp = wait_json_file(ipc_dir .. "/resp-" .. req_id .. ".json", plan.eval_timeout_secs + 120, 0.02)
+		local resp = wait_json_file(ipc_dir .. "/resp-" .. req_id .. ".json", eval_wait_secs, 0.02)
 		remove_tree(stage_dir)
 		if not resp then
 			error("climb_eval timed out waiting for host evaluator", 0)
@@ -1523,6 +1647,19 @@ end
 function climb.bind(M: any)
 	local api = {}
 
+	local function resolve_eval_opts(
+		plan_net: boolean?,
+		opt_net: boolean?,
+		plan_env: { [string]: string }?,
+		opt_env: { [string]: string }?
+	): EvalOptions
+		local network = if opt_net ~= nil then opt_net elseif plan_net ~= nil then plan_net else (M.shell_network ~= false)
+		return {
+			network = network,
+			env = merge_eval_env(plan_env, opt_env),
+		}
+	end
+
 	function api.init(opts: { [string]: any })
 		assert(type(opts) == "table", "climb.init expects an options table")
 		local state_dir = normalize_state_dir(opts.state_dir)
@@ -1545,11 +1682,15 @@ function climb.bind(M: any)
 		local min_score: number? = if opts.min_score ~= nil then opts.min_score else nil
 		local max_score: number? = if opts.max_score ~= nil then opts.max_score else nil
 		validate_score_bounds(min_score, max_score)
+		local eval_network: boolean? = if opts.eval_network ~= nil then opts.eval_network else nil
+		assert(eval_network == nil or type(eval_network) == "boolean", "eval_network must be a boolean")
+		local eval_env = normalize_eval_env(opts.eval_env)
+		local init_eval_opts = resolve_eval_opts(eval_network, nil, eval_env, nil)
 
 		local base_dir = state_dir .. "/base"
 		copy_clean_tree(host.cwd, base_dir, state_dir)
 
-		local baseline = climb.evaluate_clean(base_dir, base_dir, keep, trim(opts.eval), host.copies, eval_timeout, min_score, max_score)
+		local baseline = climb.evaluate_clean(base_dir, base_dir, keep, trim(opts.eval), host.copies, eval_timeout, min_score, max_score, init_eval_opts)
 		if not baseline.ok or baseline.score == nil then
 			remove_tree(base_dir)
 			error("climb.init baseline eval failed: " .. tostring(baseline.error), 0)
@@ -1577,6 +1718,8 @@ function climb.bind(M: any)
 			min_score = min_score,
 			max_score = max_score,
 			eval_timeout_secs = eval_timeout,
+			eval_network = eval_network,
+			eval_env = eval_env,
 			leg_max_requests = opts.leg_max_requests,
 			max_requests = opts.max_requests,
 			leg_max_output_tokens = opts.leg_max_output_tokens,
@@ -1594,7 +1737,7 @@ function climb.bind(M: any)
 		end
 		local best_dir = state_dir .. "/best"
 		mkdir_p(best_dir)
-		climb.overlay_keep_files(base_dir, best_dir, keep)
+		climb.overlay_keep_files(base_dir, best_dir, keep, "checkpoint")
 		write_json_atomic(state_dir .. "/plan.json", plan)
 
 		local state: RunState = {
@@ -1615,31 +1758,42 @@ function climb.bind(M: any)
 		local state_dir = normalize_state_dir(state_dir_opt)
 		local plan = load_plan(state_dir)
 		local which = if target == nil or target == "" then "best" else target
-		local cand_dir: string
 		local cleanup_dir: string? = nil
-		if which == "best" then
-			cand_dir = state_dir .. "/best"
-		elseif which == "workspace" then
-			cand_dir = host.cwd
-		else
-			local resolved = if which:sub(1, 1) == "/" then which else host.cwd .. "/" .. which
-			local st = host.stat(resolved)
-			assert(st, "candidate path not found: " .. which)
-			if st.type == "dir" then
-				cand_dir = resolved
+		local eval_opts = resolve_eval_opts(plan.eval_network, nil, plan.eval_env, nil)
+		local ok_ev, outcome_or_err = host.try(function(): EvalOutcome
+			local cand_dir: string
+			if which == "best" then
+				cand_dir = state_dir .. "/best"
+			elseif which == "workspace" then
+				cand_dir = host.cwd
 			else
-				local stage = host.copies .. "/climb-eval-stage-" .. tostring(now_ms())
-				cleanup_dir = stage
-				stage_candidate(which, host.cwd, stage, plan.keep)
-				cand_dir = stage
+				local resolved = if which:sub(1, 1) == "/" then which else host.cwd .. "/" .. which
+				local st = host.stat(resolved)
+				assert(st, "candidate path not found: " .. which)
+				if st.type == "dir" then
+					cand_dir = resolved
+				else
+					local mk = host.sh(("mkdir -p -- %s && mktemp -d %s/climb-eval-stage-XXXXXX"):format(
+						quoted(host.copies), quoted(host.copies)), { timeout = 30, split = true })
+					assert(mk.code == 0, "mktemp failed for eval stage: " .. trim(mk.err or mk.out))
+					local stage = trim(mk.out or "")
+					assert(stage ~= "", "mktemp returned empty stage path")
+					cleanup_dir = stage
+					stage_candidate(which, host.cwd, stage, plan.keep)
+					cand_dir = stage
+				end
 			end
-		end
-		local outcome = climb.evaluate_clean(
-			state_dir .. "/base", cand_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-			plan.min_score, plan.max_score)
+			return climb.evaluate_clean(
+				state_dir .. "/base", cand_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+				plan.min_score, plan.max_score, eval_opts)
+		end)
 		if cleanup_dir then
 			remove_tree(cleanup_dir)
 		end
+		if not ok_ev then
+			error(outcome_or_err, 0)
+		end
+		local outcome = outcome_or_err
 		return {
 			target = which,
 			ok = outcome.ok,
@@ -1690,6 +1844,16 @@ function climb.bind(M: any)
 		local worker_effort = if type(opts.effort) == "string" then opts.effort else M.effort
 		local referee_effort = if type(opts.referee_effort) == "string" then opts.referee_effort else "medium"
 		local referee_model_override = if type(opts.referee_model) == "string" and opts.referee_model ~= "" then opts.referee_model else nil
+		local run_eval_net: boolean? = if opts.eval_network ~= nil then opts.eval_network else nil
+		assert(run_eval_net == nil or type(run_eval_net) == "boolean", "eval_network must be a boolean")
+		local run_eval_opts = resolve_eval_opts(plan.eval_network, run_eval_net, plan.eval_env, normalize_eval_env(opts.eval_env))
+		local max_concurrent_evals: number? = nil
+		if opts.max_concurrent_evals ~= nil then
+			assert(type(opts.max_concurrent_evals) == "number" and opts.max_concurrent_evals >= 1, "max_concurrent_evals must be >= 1")
+			max_concurrent_evals = math.floor(opts.max_concurrent_evals)
+		end
+		local eval_slots = if max_concurrent_evals ~= nil then math.min(workers, max_concurrent_evals) else workers
+		local eval_wait_secs = math.ceil(workers / eval_slots) * plan.eval_timeout_secs + 120
 
 		local models: { string } = {}
 		if type(opts.models) == "string" and opts.models ~= "" then
@@ -1722,7 +1886,7 @@ function climb.bind(M: any)
 			for idx, seed_dir in opts.seed_dirs do
 				local ev = climb.evaluate_clean(
 					base_dir, seed_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-					plan.min_score, plan.max_score)
+					plan.min_score, plan.max_score, run_eval_opts)
 				assert(ev.ok and ev.score ~= nil, ("seed #%d (%s) failed eval: %s"):format(idx, tostring(seed_dir), tostring(ev.error)))
 				local h = climb.hash_keep_files(seed_dir, plan.keep)
 				host.log(("climb: verified seed #%d (%s) -> %s%s")
@@ -1741,12 +1905,12 @@ function climb.bind(M: any)
 			mkdir_p(ibest)
 			local init_score, init_hash
 			if #verified_seeds == 0 then
-				climb.overlay_keep_files(best_dir, ibest, plan.keep)
+				climb.overlay_keep_files(best_dir, ibest, plan.keep, "checkpoint")
 				init_score = state.incumbent_score
 				init_hash = climb.hash_keep_files(ibest, plan.keep)
 			else
 				local seed = verified_seeds[((island_id - 1) % #verified_seeds) + 1]
-				climb.overlay_keep_files(seed.dir, ibest, plan.keep)
+				climb.overlay_keep_files(seed.dir, ibest, plan.keep, "checkpoint")
 				init_score = seed.score
 				init_hash = seed.hash
 			end
@@ -1776,6 +1940,31 @@ function climb.bind(M: any)
 
 		local children: { [number]: ChildEntry } = {}
 		local active_spawns = 0
+		local eval_queue: { PendingEval } = {}
+		local active_evals = 0
+
+		local function can_spawn_eval(): boolean
+			if active_spawns >= MAX_ACTIVE_SPAWNS then
+				return false
+			end
+			return max_concurrent_evals == nil or active_evals < max_concurrent_evals
+		end
+
+		local function dispatch_queued_evals()
+			while #eval_queue > 0 and can_spawn_eval() do
+				local item = table.remove(eval_queue, 1) :: PendingEval
+				local stage_copy = item.stage_dir
+				local eval_child = host.spawn(function()
+					return json.encode(climb.evaluate_clean(
+						base_dir, stage_copy, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
+						plan.min_score, plan.max_score, run_eval_opts))
+				end)
+				active_spawns += 1
+				active_evals += 1
+				item.leg.eval_children[eval_child] = true
+				children[eval_child] = { kind = "eval", leg = item.leg, req_id = item.req_id, stage_dir = stage_copy }
+			end
+		end
 
 		local function live_caps(): (number?, number?, number?, number?)
 			local ok_disk, disk = pcall(load_plan, state_dir)
@@ -1897,7 +2086,7 @@ function climb.bind(M: any)
 			remove_tree(host_leg)
 			mkdir_p(host_leg)
 			copy_clean_tree(base_dir, work_dir, nil)
-			climb.overlay_keep_files(assignment.seed_dir, work_dir, plan.keep)
+			climb.overlay_keep_files(assignment.seed_dir, work_dir, plan.keep, "seed")
 			local seed_hash = climb.hash_keep_files(work_dir, plan.keep)
 
 			local unit = unit_pad(plan.unit)
@@ -1915,7 +2104,7 @@ function climb.bind(M: any)
 
 			local leg_ctx_window = context_window_override or climb.default_context_window(assignment.model)
 			local child_id = host.spawn({ cwd = work_dir }, run_worker_process,
-				M, leg_number, plan, assignment.starting_score, target_hint, assignment.model, worker_effort, leg_max_seconds, leg_ctx_window, rates)
+				M, leg_number, plan, assignment.starting_score, target_hint, assignment.model, worker_effort, leg_max_seconds, leg_ctx_window, eval_wait_secs, rates)
 			active_spawns += 1
 			local now = os.clock()
 			local leg: ActiveLeg = {
@@ -2067,7 +2256,7 @@ function climb.bind(M: any)
 					continue
 				end
 				local req_id: string? = name:match("^req%-(.+)%.json$")
-				if not req_id or active_spawns >= MAX_ACTIVE_SPAWNS then
+				if not req_id then
 					continue
 				end
 				local claim_path = ipc .. "/proc-" .. req_id .. ".json"
@@ -2090,20 +2279,14 @@ function climb.bind(M: any)
 				local stage_copy = leg.host_leg_dir .. "/eval-stage-" .. req_id
 				remove_tree(stage_copy)
 				mkdir_p(stage_copy)
-				local ok_cp, cp_err = pcall(climb.overlay_keep_files, cand_dir :: string, stage_copy, plan.keep)
+				local ok_cp, cp_err = pcall(climb.overlay_keep_files, cand_dir :: string, stage_copy, plan.keep, "stage")
 				if not ok_cp then
 					remove_tree(stage_copy)
 					write_json_atomic(ipc .. "/resp-" .. req_id .. ".json", { ok = false, error = tostring(cp_err) })
 					continue
 				end
-				local eval_child = host.spawn(function()
-					return json.encode(climb.evaluate_clean(
-						base_dir, stage_copy, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-						plan.min_score, plan.max_score))
-				end)
-				active_spawns += 1
-				leg.eval_children[eval_child] = true
-				children[eval_child] = { kind = "eval", leg = leg, req_id = req_id, stage_dir = stage_copy }
+				table.insert(eval_queue, { leg = leg, req_id = req_id, stage_dir = stage_copy })
+				dispatch_queued_evals()
 			end
 			return has_finish
 		end
@@ -2251,9 +2434,10 @@ function climb.bind(M: any)
 			end
 		end
 
-		local function handle_eval_done(child_id: number, entry: EvalChild, ok: boolean, text: string)
+		local function handle_eval_done(child_id: number, entry: EvalChild, ok: boolean, text: string, allow_dispatch: boolean)
 			local leg = entry.leg
 			leg.eval_children[child_id] = nil
+			active_evals = math.max(0, active_evals - 1)
 			local parsed = if ok then decode_table(text) else nil
 			local outcome: EvalOutcome = if parsed
 				then (parsed :: any)
@@ -2270,7 +2454,7 @@ function climb.bind(M: any)
 				if leg.leg_best_score == nil or climb.is_better(plan.direction, score, leg.leg_best_score) then
 					local cp_dir = leg.host_leg_dir .. "/best_candidate"
 					mkdir_p(cp_dir)
-					climb.overlay_keep_files(entry.stage_dir, cp_dir, plan.keep)
+					climb.overlay_keep_files(entry.stage_dir, cp_dir, plan.keep, "checkpoint")
 					leg.leg_best_score = score
 					write_json_atomic(leg.host_leg_dir .. "/best_score.json", { score = score })
 					improved_leg = true
@@ -2316,6 +2500,9 @@ function climb.bind(M: any)
 				})
 			end
 			remove_tree(entry.stage_dir)
+			if allow_dispatch then
+				dispatch_queued_evals()
+			end
 		end
 
 		local function handle_referee_done(entry: RefereeChild, ok: boolean, text: string)
@@ -2397,6 +2584,16 @@ function climb.bind(M: any)
 				end
 			end
 
+			local remaining_queue: { PendingEval } = {}
+			for _, item in eval_queue do
+				if item.leg == leg then
+					remove_tree(item.stage_dir)
+				else
+					table.insert(remaining_queue, item)
+				end
+			end
+			eval_queue = remaining_queue
+
 			while next(leg.eval_children) ~= nil do
 				local eid, eok, etxt = host.wait(plan.eval_timeout_secs + 10, leg.eval_children)
 				if not eid then
@@ -2406,7 +2603,7 @@ function climb.bind(M: any)
 				children[eid] = nil
 				active_spawns -= 1
 				if eentry and eentry.kind == "eval" then
-					handle_eval_done(eid, eentry, eok, etxt)
+					handle_eval_done(eid, eentry, eok, etxt, false)
 				end
 			end
 
@@ -2439,10 +2636,37 @@ function climb.bind(M: any)
 			local best_hash: string? = nil
 
 			local cp_dir = leg.host_leg_dir .. "/best_candidate"
-			if host.stat(cp_dir) then
+			local has_cp = host.stat(cp_dir) ~= nil
+			local ok_wh, work_hash = pcall(climb.hash_keep_files, leg.work_dir, plan.keep)
+			local need_work_eval = ok_wh and work_hash ~= leg.seed_hash
+			if max_concurrent_evals ~= nil and (has_cp or need_work_eval) then
+				while active_evals >= max_concurrent_evals do
+					local eval_set: { [number]: boolean } = {}
+					for cid, centry in children do
+						if centry.kind == "eval" then
+							eval_set[cid] = true
+						end
+					end
+					if next(eval_set) == nil then
+						break
+					end
+					local eid, eok, etxt = host.wait(plan.eval_timeout_secs + 10, eval_set)
+					if not eid then
+						break
+					end
+					local eentry = children[eid]
+					children[eid] = nil
+					active_spawns -= 1
+					if eentry and eentry.kind == "eval" then
+						handle_eval_done(eid, eentry, eok, etxt, false)
+					end
+				end
+			end
+
+			if has_cp then
 				local ev = climb.evaluate_clean(
 					base_dir, cp_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-					plan.min_score, plan.max_score)
+					plan.min_score, plan.max_score, run_eval_opts)
 				if ev.ok and ev.score ~= nil then
 					best_score = ev.score
 					best_source = cp_dir
@@ -2450,17 +2674,17 @@ function climb.bind(M: any)
 				end
 			end
 
-			local ok_wh, work_hash = pcall(climb.hash_keep_files, leg.work_dir, plan.keep)
-			if ok_wh and work_hash ~= leg.seed_hash and work_hash ~= best_hash then
+			if need_work_eval and work_hash ~= best_hash then
 				local ev = climb.evaluate_clean(
 					base_dir, leg.work_dir, plan.keep, plan.eval_command, host.copies, plan.eval_timeout_secs,
-					plan.min_score, plan.max_score)
+					plan.min_score, plan.max_score, run_eval_opts)
 				if ev.ok and ev.score ~= nil and (best_score == nil or climb.is_better(plan.direction, ev.score, best_score)) then
 					best_score = ev.score
 					best_source = leg.work_dir
 					best_hash = work_hash
 				end
 			end
+			dispatch_queued_evals()
 
 			local total_leg_usage = leg_usage(leg, rates)
 			if worker_error ~= nil and total_leg_usage.requests == 0 and best_score == nil then
@@ -2489,7 +2713,7 @@ function climb.bind(M: any)
 				local beat_seed = climb.is_better(plan.direction, best_score, leg.starting_score)
 				local already_isl = scores_equal(best_score, isl.best_score) and best_hash == isl.best_hash and beat_seed
 				if ((swarm_mode == "isolated" or beat_seed) and climb.is_better(plan.direction, best_score, isl.best_score)) or already_isl then
-					climb.overlay_keep_files(best_source, island_best_dir(state_dir, isl.island), plan.keep)
+					climb.overlay_keep_files(best_source, island_best_dir(state_dir, isl.island), plan.keep, "checkpoint")
 					isl.best_score = best_score
 					isl.best_hash = best_hash
 					improved_island = true
@@ -2547,7 +2771,12 @@ function climb.bind(M: any)
 		end
 
 		local function cleanup_all()
+			local ids: { number } = {}
 			for id in children do
+				table.insert(ids, id)
+			end
+			table.sort(ids)
+			for _, id in ids do
 				host.stop(id)
 			end
 			while next(children) ~= nil do
@@ -2558,6 +2787,11 @@ function climb.bind(M: any)
 				children[id] = nil
 				active_spawns = math.max(0, active_spawns - 1)
 			end
+			for _, item in eval_queue do
+				remove_tree(item.stage_dir)
+			end
+			eval_queue = {}
+			active_evals = 0
 			for i, slot in slots do
 				if slot.phase == "running" then
 					cleanup_leg_dirs(slot.leg)
@@ -2593,12 +2827,13 @@ function climb.bind(M: any)
 							if entry.kind == "hint" then
 								handle_hint_done(entry, child_ok, child_text)
 							elseif entry.kind == "eval" then
-								handle_eval_done(id, entry, child_ok, child_text)
+								handle_eval_done(id, entry, child_ok, child_text, true)
 							elseif entry.kind == "referee" then
 								handle_referee_done(entry, child_ok, child_text)
 							elseif entry.kind == "worker" then
 								finalize_leg(entry.slot_idx, entry.leg, child_ok, child_text)
 							end
+							dispatch_queued_evals()
 						end
 					end
 				else
@@ -2614,7 +2849,7 @@ function climb.bind(M: any)
 		end
 
 		if apply then
-			climb.overlay_keep_files(best_dir, host.cwd, plan.keep)
+			climb.overlay_keep_files(best_dir, host.cwd, plan.keep, "apply")
 		end
 
 		host.log(("climb: finished (workers=%d, mode=%s) · baseline = %s%s -> best = %s%s · %d leg(s), %d req, %d out tok")

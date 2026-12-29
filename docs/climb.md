@@ -43,6 +43,8 @@ and `state.json`.
 | `targets` | no | `{}` | Optional strictly monotonic milestone overrides |
 | `min_score` / `max_score` | no | `±1e100` | Optional valid score bounds; out-of-range evaluations are rejected and stretch targets are clamped |
 | `eval_timeout_secs` | no | `180` | Per-evaluation timeout in seconds |
+| `eval_network` | no | `M.shell_network` | Allow or block network sockets inside evaluator commands |
+| `eval_env` | no | unset | Extra environment variables for evaluator commands (reserved `CLIMB_VERIFY`, `GIT_CEILING_DIRECTORIES`, `TMPDIR`, `TMP`, `TEMP` cannot be overridden) |
 | `state_dir` | no | `".hx/climb"` | Host state directory, always excluded from worker copies |
 
 Accepted evaluator score formats (last matching line in stdout): `SCORE: <num>`,
@@ -72,6 +74,9 @@ Runs single-agent relays (`workers = 1`) or asynchronous parallel swarms (`worke
 | `min_calls_before_referee` | `8` | Minimum worker tool steps before referee checks can fire |
 | `context_window` | model default | Context window size used for +5% check cadence, +10% stall headroom, and raising worker `M.compact_at` |
 | `seed_dirs` | `{}` | Optional external checkpoint directories verified against `base/` before launch |
+| `eval_network` | plan / `M.shell_network` | Override evaluator network access for this run |
+| `eval_env` | plan / unset | Extra environment variables merged over plan `eval_env` for evaluator commands |
+| `max_concurrent_evals` | unlimited | Cap concurrently running host evaluations using a FIFO queue |
 | `apply` | `true` | Copy winning `best/` `keep` files back into the repository working tree |
 
 Editing total caps in `<state_dir>/plan.json` takes effect at the next leg acquisition and pool
