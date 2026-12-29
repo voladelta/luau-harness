@@ -95,6 +95,6 @@ class WallPolicy {
 [[nodiscard]] std::vector<int> usable_cpus();
 void pin_cpus(const std::vector<int>& cpus);
 
-}  // namespace hx
+}
 
-#endif  // HX_SANDBOX_H_
+#endif

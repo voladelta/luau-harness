@@ -234,7 +234,7 @@ const char* kind_of(mode_t mode) {
     return "device";
 }
 
-}  // namespace
+}
 
 int read_file_lua(lua_State* L, double deadline) {
     const char* path = check_cstring(L, 1);
@@ -526,4 +526,4 @@ int l_walk(lua_State* L) {
     return 1;
 }
 
-}  // namespace hx
+}

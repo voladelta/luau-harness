@@ -1,4 +1,3 @@
--- clean-reset relay and parallel swarm hill-climbing harness
 --!strict
 
 export type Direction = "minimize" | "maximize"

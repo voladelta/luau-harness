@@ -68,6 +68,6 @@ void wait_for(std::span<pollfd> fds, double seconds) noexcept;
 void kill_descendants(std::span<const pid_t> spared = {}) noexcept;
 void reap_exited() noexcept;
 
-}  // namespace hx
+}
 
-#endif  // HX_HOST_INTERNAL_H_
+#endif

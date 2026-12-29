@@ -350,7 +350,6 @@ using Secrets = std::map<std::string, std::string, std::less<>>;
 Secrets take_secrets(const std::vector<std::string>& key_envs, const std::vector<std::string>& keep) {
     Secrets secrets;
     std::vector<std::pair<std::string, char*>> doomed;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     for (char* const* entry = environ; *entry != nullptr; ++entry) {
         const std::string_view text(*entry);
         const std::size_t equals = text.find('=');
@@ -644,7 +643,7 @@ void merge_endpoint_pairs(std::vector<Endpoint>& dest, const std::vector<std::st
     merge_endpoints(dest, layer);
 }
 
-}  // namespace
+}
 
 std::string_view usage() noexcept {
     return kUsage;
@@ -850,4 +849,4 @@ std::optional<std::string> read_script(const Options& options) {
     return std::move(*script);
 }
 
-}  // namespace hx
+}

@@ -17,6 +17,6 @@ int run_module(HostConfig config, const Sandbox& sandbox, std::string_view sourc
 
 int run_loop(HostConfig config, const Sandbox& sandbox, bool built_in);
 
-}  // namespace hx
+}
 
-#endif  // HX_VM_H_
+#endif

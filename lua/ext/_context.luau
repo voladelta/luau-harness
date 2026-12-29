@@ -1,4 +1,3 @@
--- Turn indexing, context edits, calibrated budget tracking and prefix reuse
 --!strict
 
 type Part = { type: string, text: string?, data: string?, mime_type: string? }

@@ -22,6 +22,6 @@ inline constexpr std::pair<std::string_view, std::string_view> kSkills[] = {
 inline constexpr std::array<std::pair<std::string_view, std::string_view>, @HX_INIT_COUNT@> kInitializers = {{
 @HX_INITIALIZERS@}};
 
-}  // namespace hx
+}
 
-#endif  // HX_EMBEDDED_H_
+#endif

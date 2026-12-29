@@ -1,4 +1,3 @@
--- File resolution and revision-based loading
 --!strict
 
 local M = {}

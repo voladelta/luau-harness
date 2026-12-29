@@ -336,7 +336,7 @@ int report(const char* message, int status) noexcept {
 volatile std::sig_atomic_t permission_worker = 0;
 
 // NOLINTNEXTLINE(misc-const-correctness)
-void forward_permission_signal(int sig, siginfo_t* info, void* /*context*/) {
+void forward_permission_signal(int sig, siginfo_t* info, void*) {
     const int error = errno;
     if (permission_worker > 0 && info->si_code != SI_KERNEL) {
         static_cast<void>(kill(permission_worker, sig));
@@ -586,11 +586,10 @@ int run(const std::vector<std::string_view>& argv) {
     return run_worker(options, project);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     try {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
         return run(std::vector<std::string_view>(argv + std::min(argc, 1), argv + argc));
     } catch (const UsageError& error) {
         return report(error.what(), kExitUsage);

@@ -1,25 +1,3 @@
-# Checks follow the C++ Core Guidelines and the CERT rules. Each exclusion has its reason:
-#
-#   *-vararg, *-pointer-arithmetic, *-array-to-pointer-decay, *-union-access
-#       the Lua, libcurl and POSIX C interfaces are variadic and pointer-based
-#   signed-bitwise
-#       POSIX open, fcntl and poll flags are signed ints by interface
-#   *-magic-numbers, identifier-length, function-cognitive-complexity
-#       style preferences this code does not follow
-#   easily-swappable-parameters, use-trailing-return-type, use-ranges
-#       noise
-#   misc-include-cleaner
-#       does not understand the Luau umbrella headers
-#   misc-no-recursion
-#       the JSON encoder recurses to a bounded depth
-#   avoid-c-arrays
-#       luaL_Reg tables are C arrays by interface
-#   avoid-do-while, owning-memory
-#       triggered inside the Lua and libcurl macros
-#   avoid-unchecked-container-access
-#       indexes are checked where they are made; at() would throw through Lua's C frames
-#
-# A class whose copy is deleted cannot be moved either unless it says so, so it need not delete its moves too.
 Checks: >
   -*,
   bugprone-*,

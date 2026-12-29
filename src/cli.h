@@ -44,6 +44,6 @@ int init_project(bool full);
 [[nodiscard]] HostConfig build_host_config(const Options& options);
 [[nodiscard]] std::optional<std::string> read_script(const Options& options);
 
-}  // namespace hx
+}
 
-#endif  // HX_CLI_H_
+#endif

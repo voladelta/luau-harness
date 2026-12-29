@@ -43,7 +43,7 @@ std::string vertex_url(const std::string& project) {
     return std::format("{}/v1/projects/{}/locations/{}/publishers/google/models/", base, project, location);
 }
 
-}  // namespace
+}
 
 Provider resolve_provider(const Options& options) {
     const auto project = env_or("HX_VERTEX_PROJECT");
@@ -88,4 +88,4 @@ Provider resolve_provider(const Options& options) {
     return provider;
 }
 
-}  // namespace hx
+}

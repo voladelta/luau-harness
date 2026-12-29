@@ -1,4 +1,3 @@
--- Shared transport for DeepSeek tools
 --!strict
 
 local http: typeof(require("./_http")) = ext("_http")

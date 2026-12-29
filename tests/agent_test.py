@@ -3495,7 +3495,7 @@ end
         loop = os.path.join(self.project, ".hx", "loop.luau")
         source = read(loop)
         with open(loop, "w") as f:
-            f.write(source.replace("-- M.max_replies = 100", "M.layout_lines = 0"))
+            f.write(source.replace("return M", "M.layout_lines = 0\nreturn M"))
         done = self.run_hx("go", script=[say("ok")])
         self.assertNotIn("loop.luau", done.stderr)
         self.assertNotIn("main.c", self.model.requests[-1]["system_instruction"])
@@ -3518,12 +3518,13 @@ end
         done = self.run_hx("go", script=[say("ok")])
         self.assertEqual((done.returncode, done.stdout), (0, "ok\n"), done.stderr)
         with open(loop, "w") as f:
-            f.write(source.replace('-- M.max_replies = 100',
-                                   'M.model = "project-model"')
-                    .replace("-- local built_in_prompt", "local built_in_prompt")
-                    .replace("-- function M.system_prompt()", "function M.system_prompt()")
-                    .replace("-- \treturn built_in_prompt()", "\treturn built_in_prompt()")
-                    .replace("-- end", "end"))
+            f.write(source.replace("return M",
+                                   'M.model = "project-model"\n'
+                                   "local built_in_prompt = M.system_prompt\n"
+                                   "function M.system_prompt()\n"
+                                   '\treturn built_in_prompt() .. "\\n\\nRun `make check` before you report."\n'
+                                   "end\n"
+                                   "return M"))
         self.run_hx("go", script=[say("ok")])
         sent = self.model.requests[-1]
         self.assertEqual(sent["model"], "project-model")

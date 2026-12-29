@@ -1,4 +1,3 @@
--- Vertex AI streamGenerateContent requests and replies
 --!strict
 
 local vertex = {

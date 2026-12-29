@@ -239,7 +239,7 @@ int run_vm(HostConfig config, const Sandbox& sandbox, const Body& body) {
     return body(L);
 }
 
-}  // namespace
+}
 
 int run_module(HostConfig config, const Sandbox& sandbox, std::string_view source, const std::string& name) {
     return run_vm(std::move(config), sandbox, [&](lua_State* L) { return execute_module(L, source, name); });
@@ -249,4 +249,4 @@ int run_loop(HostConfig config, const Sandbox& sandbox, bool built_in) {
     return run_vm(std::move(config), sandbox, [&](lua_State* L) { return execute_loop(L, built_in); });
 }
 
-}  // namespace hx
+}

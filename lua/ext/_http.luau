@@ -1,4 +1,3 @@
--- what the built-in extensions that call a web API share: progress lines, error messages, retries, argument checks
 --!strict
 
 local M = {}

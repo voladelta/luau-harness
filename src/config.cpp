@@ -353,7 +353,7 @@ void print_layer(const ConfigLayer& layer) {
     for_each_field([&](const auto& field) { print_field(field.name, layer.*field.member); });
 }
 
-}  // namespace
+}
 
 bool is_empty(const ConfigLayer& layer) noexcept {
     return std::apply([&](const auto&... field) { return (!(layer.*field.member) && ...); }, kConfigFields);
@@ -482,4 +482,4 @@ int run_config(const ConfigAction& action, const std::optional<fs::path>& projec
     return 0;
 }
 
-}  // namespace hx
+}

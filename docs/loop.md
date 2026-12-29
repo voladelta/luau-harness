@@ -250,5 +250,4 @@ session and a restart with retained steps all derive their state from the result
 first result arrives, only results may follow until every call in that batch has an answer.
 
 An illegal operation raises and changes nothing, so an interrupt, a cut-off reply or a compaction cannot leave
-a history the API would reject. `tests/conversation_test.luau` checks this with a random walk over every
-operation in every state.
+a history the API would reject.

@@ -1,4 +1,3 @@
--- Argument checks shared by built-in extensions
 --!strict
 
 return function(fname: string, value: unknown, position: number, name: string, kind: string?, optional: boolean?)

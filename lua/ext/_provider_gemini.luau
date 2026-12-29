@@ -1,4 +1,3 @@
--- Gemini Interactions requests and replies
 --!strict
 
 local gemini = {

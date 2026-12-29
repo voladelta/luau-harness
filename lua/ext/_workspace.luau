@@ -1,4 +1,3 @@
--- Staged worker inputs and bounded text results
 --!strict
 
 local workspace = {}

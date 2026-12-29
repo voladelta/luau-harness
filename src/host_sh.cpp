@@ -121,7 +121,7 @@ void on_signal(int sig) {
     g_pending_signal = sig;
 }
 
-void on_alarm(int /*sig*/) {
+void on_alarm(int) {
     g_limit_expired = 1;
 }
 
@@ -390,7 +390,7 @@ std::optional<Wall> narrower_wall(lua_State* L, int idx, const std::vector<Rule>
     std::vector<Rule> rules = system_rules;
     std::vector<fs::path> inert;
     const auto allow = [&rules](Access access) {
-        return [&rules, access](int /*i*/, const char* path) {
+        return [&rules, access](int, const char* path) {
             rules.push_back({.path = path, .access = access, .required = true});
         };
     };
@@ -441,7 +441,7 @@ bool network_of(lua_State* L, int idx) {
     return allowed;
 }
 
-}  // namespace
+}
 
 double now() noexcept {
     timespec ts{};
@@ -741,4 +741,4 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
     return 1;
 }
 
-}  // namespace hx
+}

@@ -341,7 +341,7 @@ class VmResource final : public std::pmr::memory_resource {
         return block;
     }
 
-    void do_deallocate(void* block, std::size_t bytes, std::size_t /*alignment*/) override {
+    void do_deallocate(void* block, std::size_t bytes, [[maybe_unused]] std::size_t alignment) override {
         alloc_(user_, block, bytes, 0);
     }
 
@@ -585,7 +585,7 @@ int l_array(lua_State* L) {
     return 1;
 }
 
-}  // namespace
+}
 
 void open_json(lua_State* L) {
     luaL_newmetatable(L, kArrayMeta);
@@ -603,4 +603,4 @@ void open_json(lua_State* L) {
     lua_pop(L, 1);
 }
 
-}  // namespace hx
+}

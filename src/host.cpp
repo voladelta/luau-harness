@@ -150,8 +150,7 @@ constexpr char kReturned = '+';
 constexpr char kRaised = '-';
 constexpr std::size_t kHeaderSize = 1 + sizeof(std::uint64_t);
 
-int on_progress(void* /*user*/, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/, curl_off_t /*ultotal*/,
-                curl_off_t /*ulnow*/) noexcept {
+int on_progress(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
     return pending_signal() != 0 ? 1 : 0;
 }
 
@@ -448,7 +447,7 @@ int l_cpus(lua_State* L) {
     return 0;
 }
 
-}  // namespace
+}
 
 std::string_view cut_head(std::string_view head) {
     if (const std::size_t line = head.rfind('\n'); line != std::string_view::npos && 2 * (line + 1) > head.size()) {
@@ -734,7 +733,7 @@ std::expected<std::string, std::string> denial_target(const std::vector<Rule>& g
     return target.native();
 }
 
-}  // namespace
+}
 
 bool Host::file_denied(lua_State* L, std::string_view path, Access access, int error) {
     Host& host = of(L);
@@ -964,7 +963,7 @@ void drain_spawned(UniqueFd& result, std::string& data, bool& ended) {
     }
 }
 
-}  // namespace
+}
 
 int Host::l_wait(lua_State* L) {
     Host& host = of(L);
@@ -1183,4 +1182,4 @@ void Host::open(lua_State* L) {
     lua_pop(L, 1);
 }
 
-}  // namespace hx
+}

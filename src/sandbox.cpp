@@ -296,7 +296,7 @@ bool restrict_self(int ruleset) noexcept {
     return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && syscall(kRestrictSelf, ruleset, 0) == 0;
 }
 
-}  // namespace
+}
 
 Sandbox Sandbox::confine(const std::vector<Rule>& rules, bool unix_sockets) {
     const auto [ruleset, abi] = make_ruleset(rules);
@@ -571,7 +571,7 @@ void keep_off(std::vector<Rule>& rules, Rule rule, const fs::path& project) {
     }
 }
 
-}  // namespace
+}
 
 bool holds_home(const fs::path& project) {
     std::error_code ec;
@@ -754,4 +754,4 @@ bool block_network() noexcept {
     return block_network_impl();
 }
 
-}  // namespace hx
+}

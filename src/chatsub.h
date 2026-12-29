@@ -48,6 +48,6 @@ struct Session {
 int command(std::string_view action, const std::string& profile);
 [[nodiscard]] Session start(std::string& model, const std::vector<Rule>& rules);
 
-}  // namespace hx::chatsub
+}
 
-#endif  // HX_CHATSUB_H_
+#endif

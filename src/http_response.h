@@ -30,6 +30,6 @@ struct HttpResponse {
     }
 };
 
-}  // namespace hx
+}
 
-#endif  // HX_HTTP_RESPONSE_H_
+#endif

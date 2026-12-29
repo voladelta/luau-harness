@@ -20,6 +20,6 @@ struct Provider {
 
 [[nodiscard]] Provider resolve_provider(const Options& options);
 
-}  // namespace hx
+}
 
-#endif  // HX_PROVIDER_H_
+#endif

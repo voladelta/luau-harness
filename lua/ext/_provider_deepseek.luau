@@ -1,4 +1,3 @@
--- DeepSeek Responses API requests and replies
 --!strict
 
 local responses: typeof(require("./_responses")) = assert(host.load(host.extensions._responses, "=hx/ext/_responses"))()

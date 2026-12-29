@@ -1,4 +1,3 @@
--- Display values and shorten single-line descriptions
 --!strict
 
 local M = {}

@@ -51,6 +51,6 @@ struct ConfigStore {
 [[nodiscard]] std::string canonical_config_key(std::string_view key);
 int run_config(const ConfigAction& action, const std::optional<std::filesystem::path>& project);
 
-}  // namespace hx
+}
 
-#endif  // HX_CONFIG_H_
+#endif

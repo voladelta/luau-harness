@@ -207,6 +207,6 @@ inline void nap(long milliseconds) noexcept {
     nanosleep(&duration, nullptr);
 }
 
-}  // namespace hx
+}
 
-#endif  // HX_SYS_H_
+#endif

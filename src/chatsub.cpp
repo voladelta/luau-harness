@@ -703,7 +703,7 @@ void failure(SharedQuota& quota, long& status, std::string& body, const std::str
         body += ". Sign in again with hx chatsub login PROFILE";
     }
 }
-}  // namespace
+}
 
 int command(std::string_view action, const std::string& profile) {
     require(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0);
@@ -855,4 +855,4 @@ void Session::decode(long& status, std::string& body) const {
     body = std::move(completed);
 }
 
-}  // namespace hx::chatsub
+}

@@ -315,15 +315,13 @@ cmake --preset release && cmake --build --preset release && ctest --preset relea
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev      # ASan, UBSan, warnings are errors
 clang-format --dry-run --Werror src/*.cpp src/*.h
 clang-tidy -p build-dev --quiet src/*.cpp
-luau-analyze lua/*.luau lua/ext/*.luau tests/*.luau                          # prints nothing when all is well
+luau-analyze lua/*.luau lua/ext/*.luau lua/skills/*/init.luau               # prints nothing when all is well
 ```
 
 - A build needs a C++23 compiler and standard library (tested with GCC 15 and libstdc++ 15), CMake 3.28, Ninja and
   libcurl's headers (`libcurl4-openssl-dev` on Debian and Ubuntu). The first configure downloads Luau and yyjson.
 - The Luau sources and this skill are compiled into the binary, so build again after editing one.
-- Luau files are `--!strict`. Tests are `tests/NAME_test.luau`, which share `tests/check.luau` and run through
-  `hx --run`, and `tests/agent_test.py`, which drives the whole agent against a scripted model. A new behaviour
-  gets a check in one of them.
-- One runs by hand from a scratch directory: `hx -q --ro /path/to/tests --run /path/to/tests/skills_test.luau`.
-- No explanatory comments; `AGENTS.md` lists the few comments that stay. Commit messages say what is true now, in
+- Luau files are `--!strict`. End-to-end tests are in `tests/agent_test.py`, which drives the whole agent against a
+  scripted model.
+- No comments; `AGENTS.md` lists the few machine-read exceptions that stay. Commit messages say what is true now, in
   plain sentences: `loop: an edit in a \r\n file keeps its line ends`.

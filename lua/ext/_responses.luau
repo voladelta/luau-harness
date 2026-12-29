@@ -1,4 +1,3 @@
--- Shared Responses API translation
 --!strict
 
 local responses = {}

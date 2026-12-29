@@ -1,4 +1,3 @@
--- FIFO scheduling and reusable request handles
 --!strict
 
 type Usage = { requests: number, input: number, cached: number, output: number, complete: boolean }

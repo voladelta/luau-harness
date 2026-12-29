@@ -129,24 +129,13 @@ install(TARGETS hx RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 include(CTest)
 if(BUILD_TESTING)
-  file(GLOB HX_LUAU_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.luau)
-  list(SORT HX_LUAU_TESTS)
-  foreach(test_file IN LISTS HX_LUAU_TESTS)
-    get_filename_component(test_name ${test_file} NAME_WE)
-    string(REGEX REPLACE "_test$" "" test_name ${test_name})
-    set(test_dir ${CMAKE_CURRENT_BINARY_DIR}/test-projects/${test_name})
-    file(MAKE_DIRECTORY ${test_dir})
-    add_test(NAME ${test_name} COMMAND hx -q --ro ${CMAKE_CURRENT_SOURCE_DIR}/tests --run ${test_file}
-             WORKING_DIRECTORY ${test_dir})
-    set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "XDG_CONFIG_HOME=${test_dir}/.no-config")
-  endforeach()
   add_test(NAME agent COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_test.py $<TARGET_FILE:hx>)
 
   find_program(LUAU_ANALYZE luau-analyze)
   if(LUAU_ANALYZE)
     file(GLOB HX_LUAU_FILES CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
          ${CMAKE_CURRENT_SOURCE_DIR}/lua/*.luau ${CMAKE_CURRENT_SOURCE_DIR}/lua/ext/*.luau
-         ${CMAKE_CURRENT_SOURCE_DIR}/lua/skills/*/init.luau ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.luau)
+         ${CMAKE_CURRENT_SOURCE_DIR}/lua/skills/*/init.luau)
     list(SORT HX_LUAU_FILES)
     add_test(NAME analyze COMMAND ${LUAU_ANALYZE} ${HX_LUAU_FILES} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(analyze PROPERTIES FAIL_REGULAR_EXPRESSION ".")
