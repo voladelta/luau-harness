@@ -1457,7 +1457,53 @@ local function reply_finish(ipc: string, stop: boolean)
 	end
 end
 
+local function child_loop(parent_M: any, leg_prefix: string?): any
+	local printer: ((...any) -> ())? = nil
+	if leg_prefix then
+		printer = function(...: any)
+			local parts = table.pack(...)
+			local strs = {}
+			for i = 1, parts.n do
+				table.insert(strs, tostring(parts[i]))
+			end
+			local line = sanitize_snippet(table.concat(strs, "\t"), 240)
+			if line ~= "" then
+				host.log(leg_prefix .. line)
+			end
+		end
+	end
+	if coroutine.running() == nil then
+		if printer then
+			local globals: any = _G
+			globals.print = printer
+		end
+		return parent_M
+	end
+	local child_env: { [any]: any } = setmetatable({}, { __index = _G }) :: any
+	if printer then
+		child_env.print = printer
+	end
+	child_env._G = child_env
+	local chunk: (() -> any)?, err: string? = host.load(host.default_loop, "=loop", child_env)
+	if not chunk then
+		error(tostring(err), 0)
+	end
+	local child_M = chunk()
+	child_M.provider = parent_M.provider
+	child_M.xhigh = parent_M.xhigh
+	child_M.model = parent_M.model
+	child_M.effort = parent_M.effort
+	child_M.shell_network = parent_M.shell_network
+	child_M.request_seconds = parent_M.request_seconds
+	child_M.max_output_tokens = parent_M.max_output_tokens
+	child_M.output_limit = parent_M.output_limit
+	child_M.context_mode = parent_M.context_mode
+	child_M.compact_at = parent_M.compact_at
+	return child_M
+end
+
 local function run_stateless_call(M: any, prompt: string, model: string, effort: string?, rates: TokenRates?): string
+	M = child_loop(M, nil)
 	M.tools = {}
 	local reply = M.request("Respond with ONLY valid JSON.", {
 		{ type = "user_input", content = { { type = "text", text = prompt } } },
@@ -1482,18 +1528,7 @@ local function run_worker_process(
 	rates: TokenRates?
 ): string
 	local leg_prefix = ("[leg %02d] "):format(leg_number)
-	local globals: any = _G
-	globals.print = function(...)
-		local parts = table.pack(...)
-		local strs = {}
-		for i = 1, parts.n do
-			table.insert(strs, tostring(parts[i]))
-		end
-		local line = sanitize_snippet(table.concat(strs, "\t"), 240)
-		if line ~= "" then
-			host.log(leg_prefix .. line)
-		end
-	end
+	M = child_loop(M, leg_prefix)
 	M.model = model
 	M.effort = effort or M.effort
 	M.compact_at = math.max(M.compact_at or 150000, math.floor(context_window * 0.85))

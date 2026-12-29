@@ -29,6 +29,7 @@ export type ShReply = {
 	code: number?,
 	signal: number?,
 	timed_out: boolean?,
+	on_done: (() -> ())?,
 }
 
 export type TraceEvent = {
@@ -520,6 +521,38 @@ function M.new(config: SimConfig)
 		end
 	end
 
+	local function vfs_copy_tree(src: string, dst: string)
+		local from = resolve_path(src)
+		local to = resolve_path(dst)
+		local src_node = nodes[from]
+		if not src_node then
+			return
+		end
+		if src_node.kind == "file" then
+			vfs_write(to, src_node.visible, true)
+			return
+		end
+		ensure_dir(to)
+		local prefix = if from == "/" then "/" else from .. "/"
+		local keys: { string } = {}
+		for k in nodes do
+			if k ~= from and k:sub(1, #prefix) == prefix then
+				table.insert(keys, k)
+			end
+		end
+		table.sort(keys)
+		for _, k in keys do
+			local rel = k:sub(#prefix + 1)
+			local target = to .. "/" .. rel
+			local n = nodes[k]
+			if n.kind == "dir" then
+				ensure_dir(target, n.mode)
+			elseif n.kind == "file" then
+				vfs_write(target, n.visible, true)
+			end
+		end
+	end
+
 	local function ticks_for(seconds: number): number
 		if seconds <= 0 then
 			return 0
@@ -852,7 +885,12 @@ function M.new(config: SimConfig)
 			end
 			proc.wait = { kind = "io", wake_tick = wake, payload = sh_reply } :: WaitState
 			coroutine.yield()
+			if sh_reply.on_done then
+				sh_reply.on_done()
+			end
 			check_proc_interrupts(proc)
+		elseif sh_reply.on_done then
+			sh_reply.on_done()
 		end
 		return {
 			out = sh_reply.out or "",
@@ -1051,6 +1089,7 @@ function M.new(config: SimConfig)
 			list = vfs_list,
 			walk = vfs_walk,
 			remove = vfs_remove,
+			copy_tree = vfs_copy_tree,
 			ensure_dir = ensure_dir,
 			deny_read = function(path: string, deny: boolean)
 				denied_read[normalize_path(project, path)] = if deny then true else nil
