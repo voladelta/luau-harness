@@ -19,32 +19,6 @@ type ScenarioResult = {
 	info: ProviderStats,
 }
 
-local function assert_conversation_valid(talk: any, seed: number, label: string)
-	local problem = talk:problem()
-	if problem ~= nil then
-		error(("seed=%d [%s]: invalid conversation: %s"):format(seed, label, tostring(problem)), 0)
-	end
-	local open_calls: { [string]: boolean } = {}
-	for i, step in talk.steps do
-		if step.type == "function_call" then
-			assert(
-				type(step.id) == "string" and step.id ~= "",
-				("seed=%d [%s]: missing call id at %d"):format(seed, label, i)
-			)
-			open_calls[step.id] = true
-		elseif step.type == "function_result" then
-			assert(
-				type(step.call_id) == "string" and open_calls[step.call_id],
-				("seed=%d [%s]: unmatched result %s at %d"):format(seed, label, tostring(step.call_id), i)
-			)
-			open_calls[step.call_id] = nil
-		end
-	end
-	for id in open_calls do
-		error(("seed=%d [%s]: unanswered tool call %s"):format(seed, label, id), 0)
-	end
-end
-
 local function is_compact_text(text: any): boolean
 	if type(text) ~= "string" then
 		return false
@@ -309,7 +283,7 @@ local function run_gemini_scenario(engine: any, sources: any, seed: number): Sce
 		loop.turn(system, talk)
 		local elapsed = sim.now() - t0
 		assert(elapsed >= 2.0, ("seed=%d [gemini]: expected backoff sleep >= 2s, got %.3f"):format(seed, elapsed))
-		assert_conversation_valid(talk, seed, "gemini_turn")
+		engine.assert_conversation_valid(talk, seed, "gemini_turn")
 		assert(injected_429 and injected_503 and overflow_done and compacted, "gemini did not exercise all fault paths")
 		assert(continuation_pending == nil, "gemini continuation was not consumed")
 
@@ -681,7 +655,6 @@ local function run_vertex_scenario(engine: any, sources: any, seed: number): Sce
 		end,
 	})
 
-	sim.env.buffer = buffer
 	sim.vfs.write("/sim/project/img.png", TINY_PNG, true)
 
 	local ok, result = sim.run(function()
@@ -693,7 +666,7 @@ local function run_vertex_scenario(engine: any, sources: any, seed: number): Sce
 		talk:say("run vertex provider dst")
 		loop.turn(system, talk)
 
-		assert_conversation_valid(talk, seed, "vertex_turn")
+		engine.assert_conversation_valid(talk, seed, "vertex_turn")
 		assert(sim.vfs.stat("/sim/project/vertex_cutoff.txt") == nil, "vertex MAX_TOKENS call must not execute")
 		assert(saw_thought_roundtrip, "vertex thought vertexPart did not round-trip")
 		assert(saw_inline_image, "vertex inline image functionResponse not observed")
@@ -1039,7 +1012,7 @@ local function run_chatsub_scenario(engine: any, sources: any, seed: number): Sc
 		talk:say("run chatsub provider dst")
 		loop.turn(system, talk)
 
-		assert_conversation_valid(talk, seed, "chatsub_turn")
+		engine.assert_conversation_valid(talk, seed, "chatsub_turn")
 		assert(saw_reasoning_rt and saw_call_rt and saw_message_rt, "chatsub chat_item round-trip incomplete")
 		assert(injected_429 and injected_503 and overflow_done and compacted, "chatsub fault paths missing")
 
@@ -1456,7 +1429,7 @@ local function run_deepseek_scenario(engine: any, sources: any, seed: number): S
 		talk:say("run deepseek provider dst")
 		loop.turn(system, talk)
 
-		assert_conversation_valid(talk, seed, "deepseek_turn")
+		engine.assert_conversation_valid(talk, seed, "deepseek_turn")
 		assert(sim.vfs.stat("/sim/project/ds_cutoff.txt") == nil, "deepseek incomplete trailing call must be ignored")
 		assert(saw_raw_args_rt, "deepseek raw_arguments did not round-trip verbatim")
 		assert(saw_reasoning_rt, "deepseek reasoning did not round-trip")

@@ -4,18 +4,6 @@ local real_json = json
 
 local M = {}
 
-local function make_reply(steps: { any }, status: string, input_tokens: number, output_tokens: number): string
-	return real_json.encode({
-		status = status,
-		steps = steps,
-		usage = {
-			total_input_tokens = input_tokens,
-			total_cached_tokens = math.floor(input_tokens * 0.4),
-			total_output_tokens = output_tokens,
-		},
-	})
-end
-
 local function extract_quoted_args(text: string): { string }
 	local out: { string } = {}
 	for q in text:gmatch("'([^']*)'") do
@@ -268,7 +256,7 @@ local function run_greedy_swarm_scenario(engine: any, sources: any, seed: number
 						return {
 							latency_ticks = rng:int(2, 6),
 							status = 200,
-							text = make_reply({
+							text = engine.make_reply({
 								{ type = "model_output", content = { { type = "text", text = "not valid json at all" } } },
 							}, "completed", 120, 20),
 						}
@@ -276,7 +264,7 @@ local function run_greedy_swarm_scenario(engine: any, sources: any, seed: number
 						return {
 							latency_ticks = rng:int(2, 6),
 							status = 200,
-							text = make_reply({
+							text = engine.make_reply({
 								{ type = "model_output", content = { { type = "text", text = '{"decision":"RESET","plateau_score":55,"reason":"below gate"}' } } },
 							}, "completed", 120, 25),
 						}
@@ -284,7 +272,7 @@ local function run_greedy_swarm_scenario(engine: any, sources: any, seed: number
 						return {
 							latency_ticks = rng:int(2, 6),
 							status = 200,
-							text = make_reply({
+							text = engine.make_reply({
 								{ type = "model_output", content = { { type = "text", text = '{"decision":"RESET","plateau_score":92,"reason":"stalled"}' } } },
 							}, "completed", 120, 25),
 						}
@@ -292,7 +280,7 @@ local function run_greedy_swarm_scenario(engine: any, sources: any, seed: number
 					return {
 						latency_ticks = rng:int(2, 6),
 						status = 200,
-						text = make_reply({
+						text = engine.make_reply({
 							{ type = "model_output", content = { { type = "text", text = '{"decision":"CONTINUE","plateau_score":30,"reason":"progressing"}' } } },
 						}, "completed", 120, 25),
 					}
@@ -301,7 +289,7 @@ local function run_greedy_swarm_scenario(engine: any, sources: any, seed: number
 				return {
 					latency_ticks = rng:int(2, 5),
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{
 							type = "model_output",
 							content = {
@@ -325,7 +313,7 @@ local function run_greedy_swarm_scenario(engine: any, sources: any, seed: number
 				return {
 					latency_ticks = rng:int(2, 6),
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "leg iteration complete" } } },
 					}, "completed", ctx_tokens, 30),
 				}
@@ -341,7 +329,7 @@ local function run_greedy_swarm_scenario(engine: any, sources: any, seed: number
 			return {
 				latency_ticks = rng:int(2, 7),
 				status = 200,
-				text = make_reply({
+				text = engine.make_reply({
 					{
 						type = "function_call",
 						id = cid,
@@ -508,7 +496,7 @@ local function run_crash_resume_scenario(engine: any, sources: any, seed: number
 				return {
 					latency_ticks = 2,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = '{"target": 50, "direction": "below", "hint": "Go lower."}' } } },
 					}, "completed", 80, 15),
 				}
@@ -519,7 +507,7 @@ local function run_crash_resume_scenario(engine: any, sources: any, seed: number
 				return {
 					latency_ticks = 3,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{
 							type = "function_call",
 							id = ("cr-%d-%d"):format(proc.id, leg_wave),
@@ -532,7 +520,7 @@ local function run_crash_resume_scenario(engine: any, sources: any, seed: number
 			return {
 				latency_ticks = 2,
 				status = 200,
-				text = make_reply({
+				text = engine.make_reply({
 					{ type = "model_output", content = { { type = "text", text = "done" } } },
 				}, "completed", 150, 20),
 			}
@@ -653,7 +641,7 @@ local function run_isolated_budget_scenario(engine: any, sources: any, seed: num
 				return {
 					latency_ticks = 2,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{
 							type = "model_output",
 							content = {
@@ -685,7 +673,7 @@ local function run_isolated_budget_scenario(engine: any, sources: any, seed: num
 				return {
 					latency_ticks = 2,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "wave 1 done" } } },
 					}, "completed", 1000, 100),
 				}
@@ -694,7 +682,7 @@ local function run_isolated_budget_scenario(engine: any, sources: any, seed: num
 				return {
 					latency_ticks = 2,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "done" } } },
 					}, "completed", 1000, 100),
 				}
@@ -723,7 +711,7 @@ local function run_isolated_budget_scenario(engine: any, sources: any, seed: num
 			return {
 				latency_ticks = lat,
 				status = 200,
-				text = make_reply({
+				text = engine.make_reply({
 					{
 						type = "function_call",
 						id = ("ib-%d-%d"):format(pid, results_so_far + 1),
@@ -995,7 +983,7 @@ local function run_timeout_cleanup_scenario(engine: any, sources: any, seed: num
 					return {
 						latency_ticks = 3,
 						status = 200,
-						text = make_reply({
+						text = engine.make_reply({
 							{ type = "function_call", id = ("tc-1-%d"):format(pid), name = "lua", arguments = { code = code } },
 						}, "requires_action", 300, 40),
 					}
@@ -1009,7 +997,7 @@ local function run_timeout_cleanup_scenario(engine: any, sources: any, seed: num
 					return {
 						latency_ticks = 3,
 						status = 200,
-						text = make_reply({
+						text = engine.make_reply({
 							{ type = "function_call", id = ("tc-2-%d"):format(pid), name = "lua", arguments = { code = code } },
 						}, "requires_action", 400, 40),
 					}
@@ -1017,7 +1005,7 @@ local function run_timeout_cleanup_scenario(engine: any, sources: any, seed: num
 				return {
 					latency_ticks = 2,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "recovered after eval timeout" } } },
 					}, "completed", 450, 25),
 				}
@@ -1029,7 +1017,7 @@ local function run_timeout_cleanup_scenario(engine: any, sources: any, seed: num
 				return {
 					latency_ticks = 5,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "function_call", id = ("tc-3-%d"):format(pid), name = "lua", arguments = { code = code } },
 					}, "requires_action", 300, 40),
 				}
@@ -1039,7 +1027,7 @@ local function run_timeout_cleanup_scenario(engine: any, sources: any, seed: num
 			return {
 				latency_ticks = 80,
 				status = 200,
-				text = make_reply({
+				text = engine.make_reply({
 					{ type = "function_call", id = ("tc-4-%d-%d"):format(pid, results_so_far), name = "lua", arguments = { code = code } },
 				}, "requires_action", 400, 40),
 			}
@@ -1197,7 +1185,7 @@ local function run_referee_trigger_scenario(engine: any, sources: any, seed: num
 					return {
 						latency_ticks = 2,
 						status = 200,
-						text = make_reply({
+						text = engine.make_reply({
 							{ type = "model_output", content = { { type = "text", text = '{"decision":"CONTINUE","plateau_score":25,"reason":"still exploring"}' } } },
 						}, "completed", 120, 20),
 					}
@@ -1205,7 +1193,7 @@ local function run_referee_trigger_scenario(engine: any, sources: any, seed: num
 				return {
 					latency_ticks = 2,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = '{"decision":"RESET","plateau_score":91,"reason":"stalled"}' } } },
 					}, "completed", 120, 20),
 				}
@@ -1216,7 +1204,7 @@ local function run_referee_trigger_scenario(engine: any, sources: any, seed: num
 				return {
 					latency_ticks = 2,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "fallback end" } } },
 					}, "completed", 500, 20),
 				}
@@ -1231,7 +1219,7 @@ local function run_referee_trigger_scenario(engine: any, sources: any, seed: num
 			return {
 				latency_ticks = lat,
 				status = 200,
-				text = make_reply({
+				text = engine.make_reply({
 					{
 						type = "function_call",
 						id = ("rt-%s-%d-%d"):format(mode, proc.id, results_so_far + 1),

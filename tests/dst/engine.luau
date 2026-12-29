@@ -88,25 +88,17 @@ type Process = {
 	signal: string?,
 	wait: WaitState,
 	children: { number },
-	env_vars: { [string]: string },
 }
 
 export type SimConfig = {
 	seed: number,
-	tick_secs: number?,
 	max_ticks: number?,
 	provider: string?,
 	model: string?,
 	effort: string?,
 	chat_priority: string?,
 	quiet: boolean?,
-	endpoints: { [string]: boolean }?,
 	sandboxed: boolean?,
-	project: string?,
-	copies: string?,
-	tmpdir: string?,
-	home: string?,
-	resume: string?,
 	args: { string }?,
 	sources: Sources,
 	on_post: ((Process, string, string, { [string]: any }?, Rng) -> PostReply)?,
@@ -115,6 +107,50 @@ export type SimConfig = {
 }
 
 local M = {}
+
+function M.make_reply(
+	steps: { any },
+	status: string,
+	input_tokens: number,
+	output_tokens: number,
+	cached_ratio: number?
+): string
+	return real_json.encode({
+		status = status,
+		steps = steps,
+		usage = {
+			total_input_tokens = input_tokens,
+			total_cached_tokens = math.floor(input_tokens * (cached_ratio or 0.5)),
+			total_output_tokens = output_tokens,
+		},
+	})
+end
+
+function M.assert_conversation_valid(talk: any, seed: number, label: string)
+	local problem = talk:problem()
+	if problem ~= nil then
+		error(("seed=%d [%s]: invalid conversation: %s"):format(seed, label, tostring(problem)), 0)
+	end
+	local open_calls: { [string]: boolean } = {}
+	for i, step in talk.steps do
+		if step.type == "function_call" then
+			assert(
+				type(step.id) == "string" and step.id ~= "",
+				("seed=%d [%s]: missing call id at %d"):format(seed, label, i)
+			)
+			open_calls[step.id] = true
+		elseif step.type == "function_result" then
+			assert(
+				type(step.call_id) == "string" and open_calls[step.call_id],
+				("seed=%d [%s]: unmatched result %s at %d"):format(seed, label, tostring(step.call_id), i)
+			)
+			open_calls[step.call_id] = nil
+		end
+	end
+	for id in open_calls do
+		error(("seed=%d [%s]: unanswered tool call %s"):format(seed, label, id), 0)
+	end
+end
 
 local function new_rng(seed: number): Rng
 	local s = bit32.band(math.floor(seed), 0xffffffff)
@@ -248,13 +284,13 @@ end
 
 function M.new(config: SimConfig)
 	local rng = new_rng(config.seed)
-	local tick_secs = config.tick_secs or 0.01
+	local tick_secs = 0.01
 	local max_ticks = config.max_ticks or 2000000
 	local wall_base = 1767000000
-	local project = config.project or "/sim/project"
-	local copies = config.copies or "/sim/copies"
-	local tmpdir = config.tmpdir or "/sim/tmp"
-	local home = config.home or "/sim/home"
+	local project = "/sim/project"
+	local copies = "/sim/copies"
+	local tmpdir = "/sim/tmp"
+	local home = "/sim/home"
 	local sandboxed = if config.sandboxed == nil then true else config.sandboxed
 
 	local tick = 0
@@ -265,7 +301,6 @@ function M.new(config: SimConfig)
 	local current_proc: Process = nil :: any
 	local trace: { TraceEvent } = {}
 	local logs: { string } = {}
-	local stdout_lines: { string } = {}
 	local nodes: { [string]: VfsNode } = {}
 	local denied_read: { [string]: boolean } = {}
 	local denied_write: { [string]: boolean } = {}
@@ -699,12 +734,6 @@ function M.new(config: SimConfig)
 	local sim_os = make_sim_os()
 
 	local function sim_print(...: any)
-		local parts = table.pack(...)
-		local strs: { string } = {}
-		for i = 1, parts.n do
-			strs[i] = tostring(parts[i])
-		end
-		table.insert(stdout_lines, table.concat(strs, "\t"))
 	end
 
 	local function build_base_env(): { [string]: any }
@@ -804,9 +833,9 @@ function M.new(config: SimConfig)
 	sim_host.model_explicit = true
 	sim_host.copies = copies
 	sim_host.workflow = nil
-	sim_host.resume = config.resume
+	sim_host.resume = nil
 	sim_host.default_loop = config.sources.loop
-	sim_host.endpoints = config.endpoints or { session = true }
+	sim_host.endpoints = { session = true }
 	sim_host.extensions = config.sources.extensions
 	sim_host.skills = config.sources.skills
 	sim_host.initializers = config.sources.initializers
@@ -817,9 +846,6 @@ function M.new(config: SimConfig)
 
 	sim_host.env = function(name: string): string?
 		local proc = current_proc
-		if proc and proc.env_vars[name] ~= nil then
-			return proc.env_vars[name]
-		end
 		if name == "TMPDIR" then
 			return if proc then proc.tmpdir else tmpdir
 		elseif name == "HOME" then
@@ -1083,7 +1109,6 @@ function M.new(config: SimConfig)
 			signal = nil,
 			wait = { kind = "runnable" },
 			children = {},
-			env_vars = table.clone(parent.env_vars),
 		}
 		procs[cid] = child
 		table.insert(proc_order, cid)
@@ -1150,7 +1175,6 @@ function M.new(config: SimConfig)
 		env = base_env,
 		trace = trace,
 		logs = logs,
-		stdout = stdout_lines,
 		vfs = {
 			read = vfs_read,
 			write = vfs_write,
@@ -1158,7 +1182,6 @@ function M.new(config: SimConfig)
 			crash = vfs_crash,
 			stat = vfs_stat,
 			list = vfs_list,
-			walk = vfs_walk,
 			remove = vfs_remove,
 			symlink = vfs_symlink,
 			chmod = vfs_chmod,
@@ -1226,7 +1249,6 @@ function M.new(config: SimConfig)
 			signal = nil,
 			wait = { kind = "runnable" },
 			children = {},
-			env_vars = {},
 		}
 		procs[root_id] = root
 		table.insert(proc_order, root_id)

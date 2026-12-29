@@ -4,18 +4,6 @@ local real_json = json
 
 local M = {}
 
-local function make_reply(steps: { any }, status: string, input_tokens: number, output_tokens: number): string
-	return real_json.encode({
-		status = status,
-		steps = steps,
-		usage = {
-			total_input_tokens = input_tokens,
-			total_cached_tokens = math.floor(input_tokens * 0.5),
-			total_output_tokens = output_tokens,
-		},
-	})
-end
-
 local function extract_last_text(input_steps: { any }): string
 	for i = #input_steps, 1, -1 do
 		local st = input_steps[i]
@@ -106,7 +94,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 					return {
 						latency_ticks = 25,
 						status = 200,
-						text = make_reply({
+						text = engine.make_reply({
 							{
 								type = "function_call",
 								id = ("slow-%d"):format(pid),
@@ -119,7 +107,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 				return {
 					latency_ticks = 10,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "slow finished" } } },
 					}, "completed", 150, 30),
 				}
@@ -130,7 +118,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 					return {
 						latency_ticks = latency,
 						status = 200,
-						text = make_reply({
+						text = engine.make_reply({
 							{
 								type = "function_call",
 								id = ("ws-%d"):format(pid),
@@ -143,7 +131,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 				return {
 					latency_ticks = latency,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "workspace done" } } },
 					}, "completed", 140, 35),
 				}
@@ -154,7 +142,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 					return {
 						latency_ticks = 2,
 						status = 200,
-						text = make_reply({
+						text = engine.make_reply({
 							{
 								type = "function_call",
 								id = ("stale1-%d"):format(pid),
@@ -171,7 +159,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 				return {
 					latency_ticks = 2,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "stale result: " .. res_txt } } },
 					}, "completed", 130, 25),
 				}
@@ -181,7 +169,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 				return {
 					latency_ticks = latency,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{
 							type = "function_call",
 							id = ("m-%d-%d"):format(pid, done_calls + 1),
@@ -196,7 +184,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 				return {
 					latency_ticks = 200,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = "too late" } } },
 					}, "completed", 100, 20),
 				}
@@ -216,7 +204,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 				return {
 					latency_ticks = 4,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{ type = "model_output", content = { { type = "text", text = if saw_lead then "fork:ok" else "fork:missing" } } },
 					}, "completed", 110, 20),
 				}
@@ -230,7 +218,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 				return {
 					latency_ticks = latency,
 					status = 200,
-					text = make_reply({
+					text = engine.make_reply({
 						{
 							type = "function_call",
 							id = ("w-%d"):format(pid),
@@ -243,7 +231,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 			return {
 				latency_ticks = latency,
 				status = 200,
-				text = make_reply({
+				text = engine.make_reply({
 					{ type = "model_output", content = { { type = "text", text = "done " .. tostring(pid) } } },
 				}, "completed", 120, 25),
 			}
@@ -430,7 +418,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 			local txt = if type(dec) == "table" and type(dec.input) == "table" then extract_last_text(dec.input) else ""
 			if not txt:find("MODE:FORK_CHECK", 1, true) and txt:find("fork now", 1, true) and not lead_replied then
 				lead_replied = true
-				return 200, make_reply({
+				return 200, engine.make_reply({
 					{
 						type = "function_call",
 						id = "lead-fork-call",
@@ -439,7 +427,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 					},
 				}, "requires_action", 80, 20)
 			elseif not txt:find("MODE:FORK_CHECK", 1, true) and txt:find("fork now", 1, true) then
-				return 200, make_reply({
+				return 200, engine.make_reply({
 					{ type = "model_output", content = { { type = "text", text = "lead done" } } },
 				}, "completed", 90, 20)
 			end

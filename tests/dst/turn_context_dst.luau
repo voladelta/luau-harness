@@ -47,27 +47,6 @@ local function make_call_reply(
 	})
 end
 
-local function assert_conversation_valid(talk: any, seed: number, label: string)
-	local problem = talk:problem()
-	if problem ~= nil then
-		error(("seed=%d [%s]: invalid conversation: %s"):format(seed, label, tostring(problem)), 0)
-	end
-	local open_calls: { [string]: boolean } = {}
-	for i, step in talk.steps do
-		if step.type == "function_call" then
-			assert(type(step.id) == "string" and step.id ~= "", ("seed=%d [%s]: missing call id at %d"):format(seed, label, i))
-			open_calls[step.id] = true
-		elseif step.type == "function_result" then
-			assert(type(step.call_id) == "string" and open_calls[step.call_id],
-				("seed=%d [%s]: unmatched result %s at %d"):format(seed, label, tostring(step.call_id), i))
-			open_calls[step.call_id] = nil
-		end
-	end
-	for id in open_calls do
-		error(("seed=%d [%s]: unanswered tool call %s"):format(seed, label, id), 0)
-	end
-end
-
 local function run_turn_fault_scenario(engine: any, sources: any, seed: number)
 	local req_count = 0
 	local faults_injected = 0
@@ -249,7 +228,7 @@ return "too few turns"
 		talk:say("run deterministic turn and context stress")
 		loop.turn(system, talk)
 
-		assert_conversation_valid(talk, seed, "after_turn")
+		engine.assert_conversation_valid(talk, seed, "after_turn")
 		assert(sim.vfs.stat("/sim/project/should_not_run.txt") == nil,
 			("seed=%d: cut-off tool call executed"):format(seed))
 		assert(talk.prefix.requests >= 1, ("seed=%d: prefix stats empty"):format(seed))
@@ -264,7 +243,7 @@ return "too few turns"
 
 		local resumed = loop.Conversation.new()
 		loop.resumed(resumed, ".hx/log/dst-durable.json")
-		assert_conversation_valid(resumed, seed, "after_crash_resume")
+		engine.assert_conversation_valid(resumed, seed, "after_crash_resume")
 		assert(#resumed.steps == #talk.steps, ("seed=%d: crash lost durable steps"):format(seed))
 
 		local open_log = "/sim/project/.hx/log/dst-open-call.json"
@@ -278,7 +257,7 @@ return "too few turns"
 		assert(sim.vfs.write(open_log, real_json.encode({ system = system, steps = open_steps }), true))
 		local recovered = loop.Conversation.new()
 		loop.resumed(recovered, ".hx/log/dst-open-call.json")
-		assert_conversation_valid(recovered, seed, "after_abandon_resume")
+		engine.assert_conversation_valid(recovered, seed, "after_abandon_resume")
 		assert(recovered:state() == "ready", ("seed=%d: recovered conversation not ready"):format(seed))
 
 		return {
