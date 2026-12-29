@@ -159,7 +159,7 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 								type = "function_call",
 								id = ("stale1-%d"):format(pid),
 								name = "lua",
-								arguments = { code = "read('shared.txt') host.sleep(0.4) return write('shared.txt', 'clobber')" },
+								arguments = { code = "read('shared.txt') host.write('/sim/tmp/stale-read-done', '1') host.sleep(0.4) return write('shared.txt', 'clobber')" },
 							},
 						}, "requires_action", 100, 30),
 					}
@@ -396,7 +396,13 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 
 		local stale_w = loop.agent("stale_writer")
 		local h_stale = stale_w:send("MODE:STALE")
-		sim_ref.host.sleep(0.15)
+		for _ = 1, 200 do
+			if sim_ref.vfs.stat("/sim/tmp/stale-read-done") then
+				break
+			end
+			sim_ref.host.sleep(0.05)
+		end
+		assert(sim_ref.vfs.stat("/sim/tmp/stale-read-done") ~= nil, ("seed=%d: stale worker did not read shared.txt"):format(seed))
 		sim_ref.vfs.write("/sim/project/shared.txt", "v1-sibling", true)
 		local stale_res = h_stale:wait(15)
 		assert(stale_res ~= nil and stale_res.kind == "completed", ("seed=%d: stale worker did not finish"):format(seed))
@@ -467,12 +473,27 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 	return { hash = sim.hash(), info = result }
 end
 
+local REGRESSION_SEEDS: { number } = { 94888 }
+
 function M.run(engine: any, sources: any, seeds: { number }): { passed: number, total_faults: number, total_spawns: number, total_virtual_secs: number }
+	local run_seeds: { number } = table.clone(seeds)
+	if #seeds > 1 then
+		local seen: { [number]: boolean } = {}
+		for _, s in run_seeds do
+			seen[s] = true
+		end
+		for _, s in REGRESSION_SEEDS do
+			if not seen[s] then
+				seen[s] = true
+				table.insert(run_seeds, s)
+			end
+		end
+	end
 	local passed = 0
 	local total_faults = 0
 	local total_spawns = 0
 	local total_virtual_secs = 0
-	for i, seed in seeds do
+	for i, seed in run_seeds do
 		local first = run_agents_scenario(engine, sources, seed)
 		if i <= 3 then
 			local replay = run_agents_scenario(engine, sources, seed)

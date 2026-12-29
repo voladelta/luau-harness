@@ -98,6 +98,9 @@ export type SimConfig = {
 	provider: string?,
 	model: string?,
 	effort: string?,
+	chat_priority: string?,
+	quiet: boolean?,
+	endpoints: { [string]: boolean }?,
 	sandboxed: boolean?,
 	project: string?,
 	copies: string?,
@@ -391,18 +394,70 @@ function M.new(config: SimConfig)
 		record("crash", "lost=" .. tostring(lost))
 	end
 
+	local function vfs_symlink(path: string, target: string): (boolean, string?)
+		local norm = resolve_path(path)
+		ensure_dir(parent_dir(norm))
+		rev_seq += 1
+		nodes[norm] = {
+			kind = "link",
+			target = target,
+			mode = "0777",
+			mtime = now_mtime(),
+			rev = rev_seq,
+		}
+		record("symlink", norm .. " -> " .. target)
+		return true, nil
+	end
+
+	local function resolve_links(norm: string): (string?, string?)
+		local cur = norm
+		for _ = 1, 40 do
+			local parts = cur:split("/")
+			local built = ""
+			local followed = false
+			for i = 2, #parts do
+				local part = parts[i]
+				if part ~= "" then
+					local candidate = built .. "/" .. part
+					local n = nodes[candidate]
+					if n and n.kind == "link" then
+						local base = if built == "" then "/" else built
+						local target = normalize_path(base, n.target)
+						if i < #parts then
+							local rest = table.concat(parts, "/", i + 1)
+							cur = normalize_path(target, rest)
+						else
+							cur = target
+						end
+						followed = true
+						break
+					end
+					built = candidate
+				end
+			end
+			if not followed then
+				return cur, nil
+			end
+		end
+		return nil, norm .. ": Too many levels of symbolic links"
+	end
+
 	local function vfs_read(path: string, opts: { [string]: any }?): (string?, string?)
 		local norm = resolve_path(path)
-		if denied_read[norm] then
+		local target, lerr = resolve_links(norm)
+		if not target then
+			return nil, lerr
+		end
+		if denied_read[norm] or denied_read[target] then
 			return nil, norm .. ": Permission denied"
 		end
 		if opts and opts.beneath then
 			local cwd = if current_proc then current_proc.cwd else project
-			if not is_beneath(norm, cwd) then
+			if not is_beneath(norm, cwd) or not is_beneath(target, cwd) then
 				return nil, norm .. ": outside cwd"
 			end
 		end
-		local node = nodes[norm]
+		local node = nodes[target]
 		if not node then
 			return nil, norm .. ": No such file or directory"
 		end
@@ -656,6 +711,7 @@ function M.new(config: SimConfig)
 		local env: { [string]: any } = {
 			assert = assert,
 			bit32 = bit32,
+			buffer = buffer,
 			coroutine = coroutine,
 			error = error,
 			getmetatable = getmetatable,
@@ -740,8 +796,9 @@ function M.new(config: SimConfig)
 	sim_host.provider = config.provider or "gemini"
 	sim_host.model = config.model or "gemini-4-helium"
 	sim_host.effort = config.effort or "high"
+	sim_host.chat_priority = config.chat_priority or "default"
 	sim_host.sandboxed = sandboxed
-	sim_host.quiet = true
+	sim_host.quiet = if config.quiet ~= nil then config.quiet else true
 	sim_host.tty = false
 	sim_host.interactive = false
 	sim_host.model_explicit = true
@@ -749,7 +806,7 @@ function M.new(config: SimConfig)
 	sim_host.workflow = nil
 	sim_host.resume = config.resume
 	sim_host.default_loop = config.sources.loop
-	sim_host.endpoints = { session = true }
+	sim_host.endpoints = config.endpoints or { session = true }
 	sim_host.extensions = config.sources.extensions
 	sim_host.skills = config.sources.skills
 	sim_host.initializers = config.sources.initializers
@@ -878,27 +935,41 @@ function M.new(config: SimConfig)
 		end
 		local sh_reply: ShReply = reply or { out = "simulated command unsupported", code = 1, latency_ticks = 1 }
 		local latency = sh_reply.latency_ticks or 0
+		local timed_out = sh_reply.timed_out or false
+		local code = sh_reply.code or 0
+		local started_tick = tick
 		if latency > 0 then
 			local wake = tick + latency
+			local timeout_tick: number? = nil
+			if opts and type(opts.timeout) == "number" then
+				timeout_tick = tick + ticks_for(opts.timeout)
+				if wake > timeout_tick then
+					wake = timeout_tick
+				end
+			end
 			if proc.deadline_tick and proc.deadline_tick < wake then
 				wake = proc.deadline_tick
 			end
-			proc.wait = { kind = "io", wake_tick = wake, payload = sh_reply } :: WaitState
+			proc.wait = { kind = "io", wake_tick = wake, timeout_tick = timeout_tick, payload = sh_reply } :: WaitState
 			coroutine.yield()
 			if sh_reply.on_done then
 				sh_reply.on_done()
 			end
 			check_proc_interrupts(proc)
+			if timeout_tick and tick >= timeout_tick and sh_reply.timed_out == nil then
+				timed_out = true
+				code = 124
+			end
 		elseif sh_reply.on_done then
 			sh_reply.on_done()
 		end
 		return {
 			out = sh_reply.out or "",
 			err = sh_reply.err or "",
-			code = sh_reply.code or 0,
+			code = code,
 			signal = sh_reply.signal or 0,
-			timed_out = sh_reply.timed_out or false,
-			seconds = latency * tick_secs,
+			timed_out = timed_out,
+			seconds = (tick - started_tick) * tick_secs,
 			omitted = 0,
 			err_omitted = 0,
 		}
@@ -1089,6 +1160,8 @@ function M.new(config: SimConfig)
 			list = vfs_list,
 			walk = vfs_walk,
 			remove = vfs_remove,
+			symlink = vfs_symlink,
+			chmod = vfs_chmod,
 			copy_tree = vfs_copy_tree,
 			ensure_dir = ensure_dir,
 			deny_read = function(path: string, deny: boolean)

@@ -98,6 +98,8 @@ local engine = load_mod("tests/dst/engine.luau")
 local turn_context = load_mod("tests/dst/turn_context_dst.luau")
 local agents = load_mod("tests/dst/agents_dst.luau")
 local climb = load_mod("tests/dst/climb_dst.luau")
+local providers = load_mod("tests/dst/providers_dst.luau")
+local workspace = load_mod("tests/dst/workspace_dst.luau")
 
 local seeds: { number } = {}
 if opts.single_seed then
@@ -128,6 +130,18 @@ if not opts.suite or opts.suite == "climb" then
 	local r = climb.run(engine, sources, seeds)
 	print(("dst: climb ok (%d seeds, %d legs, %d evals, %d faults, %.1fs virtual)"):format(
 		r.passed, r.total_legs, r.total_evals, r.total_faults, r.total_virtual_secs))
+end
+
+if not opts.suite or opts.suite == "providers" then
+	local r = providers.run(engine, sources, seeds)
+	print(("dst: providers ok (%d seeds, %d requests, %d faults, %.1fs virtual)"):format(
+		r.passed, r.total_requests, r.total_faults, r.total_virtual_secs))
+end
+
+if not opts.suite or opts.suite == "workspace" then
+	local r = workspace.run(engine, sources, seeds)
+	print(("dst: workspace ok (%d seeds, %d ops, %d faults, %.1fs virtual)"):format(
+		r.passed, r.total_ops, r.total_faults, r.total_virtual_secs))
 end
 
 print(("dst: all passed in %.2fs real"):format(os.clock() - started))
