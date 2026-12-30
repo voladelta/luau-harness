@@ -121,6 +121,14 @@ return wait.all({ a, b })
   per-send counts. A completed turn still needs verification by the lead.
 - `r:cancel()` returns true if it removed a queued request or signalled a running child. Wait for the
   result before reusing the worker. A child that finished before the signal took effect keeps its result.
+- `r:status()` returns a frozen snapshot with `state` (`queued`, `running`, `stopping`, `completed`, `failed`,
+  or `cancelled`), `id`, and `name`. Completed handles include `result`. Running or stopping handles include
+  `elapsed_secs` and, once the worker writes its heartbeat under `$TMPDIR`, two-clock liveness fields:
+  `idle_secs`, `phase`, `tool`, `detail`, `replies`, and `tools`.
+- When `elapsed_secs >= M.agent_liveness_after_secs` (`5` by default), `agents()` appends
+  `, last activity N s ago (LATEST)` to `[agent NAME: still at work, M s so far]`.
+- During waits, `M.agent_heartbeat_secs` (`90` by default; `0` disables) emits backing-off stderr progress
+  lines (`90s`, then `+180s`, then `+300s`) for running handles with elapsed and idle times.
 - `agents(tasks)` validates the whole list before sending. It reports each submitted request and any
   other outstanding work once, in submission order. After a timeout, `agents()` delivers owed reports
   even if another wait collected them and the worker has since taken a new task.
@@ -228,5 +236,7 @@ The counts are per send. Reserve allowances before parallel dispatch. Reclaim un
 when `complete` is true, meaning the child returned and every attempted model call reported output.
 A lost child result or an unreported attempt leaves consumption uncertain. Cancellation before
 dispatch has complete zero usage. A failed result can carry `reason` of `requests`, `output_tokens`,
-`unknown usage` or `timeout`. Check `kind` before accepting results, and propagate required failures
-from scripts with `assert` or `error`.
+`unknown usage`, `timeout`, or `repeated_tool_call`. Before hard request, token, time, or reply caps hit,
+`M.budget_wrap_up` (`0.85` by default) appends a wrap-up notice so workers can save or post findings,
+followed by a final notice with 1 request left. Check `kind` before accepting results, and propagate
+required failures from scripts with `assert` or `error`.

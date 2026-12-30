@@ -64,6 +64,8 @@ M.workflow = host.workflow :: string?
 M.link_hops = 40
 M.max_replies = 200
 M.finish_retries = 2
+M.repeat_call_limit = 3
+M.budget_wrap_up = 0.85
 M.before_turn = nil :: ((string) -> string?)?
 M.before_finish = nil :: ((Reply, string) -> string?)?
 M.agent_before_finish = nil :: ((Reply, string) -> string?)?
@@ -87,7 +89,33 @@ M.effort = host.effort :: string?
 
 type Count = { model: string, replies: number, input: number, cached: number, output: number }
 type Allowance = { requests: number?, output_tokens: number?, seconds: number? }
-type Meter = { limit: Allowance, requests: number, output: number, known: number, reason: string? }
+type Meter = {
+	limit: Allowance,
+	requests: number,
+	output: number,
+	known: number,
+	reason: string?,
+	started: number?,
+	seconds_limit: number?,
+}
+type LivePhase = "starting" | "thinking" | "tool" | "idle"
+type Liveness = {
+	read elapsed_secs: number,
+	read idle_secs: number,
+	read phase: LivePhase,
+	read tool: string?,
+	read detail: string?,
+	read replies: number,
+	read tools: number,
+}
+type LiveTracker = {
+	path: string,
+	phase: LivePhase,
+	tool: string?,
+	detail: string?,
+	replies: number,
+	tools: number,
+}
 type LiveState = {
 	meter: Meter?,
 	usage: { Count },
@@ -108,6 +136,7 @@ type LiveState = {
 	host_views: { [boolean]: any },
 	effort: string?,
 	skill_dirs: { string }?,
+	liveness: LiveTracker?,
 }
 local function make_live(scratch_table: { [any]: any }?): LiveState
 	return {
@@ -130,6 +159,7 @@ local function make_live(scratch_table: { [any]: any }?): LiveState
 		host_views = {},
 		effort = nil,
 		skill_dirs = nil,
+		liveness = nil,
 	}
 end
 local live_threads: { [thread]: LiveState } = setmetatable({}, { __mode = "k" }) :: any
@@ -146,6 +176,49 @@ local live: LiveState = setmetatable({}, {
 		(active_live() :: any)[key] = value
 	end,
 }) :: any
+
+local function wall_now(): number
+	local sec, nsec = host.wall_time()
+	return sec + nsec * 1e-9
+end
+
+local function worker_liveness_filename(name: string, run: number): string
+	return ("hx-live-%s-%d.json"):format(name, run)
+end
+
+local function write_worker_liveness(
+	phase: LivePhase,
+	tool_name: string?,
+	detail: string?,
+	inc_replies: boolean?,
+	inc_tools: boolean?
+)
+	local tracker = live.liveness
+	if not tracker or tracker.path == "" then
+		return
+	end
+	tracker.phase = phase
+	tracker.tool = tool_name
+	tracker.detail = detail
+	if inc_replies then
+		tracker.replies += 1
+	end
+	if inc_tools then
+		tracker.tools += 1
+	end
+	local ok, encoded = pcall(json.encode, {
+		v = 1,
+		ts = wall_now(),
+		phase = tracker.phase,
+		tool = tracker.tool,
+		detail = tracker.detail,
+		replies = tracker.replies,
+		tools = tracker.tools,
+	})
+	if ok and type(encoded) == "string" then
+		pcall(host.write, tracker.path, encoded)
+	end
+end
 
 local function prefix_agent(text: string): string
 	local agent = live.agent
@@ -399,18 +472,30 @@ local function host_view_parts(real: { [any]: any }, fresh_globals: () -> any, t
 			return real.load(source, name, if env == nil then fresh_globals() else env, ...)
 		end,
 		sh = function(command: any, opts: any, ...: any)
-			if trace and not host.quiet then
-				local shown = sh_headline(command)
-				if shown then
-					progress("  sh " .. shown)
-				end
+			local shown = if trace then sh_headline(command) else nil
+			if shown and not host.quiet then
+				progress("  sh " .. shown)
 			end
+			local track = trace and live.liveness ~= nil
+			local prev_tool: string? = nil
+			local prev_detail: string? = nil
+			if track then
+				local tracker = live.liveness :: LiveTracker
+				prev_tool, prev_detail = tracker.tool, tracker.detail
+				write_worker_liveness("tool", "sh", if shown then "sh " .. shown else "sh")
+			end
+			local res
 			if not M.shell_network and (opts == nil or type(opts) == "table") then
 				local restricted = if opts then table.clone(opts) else {}
 				restricted.network = false
-				return real.sh(command, restricted, ...)
+				res = real.sh(command, restricted, ...)
+			else
+				res = real.sh(command, opts, ...)
 			end
-			return real.sh(command, opts, ...)
+			if track then
+				write_worker_liveness("tool", prev_tool, prev_detail)
+			end
+			return res
 		end,
 		read = function(path: any, ...: any)
 			if trace and type(path) == "string" then
@@ -1509,6 +1594,9 @@ function M.agent_budget(): {
 	output_used: number,
 	output_limit: number?,
 	output_left: number?,
+	seconds_used: number?,
+	seconds_limit: number?,
+	seconds_left: number?,
 }?
 	local meter = live.meter
 	if not meter then
@@ -1516,6 +1604,8 @@ function M.agent_budget(): {
 	end
 	local req_limit = meter.limit.requests
 	local out_limit = meter.limit.output_tokens
+	local sec_limit = meter.seconds_limit
+	local sec_used = if meter.started and sec_limit then math.max(0, os.clock() - meter.started) else nil
 	return {
 		requests_used = meter.requests,
 		requests_limit = req_limit,
@@ -1523,6 +1613,9 @@ function M.agent_budget(): {
 		output_used = meter.output,
 		output_limit = out_limit,
 		output_left = if out_limit then math.max(0, out_limit - meter.output) else nil,
+		seconds_used = sec_used,
+		seconds_limit = sec_limit,
+		seconds_left = if sec_used and sec_limit then math.max(0, sec_limit - sec_used) else nil,
 	}
 end
 
@@ -2257,7 +2350,9 @@ local function ask(system: string, talk: Conversation, effort: string?): Reply
 	local specs = tool_specs()
 	local _, prefix_total = context.record_prefix(talk.prefix, system, specs, talk.steps)
 	local payload_bytes = prefix_total - 1
+	write_worker_liveness("thinking", nil, nil)
 	local reply = M.request(system, talk.steps, talk.model, effort, talk.prompt_cache_key)
+	write_worker_liveness("thinking", nil, nil, true, false)
 	if reply.usage then
 		context.observe_usage(talk.budget, reply.usage.initial_input_tokens, payload_bytes)
 	end
@@ -2482,13 +2577,193 @@ local function ask_with_recovery(system: string, talk: Conversation): Reply
 	error("unreachable")
 end
 
+type RepeatGuard =
+	{ kind: "empty" }
+	| { kind: "tracking", key: string, out: string, failed: boolean, count: number }
+	| { kind: "warned", key: string, count: number }
+type RepeatBox = { state: RepeatGuard }
+type WrapUpState = "none" | "warned" | "final"
+
+local REPEAT_ABORT = {}
+
+local function effective_repeat_limit(limit: number): number?
+	if type(limit) ~= "number" or limit <= 0 then
+		return nil
+	end
+	return math.max(2, math.floor(limit))
+end
+
+local function repeat_call_key(call: Step): string
+	local ok, encoded = pcall(json.encode, call.arguments)
+	local body = if ok and type(encoded) == "string" then encoded else tostring(call.arguments)
+	return (call.name or "") .. "\0" .. body
+end
+
+local function repeat_before_call(box: RepeatBox, name: string?, key: string, eff: number?): ("run" | "skip" | "abort", string?)
+	if not eff then
+		return "run", nil
+	end
+	local state = box.state
+	if state.kind == "warned" then
+		if state.key == key then
+			return "abort", ("repeated identical %s call %d times"):format(tostring(name), state.count + 1)
+		end
+		return "run", nil
+	end
+	if state.kind == "tracking" and state.key == key and state.count >= 2 and state.count >= eff - 1 then
+		local next_count = state.count + 1
+		box.state = { kind = "warned", key = key, count = next_count }
+		return "skip", ("error: repeated the identical %s call %d times without progress; call skipped. "
+			.. "Change your arguments or approach, or stop and report."):format(tostring(name), next_count)
+	end
+	return "run", nil
+end
+
+local function repeat_after_call(
+	box: RepeatBox,
+	name: string?,
+	key: string,
+	out: string,
+	failed: boolean,
+	eff: number?
+): string?
+	if not eff then
+		return nil
+	end
+	local lead_waiting = not live.agent and #at_work() > 0
+	local state = box.state
+	if state.kind == "tracking" and state.key == key then
+		local both_failed = failed and state.failed
+		local same_ok = not failed and not state.failed and out == state.out and not lead_waiting
+		if both_failed or same_ok then
+			local next_count = state.count + 1
+			if next_count >= eff then
+				box.state = { kind = "warned", key = key, count = next_count }
+				return ("\n[loop breaker: repeated the identical %s call %d times without progress. "
+					.. "Change your arguments or approach, or stop and report.]"):format(tostring(name), next_count)
+			end
+			box.state = { kind = "tracking", key = key, out = out, failed = failed, count = next_count }
+			return nil
+		end
+	end
+	box.state = { kind = "tracking", key = key, out = out, failed = failed, count = 1 }
+	return nil
+end
+
+local function call_headline(call: Step): string?
+	if call.name == "lua" and type(call.arguments) == "table" and type(call.arguments.code) == "string" then
+		local code: string = call.arguments.code
+		local line = string.match(code, "%S[^\n]*")
+		return if line then headline(line):sub(1, 60) else "lua"
+	end
+	return call.name
+end
+
+local function turn_execute_call(
+	call: Step,
+	cut_off: boolean,
+	repeat_box: RepeatBox,
+	on_abort: (string) -> ()
+): (string, boolean, { Part }?)
+	if cut_off then
+		return "error: this call was cut off by the output limit and did not run. Send it again, smaller.", true, nil
+	end
+	local eff = effective_repeat_limit(M.repeat_call_limit)
+	local key = if eff then repeat_call_key(call) else ""
+	local action, detail = repeat_before_call(repeat_box, call.name, key, eff)
+	if action == "skip" then
+		return detail :: string, true, nil
+	elseif action == "abort" then
+		if live.meter then
+			live.meter.reason = "repeated_tool_call"
+		end
+		on_abort(detail :: string)
+		error(REPEAT_ABORT)
+	end
+	write_worker_liveness("tool", call.name, call_headline(call), false, true)
+	local text, failed, images = run_tool(call)
+	write_worker_liveness("idle", call.name, nil)
+	local warning = repeat_after_call(repeat_box, call.name, key, text, failed, eff)
+	if warning then
+		return text .. warning, failed, images
+	end
+	return text, failed, images
+end
+
+local function budget_wrap_up_notice(state: WrapUpState, count: number, max_replies: number): (WrapUpState, string?)
+	local frac = M.budget_wrap_up
+	if type(frac) ~= "number" or frac <= 0 or frac >= 1 then
+		return state, nil
+	end
+	local final_reason: string? = nil
+	local warn_reasons: { string } = {}
+	local meter = live.meter
+	local used = if meter and meter.limit.requests then meter.requests else count
+	local limit = if meter and meter.limit.requests then math.min(meter.limit.requests, max_replies) else max_replies
+	local left = limit - used
+	local singular = if meter then "request" else "reply"
+	local plural = if meter then "requests" else "replies"
+	if limit >= 2 and left == 1 then
+		final_reason = ("1 %s left before hard stop"):format(singular)
+	elseif limit >= 2 and left > 1 and used >= limit * frac then
+		table.insert(warn_reasons, ("%d/%d %s used (%d left)"):format(used, limit, plural, left))
+	end
+	if meter then
+		local out_limit = meter.limit.output_tokens
+		if out_limit and meter.output < out_limit and meter.output >= out_limit * frac then
+			table.insert(warn_reasons, ("%d/%d output tokens used (%d left)"):format(
+				meter.output, out_limit, out_limit - meter.output))
+		end
+		if meter.seconds_limit and meter.started then
+			local elapsed = math.max(0, os.clock() - meter.started)
+			if elapsed < meter.seconds_limit and elapsed >= meter.seconds_limit * frac then
+				table.insert(warn_reasons, ("%.0f/%.0fs elapsed (%.0fs left)"):format(
+					elapsed, meter.seconds_limit, math.max(0, meter.seconds_limit - elapsed)))
+			end
+		end
+	end
+	if final_reason and state ~= "final" then
+		return "final", ("[budget final: %s. Do not call any more tools; write your final report now.]"):format(final_reason)
+	end
+	if #warn_reasons > 0 and state == "none" then
+		return "warned", ("[budget wrap-up: %s. Start no new work; save or post what you have and finish.]"):format(
+			table.concat(warn_reasons, "; "))
+	end
+	return state, nil
+end
+
+local function turn_post_answer_notices(
+	system: string,
+	talk: Conversation,
+	count: number,
+	max_replies: number,
+	wrap_up: WrapUpState
+): WrapUpState
+	local current_bytes = context.payload_bytes(system, tool_specs(), talk.steps)
+	local decision = context.evaluate_budget(
+		talk.budget, current_bytes, M.compact_at, M.context_mode, M.context_warn, M.context_urgent, M.compact_nudges)
+	if decision.action == "compact" then
+		M.compact(system, talk)
+	elseif decision.notice then
+		append_notice(talk.steps, talk.ids, decision.notice)
+	end
+	local next_wrap_up, wrap_notice = budget_wrap_up_notice(wrap_up, count, max_replies)
+	if wrap_notice then
+		append_notice(talk.steps, talk.ids, wrap_notice)
+	end
+	return next_wrap_up
+end
+
 local function turn_answer_calls(
 	system: string,
 	talk: Conversation,
 	calls: { any },
 	cut_off: boolean,
-	count: number
-): (boolean, string?)
+	count: number,
+	max_replies: number,
+	repeat_box: RepeatBox,
+	wrap_up: WrapUpState
+): (boolean, string?, WrapUpState)
 	local permission = talk.permission
 	if permission then
 		permission.before_answer()
@@ -2497,14 +2772,18 @@ local function turn_answer_calls(
 	local stage = context.begin_stage(talk.steps)
 	local outer_stage = live.stage
 	live.stage = stage
+	local repeat_abort: string? = nil
 	local answer_ok, answer_err = pcall(talk.answer, talk, function(call): (string, boolean, { Part }?)
-		if cut_off then
-			return "error: this call was cut off by the output limit and did not run. Send it again, smaller.", true, nil
-		end
-		return run_tool(call)
+		return turn_execute_call(call, cut_off, repeat_box, function(reason: string)
+			repeat_abort = reason
+		end)
 	end)
 	live.stage = outer_stage
 	if not answer_ok then
+		if answer_err == REPEAT_ABORT and repeat_abort ~= nil then
+			talk:abandon(repeat_abort)
+			error(repeat_abort, 0)
+		end
 		error(answer_err, 0)
 	end
 	local committed, edited = context.commit_stage(talk.steps, stage)
@@ -2518,27 +2797,21 @@ local function turn_answer_calls(
 		end
 	end
 	if permission and permission.after_answer(count) then
-		return true, nil
+		return true, nil, wrap_up
 	end
 	local last = talk.steps[#talk.steps]
 	if terminal and terminal.finish_worker and not last.is_error and last.result then
-		return true, last.result[1].text
+		return true, last.result[1].text, wrap_up
 	end
-	local current_bytes = context.payload_bytes(system, tool_specs(), talk.steps)
-	local decision = context.evaluate_budget(
-		talk.budget, current_bytes, M.compact_at, M.context_mode, M.context_warn, M.context_urgent, M.compact_nudges)
-	if decision.action == "compact" then
-		M.compact(system, talk)
-	elseif decision.notice then
-		append_notice(talk.steps, talk.ids, decision.notice)
-	end
-	return false, nil
+	return false, nil, turn_post_answer_notices(system, talk, count, max_replies, wrap_up)
 end
 
 local function turn(system: string, talk: Conversation): string?
 	local waited = false
 	local max_replies = M.max_replies
 	local retries = M.finish_retries
+	local repeat_box: RepeatBox = { state = { kind = "empty" } }
+	local wrap_up: WrapUpState = "none"
 	local before_finish, finish_feedback, hook_name
 	if live.agent then
 		before_finish, finish_feedback, hook_name = M.agent_before_finish, M.agent_finish_feedback, "agent_before_finish"
@@ -2555,7 +2828,9 @@ local function turn(system: string, talk: Conversation): string?
 		local calls = talk:reply(reply.steps)
 		if #calls > 0 then
 			show_text(reply)
-			local stop_now, result_text = turn_answer_calls(system, talk, calls, cut_off, count)
+			local stop_now, result_text
+			stop_now, result_text, wrap_up = turn_answer_calls(
+				system, talk, calls, cut_off, count, max_replies, repeat_box, wrap_up)
 			if stop_now then
 				return result_text
 			end
@@ -2661,6 +2936,9 @@ end
 M.agent_model = nil :: string?
 M.agent_limit = 8
 M.agent_wait = 270
+M.agent_settle_secs = nil :: number?
+M.agent_liveness_after_secs = 5
+M.agent_heartbeat_secs = 90
 M.agent_seconds = 1800
 M.agent_fork_prompt = "You are a forked sub-agent starting from a snapshot of the lead's conversation above. "
 	.. "Focus only on the task below."
@@ -2692,6 +2970,7 @@ type AgentRun = {
 	dir: string,
 	base: string?,
 	forced: { string }?,
+	live_path: string?,
 }
 type Agent = {
 	worker: Worker,
@@ -2938,22 +3217,34 @@ local function work_init_live(agent: Agent)
 	live.seen = if isolated then moved(agent.seen, "", host.cwd) else table.clone(agent.seen)
 	live.wrote, live.shared_since = {}, if isolated then nil else file_clock()
 	live.effort = agent.effort
+	local tmpdir: string = host.env("TMPDIR") or ""
+	live.liveness = if tmpdir ~= ""
+		then { path = tmpdir .. "/" .. worker_liveness_filename(agent.name, agent.runs), phase = "starting", replies = 0, tools = 0 }
+		else nil
 end
 
 local function work(agent: Agent, system: string, task: string): string
 	local began = os.clock()
 	work_init_live(agent)
+	write_worker_liveness("starting", nil, nil)
 	local talk = Conversation.new(agent.model or M.agent_model or M.model)
 	talk.prompt_cache_key = agent.talk.prompt_cache_key
 	talk.steps = table.clone(agent.talk.steps)
 	sub_logs[talk] = sub_logs[agent.talk] or sub_log(agent.talk)
 	talk:say(task)
 	local limit: Allowance = agent.allowance or {}
-	local meter: Meter = { limit = limit, requests = 0, output = 0, known = 0 }
+	local seconds = agent.allowance and agent.allowance.seconds or M.agent_seconds
+	local meter: Meter = {
+		limit = limit,
+		requests = 0,
+		output = 0,
+		known = 0,
+		started = began,
+		seconds_limit = math.min(seconds, M.agent_seconds),
+	}
 	live.meter = meter
 	local artifacts: { [string]: string }? = nil
 	local submission: string? = nil
-	local seconds = agent.allowance and agent.allowance.seconds or M.agent_seconds
 	local ok, err = host.timed(math.min(seconds, M.agent_seconds), function()
 		if agent.mode == "workspace" then
 			live.skill_dirs = { ".hx/skills/", ".agents/skills/", ".claude/skills/" }
@@ -3158,8 +3449,90 @@ local function lead_only()
 	end
 end
 
+local function find_isolated_liveness_path(agent: Agent, parent_tmp: string, filename: string): string?
+	local run = agent.run
+	if run and run.live_path then
+		return run.live_path
+	end
+	local entries = host.list(parent_tmp)
+	if not entries then
+		return nil
+	end
+	local sorted = table.clone(entries)
+	table.sort(sorted)
+	for _, entry in sorted do
+		local bare = entry:gsub("/$", "")
+		if bare:match("^spawn%-") then
+			local candidate = parent_tmp .. "/" .. bare .. "/" .. filename
+			if host.stat(candidate) then
+				if run then
+					run.live_path = candidate
+				end
+				return candidate
+			end
+		end
+	end
+	return nil
+end
+
+local function read_worker_liveness(agent: Agent?, elapsed_secs: number): Liveness?
+	if not agent then
+		return nil
+	end
+	local parent_tmp: string = host.env("TMPDIR") or ""
+	if parent_tmp == "" then
+		return nil
+	end
+	local filename = worker_liveness_filename(agent.name, agent.runs)
+	local path = if agent.mode == "shared"
+		then parent_tmp .. "/" .. filename
+		else find_isolated_liveness_path(agent, parent_tmp, filename)
+	if not path then
+		return nil
+	end
+	local raw = host.read(path)
+	if not raw then
+		return nil
+	end
+	local ok, rec = pcall(json.decode, raw)
+	if not ok or type(rec) ~= "table" or type(rec.ts) ~= "number" then
+		return nil
+	end
+	local idle_secs = math.min(elapsed_secs, math.max(0, wall_now() - rec.ts))
+	local phase: LivePhase = if rec.phase == "thinking" or rec.phase == "tool" or rec.phase == "idle"
+		then rec.phase
+		else "starting"
+	return table.freeze({
+		elapsed_secs = elapsed_secs,
+		idle_secs = idle_secs,
+		phase = phase,
+		tool = if type(rec.tool) == "string" then rec.tool else nil,
+		detail = if type(rec.detail) == "string" then rec.detail else nil,
+		replies = if type(rec.replies) == "number" then rec.replies else 0,
+		tools = if type(rec.tools) == "number" then rec.tools else 0,
+	})
+end
+
+local function format_liveness_latest(info: Liveness): string
+	return M.printable(utf8_prefix(info.detail or info.tool or info.phase, 50))
+end
+
+local function read_agent_liveness(name: string, elapsed_secs: number): Liveness?
+	return read_worker_liveness(fleet.agents[name], elapsed_secs)
+end
+
+local function log_agent_heartbeat(name: string, elapsed: number)
+	local info = read_worker_liveness(fleet.agents[name], elapsed)
+	if info then
+		progress(("  agent %s: still running (%.0fs elapsed, last activity %.0fs ago, %s)")
+			:format(name, elapsed, info.idle_secs, format_liveness_latest(info)))
+	else
+		progress(("  agent %s: still running (%.0fs elapsed)"):format(name, elapsed))
+	end
+end
+
 local create_scheduler: typeof(require("./ext/_agents")) = builtin("_agents")
-local scheduler = create_scheduler(M, start, finish, lead_only)
+local scheduler = create_scheduler(M, start, finish, lead_only, read_agent_liveness, log_agent_heartbeat)
 type Handle = typeof(scheduler.send("", ""))
 type Worker = { read name: string, read send: (Worker, string) -> Handle }
 M.wait = scheduler.wait
@@ -3303,7 +3676,7 @@ table.insert(M.functions, {
 		.. 'fork seeds the worker with a snapshot of completed turns from your conversation. '
 		.. 'fresh resets history each send. workspace stages only the listed files, implies fresh and requires artifacts as UTF-8 text. '
 		.. 'all returns results in input order. Timeout returns nil. Zero polls without starting queued work. Waits are repeatable. '
-		.. 'r:cancel() asks to stop. Wait before reusing a worker.',
+		.. 'r:status() returns frozen state and live elapsed/idle activity. r:cancel() asks to stop. Wait before reusing a worker.',
 	run = M.agent,
 })
 
@@ -3407,8 +3780,20 @@ table.insert(M.functions, {
 				reports[handle] = nil
 			else
 				busy += 1
-				table.insert(lines, if started then ("[agent %s: still at work, %.0f s so far]"):format(handle.name, os.clock() - started)
-					else ("[agent %s: waiting for one of the %d places at work]"):format(handle.name, math.max(M.agent_limit, 1)))
+				if started then
+					local elapsed = math.max(0, os.clock() - started)
+					local info = if elapsed >= M.agent_liveness_after_secs
+						then read_worker_liveness(fleet.agents[handle.name], elapsed)
+						else nil
+					if info then
+						table.insert(lines, ("[agent %s: still at work, %.0f s so far, last activity %.0f s ago (%s)]")
+							:format(handle.name, elapsed, info.idle_secs, format_liveness_latest(info)))
+					else
+						table.insert(lines, ("[agent %s: still at work, %.0f s so far]"):format(handle.name, elapsed))
+					end
+				else
+					table.insert(lines, ("[agent %s: waiting for one of the %d places at work]"):format(handle.name, math.max(M.agent_limit, 1)))
+				end
 			end
 		end
 		if busy > 0 then

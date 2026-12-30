@@ -89,7 +89,9 @@ The built-in loop offers optional hooks for the lead and for subagent workers:
   end its send. It follows the same return rules; feedback goes through `M.agent_finish_feedback`. A project can
   use it to require a `finish_worker` submission before the send ends.
 - `M.shell_network` (`true` by default) controls whether the `run` and `bash` functions allow network sockets in child commands. Setting it to `false` passes `network = false` to `host.sh` without affecting `hx`'s own `host.post` requests.
-- `M.agent_budget()` returns the running worker send's live allowance snapshot (`requests_used`, `requests_limit`, `requests_left`, `output_used`, `output_limit`, `output_left`), or `nil` outside a worker send.
+- `M.repeat_call_limit` (`3` by default) stops stuck consecutive identical tool calls that fail repeatedly or return unchanged output. The breaching call is skipped with a warning; repeating it once more aborts the turn (`reason = "repeated_tool_call"` for workers). Stateful calls whose output changes and lead waits while workers are active do not trip it. Set to `0` to disable.
+- `M.budget_wrap_up` (`0.85` by default) appends a one-shot wrap-up notice once replies, requests, output tokens, or worker elapsed time reach that fraction of the limit, and a final notice when 1 request or reply remains. Set to `0` or `1` to disable.
+- `M.agent_budget()` returns the running worker send's live allowance snapshot (`requests_used`, `requests_limit`, `requests_left`, `output_used`, `output_limit`, `output_left`, `seconds_used`, `seconds_limit`, `seconds_left`), or `nil` outside a worker send.
 - `M.finish_retries` (2 by default) limits how many such retries a turn gets, within `M.max_replies`. A rejection
   with no retries left fails the turn and reports the last feedback instead of printing the draft. Neither hook
   runs on interruption, errors, the reply-limit fallback, or end of input.

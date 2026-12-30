@@ -461,6 +461,231 @@ local function run_agents_scenario(engine: any, sources: any, seed: number)
 	return { hash = sim.hash(), info = result }
 end
 
+local function has_result_text(input_steps: { any }, needle: string): boolean
+	for _, st in input_steps do
+		if st.type == "function_result" and type(st.result) == "table" then
+			for _, p in st.result do
+				if type(p) == "table" and type(p.text) == "string" and p.text:find(needle, 1, true) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function find_loop_fn(loop: any, name: string): any
+	for _, fn in loop.functions do
+		if fn.name == name then
+			return fn.run
+		end
+	end
+	error("missing loop function: " .. name, 0)
+end
+
+local function run_guards_and_liveness_scenario(engine: any, sources: any, seed: number): string
+	local logged: { string } = {}
+	local saw_wrap_up = false
+	local saw_final = false
+	local saw_seconds_left = false
+	local repeat_calls: { [number]: number } = {}
+	local wrap_calls: { [number]: number } = {}
+
+	local sim = engine.new({
+		seed = seed,
+		sources = sources,
+		quiet = false,
+		on_post = function(proc: any, _endpoint: string, body: string, _opts: any, _rng: any): { [string]: any }
+			local pid = proc.id
+			local decoded: any = real_json.decode(body)
+			local input_steps = if type(decoded) == "table" and type(decoded.input) == "table" then decoded.input else {}
+			local prompt = extract_last_text(input_steps)
+			local done_calls = count_results(input_steps)
+
+			if prompt:find("MODE:REPEAT_LOOP", 1, true) then
+				local n = (repeat_calls[pid] or 0) + 1
+				repeat_calls[pid] = n
+				return {
+					latency_ticks = 1,
+					status = 200,
+					text = engine.make_reply({
+						{
+							type = "function_call",
+							id = ("rep-%d-%d"):format(pid, n),
+							name = "lua",
+							arguments = { code = "error('stuck', 0)" },
+						},
+					}, "requires_action", 80, 20),
+				}
+			end
+
+			if prompt:find("MODE:WRAP_UP", 1, true) then
+				if has_result_text(input_steps, "[budget wrap-up:") then
+					saw_wrap_up = true
+				end
+				if has_result_text(input_steps, "[budget final:") then
+					saw_final = true
+				end
+				if done_calls >= 1 then
+					local sec_val = tonumber(last_result_text(input_steps))
+					if sec_val and sec_val > 0 then
+						saw_seconds_left = true
+					end
+				end
+				local n = (wrap_calls[pid] or 0) + 1
+				wrap_calls[pid] = n
+				if n <= 6 then
+					local code = if n == 1 then "return probe_budget()" else ("return 'step-%d'"):format(n)
+					return {
+						latency_ticks = 1,
+						status = 200,
+						text = engine.make_reply({
+							{
+								type = "function_call",
+								id = ("wu-%d-%d"):format(pid, n),
+								name = "lua",
+								arguments = { code = code },
+							},
+						}, "requires_action", 80, 20),
+					}
+				end
+				return {
+					latency_ticks = 1,
+					status = 200,
+					text = engine.make_reply({
+						{ type = "model_output", content = { { type = "text", text = "wrap ok" } } },
+					}, "completed", 80, 15),
+				}
+			end
+
+			if prompt:find("MODE:LIVE_SLOW", 1, true) then
+				if done_calls == 0 then
+					local write_part = if prompt:find("WS", 1, true) then "write('report.txt', 'ws-live') " else ""
+					return {
+						latency_ticks = 2,
+						status = 200,
+						text = engine.make_reply({
+							{
+								type = "function_call",
+								id = ("ls-%d"):format(pid),
+								name = "lua",
+								arguments = { code = write_part .. "host.sleep(1.8) return 'slept'" },
+							},
+						}, "requires_action", 90, 20),
+					}
+				end
+				return {
+					latency_ticks = 2,
+					status = 200,
+					text = engine.make_reply({
+						{ type = "model_output", content = { { type = "text", text = "live done" } } },
+					}, "completed", 90, 15),
+				}
+			end
+
+			return {
+				latency_ticks = 1,
+				status = 200,
+				text = engine.make_reply({
+					{ type = "model_output", content = { { type = "text", text = "ok" } } },
+				}, "completed", 60, 10),
+			}
+		end,
+	})
+
+	sim.vfs.ensure_dir("/sim/project/.hx")
+	sim.vfs.write("/sim/project/src/input.txt", "live-" .. tostring(seed), true)
+	local orig_log = sim.host.log
+	sim.host.log = function(text: string)
+		table.insert(logged, text)
+		orig_log(text)
+	end
+
+	local ok, err = sim.run(function()
+		local loop = sim.load_loop()
+		loop.repeat_call_limit = 3
+		loop.budget_wrap_up = 0.7
+		loop.agent_heartbeat_secs = 0.4
+		loop.agent_liveness_after_secs = 5
+		loop.agent_seconds = 30
+		table.insert(loop.functions, {
+			name = "probe_budget",
+			usage = "probe_budget()",
+			run = function()
+				local b = loop.agent_budget()
+				return if b and b.seconds_left then tostring(b.seconds_left) else "nil"
+			end,
+		})
+
+		local h_rep = loop.agent("rep_worker", { fresh = true, allowance = { requests = 10, seconds = 20 } }):send("MODE:REPEAT_LOOP")
+		local rep_res = h_rep:wait(15)
+		assert(rep_res ~= nil and rep_res.kind == "failed" and rep_res.reason == "repeated_tool_call",
+			("seed=%d: expected repeated_tool_call, got kind=%s reason=%s"):format(
+				seed, tostring(rep_res and rep_res.kind), tostring(rep_res and rep_res.reason)))
+
+		local h_wrap = loop.agent("wrap_worker", { fresh = true, allowance = { requests = 7, seconds = 30 } }):send("MODE:WRAP_UP")
+		local wrap_res = h_wrap:wait(15)
+		assert(wrap_res ~= nil and wrap_res.kind == "completed",
+			("seed=%d: wrap_worker failed: %s"):format(seed, tostring(wrap_res and wrap_res.error)))
+		assert(saw_seconds_left, ("seed=%d: M.agent_budget().seconds_left missing or non-positive"):format(seed))
+		assert(saw_wrap_up, ("seed=%d: wrap_worker did not see [budget wrap-up:]"):format(seed))
+		assert(saw_final, ("seed=%d: wrap_worker did not see [budget final:]"):format(seed))
+
+		local h_live = loop.agent("live_shared", { fresh = true }):send("MODE:LIVE_SLOW")
+		local h_ws = loop.agent("live_ws", {
+			workspace = { files = { "src" } },
+			artifacts = { "report.txt" },
+		}):send("MODE:LIVE_SLOW WS")
+		sim.host.sleep(0.5)
+		local st_shared = h_live:status()
+		local st_ws = h_ws:status()
+		assert(st_shared.state == "running" and st_shared.elapsed_secs >= 0 and st_shared.idle_secs ~= nil,
+			("seed=%d: shared liveness missing"):format(seed))
+		assert(st_shared.replies >= 1 and st_shared.tools >= 1 and st_shared.detail ~= nil,
+			("seed=%d: shared liveness counters/detail missing"):format(seed))
+		assert(st_ws.state == "running" and st_ws.elapsed_secs >= 0 and st_ws.idle_secs ~= nil,
+			("seed=%d: workspace liveness missing"):format(seed))
+		assert(st_ws.replies >= 1 and st_ws.tools >= 1,
+			("seed=%d: workspace liveness counters missing"):format(seed))
+
+		local both = loop.wait.all({ h_live, h_ws }, 15)
+		assert(both ~= nil and both[1].kind == "completed" and both[2].kind == "completed",
+			("seed=%d: live workers did not complete"):format(seed))
+		assert(h_live:status().state == "completed" and h_live:status().result == both[1],
+			("seed=%d: completed handle status mismatch"):format(seed))
+		local saw_hb = false
+		for _, line in logged do
+			if line:find("still running (", 1, true) then
+				saw_hb = true
+				break
+			end
+		end
+		assert(saw_hb, ("seed=%d: heartbeat did not log while waiting"):format(seed))
+
+		local agents_fn = find_loop_fn(loop, "agents")
+		loop.agent_wait = 0.3
+		loop.agent_heartbeat_secs = 0
+		loop.agent_liveness_after_secs = 5
+		local short_report = agents_fn({ { name = "slow_fmt", task = "MODE:LIVE_SLOW" } })
+		assert(short_report:find("%[agent slow_fmt: still at work, %d+ s so far%]") ~= nil,
+			("seed=%d: unexpected short still-at-work report: %s"):format(seed, short_report))
+		loop.agent_liveness_after_secs = 0
+		local live_report = agents_fn()
+		assert(live_report:find("last activity", 1, true) ~= nil and live_report:find("s ago (", 1, true) ~= nil,
+			("seed=%d: expected two-clock liveness in agents report: %s"):format(seed, live_report))
+		loop.agent_wait = 15
+		local final_report = agents_fn()
+		assert(final_report:find("live done", 1, true) ~= nil,
+			("seed=%d: slow_fmt did not finish: %s"):format(seed, final_report))
+		assert(#(sim.vfs.list("/sim/copies") or {}) == 0, ("seed=%d: leaked /sim/copies dir"):format(seed))
+		assert(sim.stats().active_children == 0, ("seed=%d: leaked active children"):format(seed))
+	end)
+	if not ok then
+		error(("agents_dst guards/liveness failed on seed=%d: %s\n%s"):format(seed, tostring(err), sim.dump(30)), 0)
+	end
+	return sim.hash()
+end
+
 local REGRESSION_SEEDS: { number } = { 94888 }
 
 function M.run(engine: any, sources: any, seeds: { number }): { passed: number, total_faults: number, total_spawns: number, total_virtual_secs: number }
@@ -483,11 +708,13 @@ function M.run(engine: any, sources: any, seeds: { number }): { passed: number, 
 	local total_virtual_secs = 0
 	for i, seed in run_seeds do
 		local first = run_agents_scenario(engine, sources, seed)
+		local first_g = run_guards_and_liveness_scenario(engine, sources, seed)
 		if i <= 3 then
 			local replay = run_agents_scenario(engine, sources, seed)
-			if first.hash ~= replay.hash then
-				error(("agents_dst nondeterministic replay on seed=%d: %s ~= %s"):format(
-					seed, first.hash, replay.hash), 0)
+			local replay_g = run_guards_and_liveness_scenario(engine, sources, seed)
+			if first.hash ~= replay.hash or first_g ~= replay_g then
+				error(("agents_dst nondeterministic replay on seed=%d: %s/%s ~= %s/%s"):format(
+					seed, first.hash, first_g, replay.hash, replay_g), 0)
 			end
 		end
 		passed += 1

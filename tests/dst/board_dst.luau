@@ -645,6 +645,12 @@ local function scenario_isolated_and_faults(engine: any, sources: any, seed: num
 		init_fn(init_loop)
 		assert(count_board_functions(init_loop) == 1, "duplicate board function after double init")
 		assert(#init_loop.agent_prompt == prompt_len, "duplicate prompt section after double init")
+		assert(init_loop.agent_prompt:find("Mid-run posts stay in peers' context", 1, true) ~= nil,
+			"board prompt missing context cost rule")
+		assert(init_loop.agent_prompt:find("Respect ownership", 1, true) ~= nil,
+			"board prompt missing ownership rule")
+		assert(init_loop.agent_prompt:find("Escalate without stalling", 1, true) ~= nil,
+			"board prompt missing non-blocking escalation rule")
 
 		local custom_loop = sim.load_loop()
 		attach_identity_probe(custom_loop)

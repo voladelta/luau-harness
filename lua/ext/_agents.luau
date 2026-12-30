@@ -8,18 +8,60 @@ type Outcome =
 		read patch: string?, read reason: string? }
 	| { read kind: "cancelled", read usage: Usage, read report: string, read patch: string? }
 type Result = Outcome & { read id: number, read name: string }
+type Liveness = {
+	read elapsed_secs: number,
+	read idle_secs: number,
+	read phase: string,
+	read tool: string?,
+	read detail: string?,
+	read replies: number,
+	read tools: number,
+}
+type HandleStatus =
+	{ read state: "queued", read id: number, read name: string }
+	| {
+		read state: "running" | "stopping",
+		read id: number,
+		read name: string,
+		read elapsed_secs: number,
+		read idle_secs: number?,
+		read phase: string?,
+		read tool: string?,
+		read detail: string?,
+		read replies: number?,
+		read tools: number?,
+	}
+	| { read state: "completed" | "failed" | "cancelled", read id: number, read name: string, read result: Result }
 type Handle = {
 	read id: number,
 	read name: string,
 	read wait: (Handle, number?) -> Result?,
 	read cancel: (Handle) -> boolean,
+	read status: (Handle) -> HandleStatus,
 }
 type JobState = "queued" | "running" | "stopping"
 type Job = { state: JobState, handle: Handle, task: string, child: number?, started: number? }
-type Settings = { read agent_limit: number, read agent_wait: number, read agent_settle_secs: number? }
+type Settings = {
+	read agent_limit: number,
+	read agent_wait: number,
+	read agent_settle_secs: number?,
+	read agent_heartbeat_secs: number?,
+}
 type Finish = (string, boolean, string, number, boolean) -> Outcome
+type LivenessFn = (string, number) -> Liveness?
+type HeartbeatFn = (string, number) -> ()
 
-return function(M: Settings, start: (string, string) -> number, finish: Finish, lead: () -> ())
+local function heartbeat_delay(base: number, step: number): number
+	if step <= 1 then
+		return base
+	elseif step == 2 then
+		return base * 2
+	end
+	return math.floor(base * 10 / 3 * 100 + 0.5) / 100
+end
+
+return function(M: Settings, start: (string, string) -> number, finish: Finish, lead: () -> (),
+	liveness: LivenessFn?, on_heartbeat: HeartbeatFn?)
 	local queue: { [number]: Job } = {}
 	local head, tail = 1, 0
 	local running: { [number]: Job } = {}
@@ -108,8 +150,7 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 		end
 	end
 
-	local function wait(handles: { Handle }, seconds: number?, any_one: boolean, settle_override: number?): Result?
-		lead()
+	local function validate_wait_args(handles: { Handle }, seconds: number?, any_one: boolean, settle_override: number?): (number, number)
 		local delay = if seconds == nil then M.agent_wait else seconds
 		local settle_secs = if settle_override == nil then (M.agent_settle_secs or 0) else settle_override
 		assert(type(delay) == "number" and delay >= 0 and delay < math.huge, "invalid wait timeout")
@@ -123,44 +164,117 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 			assert(results[handle] or job and job.handle == handle, "unknown request")
 		end
 		assert(size == n, "expected a dense list of requests")
-		local deadline = os.clock() + delay
-		local first = 1
-		local waited = false
-		while true do
-			for i = first, n do
-				local handle = handles[i]
-				if not results[handle] and delay == 0 then
-					local job = active[handle.name]
-					if job and job.child then
-						collect(0, { [job.child] = job })
-					end
-				end
-				if results[handle] then
-					if any_one then
-						if waited and delay > 0 then
-							settle_ready(deadline, settle_secs)
-						end
-						return results[handle]
-					end
-					if i == first then
-						first = i + 1
-					end
-				elseif not any_one and delay > 0 then
-					break
+		return delay, settle_secs
+	end
+
+	local function emit_heartbeats(handles: { Handle }, now: number)
+		if not on_heartbeat then
+			return
+		end
+		local seen: { [Handle]: boolean } = {}
+		for _, handle in handles do
+			local job = active[handle.name]
+			if job and job.handle == handle and (job.state == "running" or job.state == "stopping") and not seen[handle] then
+				seen[handle] = true
+				on_heartbeat(handle.name, math.max(0, now - (job.started :: number)))
+			end
+		end
+	end
+
+	local function handle_status(handle: Handle): HandleStatus
+		lead()
+		local result = results[handle]
+		if result then
+			return table.freeze({ state = result.kind, id = handle.id, name = handle.name, result = result })
+		end
+		local job = active[handle.name]
+		assert(job and job.handle == handle, "unknown request")
+		if job.state == "queued" then
+			return table.freeze({ state = "queued" :: "queued", id = handle.id, name = handle.name })
+		end
+		local elapsed = math.max(0, os.clock() - (job.started :: number))
+		local info = if liveness then liveness(handle.name, elapsed) else nil
+		local state: "running" | "stopping" = if job.state == "stopping" then "stopping" else "running"
+		return table.freeze({
+			state = state,
+			id = handle.id,
+			name = handle.name,
+			elapsed_secs = elapsed,
+			idle_secs = if info then info.idle_secs else nil,
+			phase = if info then info.phase else nil,
+			tool = if info then info.tool else nil,
+			detail = if info then info.detail else nil,
+			replies = if info then info.replies else nil,
+			tools = if info then info.tools else nil,
+		})
+	end
+
+	local function poll_ready(handles: { Handle }, first: number, delay: number, any_one: boolean): (Result?, number)
+		for i = first, #handles do
+			local handle = handles[i]
+			if not results[handle] and delay == 0 then
+				local job = active[handle.name]
+				if job and job.child then
+					collect(0, { [job.child] = job })
 				end
 			end
-			local left = deadline - os.clock()
-			if left <= 0 or first > n then
+			if results[handle] then
+				if any_one then
+					return results[handle], first
+				end
+				if i == first then
+					first = i + 1
+				end
+			elseif not any_one and delay > 0 then
+				break
+			end
+		end
+		return nil, first
+	end
+
+	local function wait(handles: { Handle }, seconds: number?, any_one: boolean, settle_override: number?): Result?
+		lead()
+		local delay, settle_secs = validate_wait_args(handles, seconds, any_one, settle_override)
+		local deadline = os.clock() + delay
+		local hb_base = if delay > 0 and on_heartbeat then (M.agent_heartbeat_secs or 0) else 0
+		local hb_step = 1
+		local next_hb: number? = if hb_base > 0 then os.clock() + heartbeat_delay(hb_base, 1) else nil
+		local first, waited = 1, false
+		while true do
+			local ready: Result?
+			ready, first = poll_ready(handles, first, delay, any_one)
+			if ready then
+				if waited and delay > 0 then
+					settle_ready(deadline, settle_secs)
+				end
+				return ready
+			end
+			local now = os.clock()
+			local left = deadline - now
+			if left <= 0 or first > #handles then
 				return nil
 			end
-			local progressed = dispatch()
-			if not progressed then
+			if not dispatch() then
 				if count == 0 then
 					return nil
 				end
 				waited = true
-				if not collect(left, running) then
-					return nil
+				local slice = if next_hb then math.min(left, math.max(0, next_hb - now)) else left
+				if collect(slice, running) then
+					if next_hb then
+						hb_step = 1
+						next_hb = os.clock() + heartbeat_delay(hb_base, 1)
+					end
+				else
+					local after = os.clock()
+					if after >= deadline then
+						return nil
+					end
+					if next_hb and after >= next_hb and on_heartbeat then
+						emit_heartbeats(handles, after)
+						hb_step += 1
+						next_hb = after + heartbeat_delay(hb_base, hb_step)
+					end
 				end
 			end
 		end
@@ -206,7 +320,7 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 		assert(not active[name], name .. " is still at work on its last task")
 		assert(type(task) == "string" and task:find("%S"), "expected a nonempty task")
 		tail += 1
-		local handle = table.freeze({ id = tail, name = name, wait = one, cancel = cancel })
+		local handle: Handle = table.freeze({ id = tail, name = name, wait = one, cancel = cancel, status = handle_status })
 		local job: Job = { state = "queued", handle = handle, task = task }
 		active[name], queue[tail] = job, job
 		while dispatch() do end

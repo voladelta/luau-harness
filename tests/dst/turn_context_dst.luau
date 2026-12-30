@@ -275,17 +275,161 @@ return "too few turns"
 	return { hash = sim.hash(), info = result }
 end
 
+local function has_result_substring(input_steps: { any }, needle: string): boolean
+	for _, st in input_steps do
+		if st.type == "function_result" and type(st.result) == "table" then
+			for _, p in st.result do
+				if type(p) == "table" and type(p.text) == "string" and p.text:find(needle, 1, true) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function last_result_text_of(input_steps: { any }): string
+	for i = #input_steps, 1, -1 do
+		local st = input_steps[i]
+		if st.type == "function_result" and type(st.result) == "table" and #st.result > 0 then
+			return tostring(st.result[1].text or "")
+		end
+	end
+	return ""
+end
+
+local function run_guards_scenario(engine: any, sources: any, seed: number): string
+	local phase = "stateful"
+	local step = 0
+	local saw_wrap_up = false
+	local saw_final = false
+	local saw_skip = false
+	local recovered_val = ""
+	local wrap_up_early = false
+
+	local sim = engine.new({
+		seed = seed,
+		sources = sources,
+		on_post = function(_proc: any, _endpoint: string, body: string, _opts: any, _rng: any): { [string]: any }
+			local decoded: any = real_json.decode(body)
+			local input_steps = if type(decoded) == "table" and type(decoded.input) == "table" then decoded.input else {}
+			step += 1
+			if phase == "stateful" then
+				if step <= 4 then
+					return {
+						latency_ticks = 1,
+						status = 200,
+						text = make_call_reply(("st-%d"):format(step), "sc = (sc or 0) + 1 return sc", 80, 20),
+					}
+				end
+				return { latency_ticks = 1, status = 200, text = make_text_reply("stateful ok", 80, 10) }
+			elseif phase == "skip_recover" then
+				if step <= 3 then
+					return {
+						latency_ticks = 1,
+						status = 200,
+						text = make_call_reply(("sk-%d"):format(step), "fc = (fc or 0) + 1 error('boom', 0)", 80, 20),
+					}
+				elseif step == 4 then
+					if last_result_text_of(input_steps):find("call skipped", 1, true) then
+						saw_skip = true
+					end
+					return {
+						latency_ticks = 1,
+						status = 200,
+						text = make_call_reply("sk-4", "return fc", 80, 20),
+					}
+				end
+				recovered_val = last_result_text_of(input_steps)
+				return { latency_ticks = 1, status = 200, text = make_text_reply("recovered", 80, 10) }
+			elseif phase == "abort" then
+				return {
+					latency_ticks = 1,
+					status = 200,
+					text = make_call_reply(("ab-%d"):format(step), "return 'same'", 80, 20),
+				}
+			else
+				if step <= 4 and (has_result_substring(input_steps, "[budget wrap-up:")
+					or has_result_substring(input_steps, "[budget final:")) then
+					wrap_up_early = true
+				end
+				if has_result_substring(input_steps, "[budget wrap-up:") then
+					saw_wrap_up = true
+				end
+				if has_result_substring(input_steps, "[budget final:") then
+					saw_final = true
+				end
+				if step <= 6 then
+					return {
+						latency_ticks = 1,
+						status = 200,
+						text = make_call_reply(("wu-%d"):format(step), ("return %d"):format(step), 80, 20),
+					}
+				end
+				return { latency_ticks = 1, status = 200, text = make_text_reply("wrapped up", 80, 10) }
+			end
+		end,
+	})
+
+	sim.vfs.ensure_dir("/sim/project/.hx")
+	local ok, err = sim.run(function()
+		local loop = sim.load_loop()
+		loop.repeat_call_limit = 3
+		loop.budget_wrap_up = 0.7
+		loop.context_mode = "off"
+		local system = loop.system_prompt()
+
+		phase, step = "stateful", 0
+		local t1 = loop.Conversation.new()
+		t1:say("stateful")
+		loop.turn(system, t1)
+		engine.assert_conversation_valid(t1, seed, "guards_stateful")
+
+		phase, step = "skip_recover", 0
+		local t2 = loop.Conversation.new()
+		t2:say("skip_recover")
+		loop.turn(system, t2)
+		engine.assert_conversation_valid(t2, seed, "guards_skip_recover")
+		assert(saw_skip, ("seed=%d: 3rd identical failing call was not skipped"):format(seed))
+		assert(recovered_val == "2", ("seed=%d: expected fc=2 after skip, got %q"):format(seed, recovered_val))
+
+		phase, step = "abort", 0
+		local t3 = loop.Conversation.new()
+		t3:say("abort")
+		local ab_ok, ab_err = pcall(loop.turn, system, t3)
+		assert(not ab_ok and tostring(ab_err):find("repeated identical lua call 4 times", 1, true) ~= nil,
+			("seed=%d: expected repeat abort, got ok=%s err=%s"):format(seed, tostring(ab_ok), tostring(ab_err)))
+		engine.assert_conversation_valid(t3, seed, "guards_abort")
+
+		phase, step = "wrap_up", 0
+		loop.max_replies = 7
+		local t4 = loop.Conversation.new()
+		t4:say("wrap_up")
+		loop.turn(system, t4)
+		engine.assert_conversation_valid(t4, seed, "guards_wrap_up")
+		assert(not wrap_up_early, ("seed=%d: budget wrap-up fired too early"):format(seed))
+		assert(saw_wrap_up, ("seed=%d: lead did not see [budget wrap-up:]"):format(seed))
+		assert(saw_final, ("seed=%d: lead did not see [budget final:]"):format(seed))
+	end)
+	if not ok then
+		error(("turn_context_dst guards failed on seed=%d: %s\n%s"):format(seed, tostring(err), sim.dump(30)), 0)
+	end
+	return sim.hash()
+end
+
 function M.run(engine: any, sources: any, seeds: { number }): { passed: number, total_faults: number, total_virtual_secs: number }
 	local passed = 0
 	local total_faults = 0
 	local total_virtual_secs = 0
 	for i, seed in seeds do
 		local first = run_turn_fault_scenario(engine, sources, seed)
+		local first_guards = run_guards_scenario(engine, sources, seed)
 		if i <= 3 then
 			local replay = run_turn_fault_scenario(engine, sources, seed)
-			if first.hash ~= replay.hash then
-				error(("turn_context_dst nondeterministic replay on seed=%d: %s ~= %s"):format(
-					seed, first.hash, replay.hash), 0)
+			local replay_guards = run_guards_scenario(engine, sources, seed)
+			if first.hash ~= replay.hash or first_guards ~= replay_guards then
+				error(("turn_context_dst nondeterministic replay on seed=%d: %s/%s ~= %s/%s"):format(
+					seed, first.hash, first_guards, replay.hash, replay_guards), 0)
 			end
 		end
 		passed += 1

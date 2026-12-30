@@ -23,7 +23,13 @@ its check command and a reminder to coordinate through `board`:
 
 - Claim non-overlapping scope with `board.claim(key, note, { ttl_secs? })` (atomic compare-and-swap).
 - Pull unblocked queue items with `board.task_ready()`, `board.task_claim(id, note?)`, and `board.task_done(id, result?)`.
-- Post only findings, contracts, blockers and ruled-out paths that change what another agent does—never narrate routine steps: `board.post(text, { topic?, to? })`.
+- Mid-run posts stay in peers' context for the rest of the task, costing speed and focus. Post only findings, contracts,
+  blockers and ruled-out paths that change what another agent does—never narrate routine steps:
+  `board.post(text, { topic?, to? })`.
+- Respect ownership: treat the owner of an active claim or claimed task as its owner. Send what it needs via
+  `board.post(text, { to = owner })` and let it decide; do not take over or redo its work unless reassigned or expired.
+- Escalate without stalling: when an ambiguity needs the lead's call, post the question with the default you will take,
+  then keep working on that default.
 - Pass `to = "<name>"` when steering or answering one specific peer, or `board.subscribe({ "topic" })` to filter broadcasts.
 - Pin structured shared facts or checkpoints with `board.pin(key, value, note?, { expected_rev?, verified? })`. Verified or host-pinned keys cannot be overwritten by workers.
 - Read `[board: ...]` updates appended to tool results so peers avoid repeating work and build on each other.
