@@ -54,6 +54,49 @@ type PinEntry = {
 	ts_sec: number,
 }
 
+type PostReceipt = {
+	read id: string,
+	read author: string,
+	read to: string?,
+	read topic: string?,
+	read reply_to: string?,
+	read bytes: number,
+}
+
+type ClaimReceipt =
+	{ read ok: boolean, read key: string, read owner: string, read note: string? }
+	| {
+		read ok: boolean,
+		read key: string,
+		read owner: string,
+		read note: string?,
+		read replaced: string?,
+		read ttl_secs: number?,
+	}
+
+type ReleaseReceipt =
+	{ read ok: boolean, read key: string }
+	| { read ok: boolean, read key: string, read reason: string }
+	| { read ok: boolean, read key: string, read owner: string, read reason: string }
+
+type PinReceipt = {
+	read key: string,
+	read author: string,
+	read bytes: number,
+}
+
+type BoardApi = {
+	read dir: string,
+	read post: (unknown, PostOpts?) -> PostReceipt,
+	read read: (ReadOpts?) -> { Message },
+	read claim: (unknown, unknown, ClaimOpts?) -> ClaimReceipt,
+	read release: (unknown, ForceOpts?) -> ReleaseReceipt,
+	read claims: () -> { [string]: ActiveClaim },
+	read pin: (unknown, unknown, unknown) -> PinReceipt,
+	read pins: (unknown) -> any,
+	read status: () -> { [string]: any },
+}
+
 type Config = {
 	session_dir: string,
 	msgs_dir: string,
@@ -425,9 +468,9 @@ local function parse_options(opts: BindOpts?, project_root: string, bind_seq: nu
 end
 
 local function current_actor(M: any): Actor
-	local getter = M.agent_identity
-	if type(getter) == "function" then
-		local id: Identity? = getter()
+	if type(M.agent_identity) == "function" then
+		local getter: () -> Identity? = M.agent_identity
+		local id = getter()
 		if id ~= nil then
 			return {
 				author = id.name,
@@ -476,7 +519,7 @@ local function ensure_gitignore(ctx: BoardContext)
 	end
 	local path = ctx.gitignore.root .. "/.gitignore"
 	if host.stat(path) or host.write(path, "*\n") then
-		ctx.gitignore = { kind = "ready" }
+		ctx.gitignore = { kind = "ready" :: "ready" }
 	end
 end
 
@@ -539,7 +582,7 @@ local function parse_post_opts(opts: PostOpts?, my_author: string): (string?, st
 	return topic, reply_to, target
 end
 
-local function board_post(ctx: BoardContext, text: unknown, opts: PostOpts?): { [string]: any }
+local function board_post(ctx: BoardContext, text: unknown, opts: PostOpts?): PostReceipt
 	local actor = require_actor(ctx)
 	check("board.post", text, 1, "text", "string", false)
 	local body = text :: string
@@ -652,7 +695,7 @@ local function read_active_claims(claims_dir: string): { [string]: ActiveClaim }
 	return out
 end
 
-local function board_claim(ctx: BoardContext, key_raw: unknown, note_raw: unknown, opts: ClaimOpts?): { [string]: any }
+local function board_claim(ctx: BoardContext, key_raw: unknown, note_raw: unknown, opts: ClaimOpts?): ClaimReceipt
 	local actor = require_actor(ctx)
 	local key = validate_key(key_raw, "key")
 	local note = validate_note("board.claim", note_raw)
@@ -671,7 +714,7 @@ local function board_claim(ctx: BoardContext, key_raw: unknown, note_raw: unknow
 	return table.freeze({ ok = true, key = key, owner = actor.author, note = note, replaced = replaced, ttl_secs = ttl_secs })
 end
 
-local function board_release(ctx: BoardContext, key_raw: unknown, opts: ForceOpts?): { [string]: any }
+local function board_release(ctx: BoardContext, key_raw: unknown, opts: ForceOpts?): ReleaseReceipt
 	local actor = require_actor(ctx)
 	local key = validate_key(key_raw, "key")
 	local force = parse_force_opt("board.release", opts, 2)
@@ -716,7 +759,7 @@ local function read_all_pins(pins_dir: string): ({ [string]: PinEntry }, { strin
 	return out, keys
 end
 
-local function board_pin(ctx: BoardContext, key_raw: unknown, value: unknown, note_raw: unknown): { [string]: any }
+local function board_pin(ctx: BoardContext, key_raw: unknown, value: unknown, note_raw: unknown): PinReceipt
 	local actor = require_actor(ctx)
 	local key = validate_key(key_raw, "key")
 	if value == nil then
@@ -793,7 +836,7 @@ local function wrap_lua_tool(ctx: BoardContext)
 	end
 	for _, tool in ctx.loop.tools do
 		if type(tool) == "table" and tool.name == "lua" and type(tool.run) == "function" then
-			local base_run = original_runs[tool] or tool.run
+			local base_run: ({ [string]: any }) -> (string, boolean, any) = original_runs[tool] or tool.run
 			original_runs[tool] = base_run
 			tool.run = function(args: { [string]: any }): (string, boolean, any)
 				local out, failed, images = base_run(args)
@@ -825,7 +868,7 @@ local function wrap_lua_tool(ctx: BoardContext)
 	end
 end
 
-local function upsert_function(M: any, api: { [string]: any })
+local function upsert_function(M: any, api: BoardApi)
 	if type(M.functions) ~= "table" then
 		return
 	end
@@ -839,7 +882,7 @@ local function upsert_function(M: any, api: { [string]: any })
 	table.insert(M.functions, entry)
 end
 
-local function bind(M: any, opts: BindOpts?): { [string]: any }
+local function bind(M: any, opts: BindOpts?): BoardApi
 	bind_counter += 1
 	local project_root = normalize_path("/", host.cwd :: string)
 	local cfg = parse_options(opts, project_root, bind_counter)

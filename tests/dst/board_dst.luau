@@ -177,7 +177,8 @@ local function scenario_concurrent_peers(engine: any, sources: any, seed: number
 		local names = { "p1", "p2", "p3" }
 		local handles: { any } = {}
 		for _, n in names do
-			table.insert(handles, loop.agent(n):send("PEER:" .. n))
+			local handle: any = loop.agent(n):send("PEER:" .. n)
+			table.insert(handles, handle)
 		end
 		local res = loop.wait.all(handles, 30)
 		assert(res ~= nil and #res == 3, "wait.all failed")
@@ -637,7 +638,8 @@ local function scenario_isolated_and_faults(engine: any, sources: any, seed: num
 		assert(api_local.status().my_posts == 1, "retry post did not increment my_posts")
 
 		local init_loop = sim.load_loop()
-		local init_fn = assert(sim.host.load(sources.initializers.board, "=lua/skills/board/init.luau"))()
+		local load_init: () -> any = assert(sim.host.load(sources.initializers.board, "=lua/skills/board/init.luau"))
+		local init_fn: (any) -> () = load_init()
 		init_fn(init_loop)
 		local prompt_len = #init_loop.agent_prompt
 		init_fn(init_loop)

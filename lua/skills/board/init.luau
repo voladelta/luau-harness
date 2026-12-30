@@ -26,7 +26,7 @@ return function(M: any)
 		local board_mod = load_board()
 		board_mod.bind(M)
 	end
-	local current = if type(M.agent_prompt) == "string" then M.agent_prompt else ""
+	local current: string = if type(M.agent_prompt) == "string" then M.agent_prompt else ""
 	if not current:find("# Shared message board", 1, true) then
 		M.agent_prompt = current .. WORKER_BOARD_PROMPT
 	end
