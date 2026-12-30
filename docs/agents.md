@@ -46,7 +46,8 @@ the agents' steps, which is what keeps a long job inside its context.
   share the directory, a file it never read that was written after its task began. The refusal says to read the
   file first, so it costs a step and loses nothing. `edit` reads the file as it is and replaces one text in it,
   so it carries another's change along rather than undoing it. Commands and `host.write` are not checked: two
-  agents that run a formatter over the same file still overwrite each other.
+  agents that run a formatter over the same file still overwrite each other. For live peer coordination
+  across shared workers (findings, claims and pinned values), use `--workflow board` ([Board](board.md)).
 - **Working apart.** `{ name = "x", task = "...", copy = true }` gives the task a fresh copy of the project,
   `NAME-N` in the session's `host.copies` (`~/.cache/hx/copies/PROJECT-XXXXXX`, or `$TMPDIR/hx-copies-XXXXXX`
   when there is no cache directory to write), made as it starts: the files as they stand, build outputs and all,

@@ -14,6 +14,7 @@ hx --model carbon "same, on Gemini 4 Carbon"
 hx --workflow rpi "move the config loader to TOML"   # Carbon researches and plans, Helium agents implement
 hx --workflow review "review the current diff"
 hx --workflow climb "minimize clock cycles in schedule.py"
+hx --workflow board "investigate and fix the flaky test suite with parallel agents"
 hx --resume last "now add the tests"        # go on from the last conversation saved in .hx/log
 ```
 
@@ -90,8 +91,9 @@ stderr, so `hx "..." > answer.txt` captures the answer. Every option, variable a
 | [The loop](docs/loop.md) | the agent's one tool and its functions, `.hx/loop.luau`, Gemini settings, compaction, caching, logs |
 | [Agents](docs/agents.md) | `agents()`, which runs tasks side by side, request handles, and workflows |
 | [Climb](docs/climb.md) | `--workflow climb`: clean-reset relay and parallel swarm hill-climbing harness |
+| [Board](docs/board.md) | `--workflow board`: domain-agnostic peer message board with atomic claims and pinned values |
 | [Extensions](docs/extensions.md) | `.hx/ext/`, and the built-in `bytes`, `text`, `path`, `csv`, `data`, `search`, `http`, `web` and `exa` |
-| [Skills](docs/skills.md) | where hx finds skills, how the model loads them, and the built-in `hx`, `rpi`, `review`, `context` and `climb` |
+| [Skills](docs/skills.md) | where hx finds skills, how the model loads them, and the built-in `hx`, `rpi`, `review`, `context`, `climb` and `board` |
 | [Host primitives](docs/host.md) | every `host.*` and `json.*` call Luau has |
 | [Development](docs/development.md) | the source files, the dev build, linters and tests |
 

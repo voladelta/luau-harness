@@ -1590,6 +1590,89 @@ end
         for req in worker_reqs:
             self.assertNotIn("follows the climb workflow", req["system_instruction"])
 
+    def test_board_workflow_coordinates_peers_and_guards_isolated_workers(self):
+        lead_turns = [
+            call("lua", {"code": (
+                "local a = agent('alpha'):send('ROLE:alpha')\n"
+                "local b = agent('beta'):send('ROLE:beta')\n"
+                "local iso = agent('iso', { copy = true }):send('ROLE:iso')\n"
+                "local res = wait.all({ a, b, iso }, 30)\n"
+                "assert(res ~= nil and #res == 3, 'workers timed out')\n"
+                "for _, r in res do assert(r.kind == 'completed', r.report) end\n"
+                "return json.encode({ status = board.status(), pin = board.pins('contract') })"
+            )}, "lead-1"),
+            say("board coordinated"),
+        ]
+        state = {"alpha": 0, "beta": 0, "iso": 0}
+
+        def answer(request):
+            system = request.get("system_instruction", "")
+            task = task_of(request)
+            if task == "board it":
+                return lead_turns.pop(0)
+            if task == "ROLE:alpha":
+                state["alpha"] += 1
+                self.assertIn("# Shared message board", system)
+                if state["alpha"] == 1:
+                    return call("lua", {"code": (
+                        "assert(board.claim('part_a', 'alpha scope').ok)\n"
+                        "board.pin('contract', { version = 1 }, 'v1')\n"
+                        "board.post('alpha-ready', { topic = 'sync' })\n"
+                        "board.post('dm-to-beta', { to = 'beta' })\n"
+                        "host.sleep(0.5)\n"
+                        "return 'alpha-1'"
+                    )}, "a-1")
+                if state["alpha"] == 2:
+                    return call("lua", {"code": "host.sleep(0.5) return 'alpha-2'"}, "a-2")
+                return say("alpha done")
+            if task == "ROLE:beta":
+                state["beta"] += 1
+                self.assertIn("# Shared message board", system)
+                if state["beta"] == 1:
+                    return call("lua", {"code": (
+                        "assert(board.claim('part_b', 'beta scope').ok)\n"
+                        "board.post('beta-ready', { topic = 'sync' })\n"
+                        "host.sleep(0.5)\n"
+                        "return 'beta-1'"
+                    )}, "b-1")
+                if state["beta"] == 2:
+                    return call("lua", {"code": "host.sleep(0.5) return 'beta-2'"}, "b-2")
+                return say("beta done")
+            if task == "ROLE:iso":
+                state["iso"] += 1
+                if state["iso"] == 1:
+                    return call("lua", {"code": (
+                        "local ok, err = pcall(board.post, 'blocked')\n"
+                        "assert(not ok and tostring(err):find('isolated worker', 1, true))\n"
+                        "return 'iso-guarded'"
+                    )}, "i-1")
+                return say("iso done")
+            return say("done")
+
+        self.model.answer = answer
+        done = self.run_hx("--workflow", "board", "board it")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("board coordinated", done.stdout)
+        lead_reqs = [r for r in self.model.requests if task_of(r) == "board it"]
+        self.assertIn("follows the board workflow", lead_reqs[0]["system_instruction"])
+        gitignore_path = os.path.join(self.project, ".hx", "board", ".gitignore")
+        self.assertTrue(os.path.exists(gitignore_path))
+        with open(gitignore_path) as f:
+            self.assertEqual(f.read(), "*\n")
+        lead_tool = self.tool_results([r for r in self.model.requests if task_of(r) == "board it"])[0]
+        self.assertIn('"messages":3', lead_tool)
+        self.assertIn("alpha-ready", lead_tool)
+        self.assertIn("beta-ready", lead_tool)
+        self.assertNotIn("dm-to-beta", lead_tool)
+        self.assertIn('"version":1', lead_tool)
+        alpha_joined = "\n".join(self.tool_results([r for r in self.model.requests if task_of(r) == "ROLE:alpha"]))
+        beta_joined = "\n".join(self.tool_results([r for r in self.model.requests if task_of(r) == "ROLE:beta"]))
+        self.assertIn("beta-ready", alpha_joined)
+        self.assertNotIn("alpha-ready", alpha_joined)
+        self.assertIn("alpha-ready", beta_joined)
+        self.assertIn("dm-to-beta", beta_joined)
+        self.assertNotIn("beta-ready", beta_joined)
+
     def test_climb_enforces_eval_network_env_and_concurrency_cap(self):
         overlap_log = os.path.join(self.project, "eval_overlap.log")
         with open(os.path.join(self.project, "eval.py"), "w") as f:

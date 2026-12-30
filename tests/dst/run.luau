@@ -54,6 +54,22 @@ local function load_sources(source_dir: string?): {
 	for k, v in host.initializers do
 		inits[k] = v
 	end
+	local skill_entries = host.list(source_dir .. "/skills")
+	if skill_entries then
+		for _, entry in skill_entries do
+			local name = entry:match("^(.+)/$")
+			if name then
+				local skill_md = host.read(source_dir .. "/skills/" .. name .. "/SKILL.md")
+				if skill_md then
+					skills[name] = skill_md
+				end
+				local init_src = host.read(source_dir .. "/skills/" .. name .. "/init.luau")
+				if init_src then
+					inits[name] = init_src
+				end
+			end
+		end
+	end
 	return {
 		loop = loop_src,
 		extensions = exts,
@@ -97,6 +113,7 @@ local det = load_mod("tests/dst/determinism_check.luau")
 local engine = load_mod("tests/dst/engine.luau")
 local turn_context = load_mod("tests/dst/turn_context_dst.luau")
 local agents = load_mod("tests/dst/agents_dst.luau")
+local board = load_mod("tests/dst/board_dst.luau")
 local climb = load_mod("tests/dst/climb_dst.luau")
 local providers = load_mod("tests/dst/providers_dst.luau")
 local workspace = load_mod("tests/dst/workspace_dst.luau")
@@ -130,6 +147,12 @@ if not opts.suite or opts.suite == "climb" then
 	local r = climb.run(engine, sources, seeds)
 	print(("dst: climb ok (%d seeds, %d legs, %d evals, %d faults, %.1fs virtual)"):format(
 		r.passed, r.total_legs, r.total_evals, r.total_faults, r.total_virtual_secs))
+end
+
+if not opts.suite or opts.suite == "board" then
+	local r = board.run(engine, sources, seeds)
+	print(("dst: board ok (%d seeds, %d posts, %d faults, %.1fs virtual)"):format(
+		r.passed, r.total_posts, r.total_faults, r.total_virtual_secs))
 end
 
 if not opts.suite or opts.suite == "providers" then

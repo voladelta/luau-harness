@@ -331,6 +331,16 @@ function M.new(config: SimConfig)
 		table.insert(trace, { tick = tick, proc = pid, kind = kind, detail = detail })
 	end
 
+	local function touch_dir(path: string)
+		local norm = normalize_path("/", path)
+		local node = nodes[norm]
+		if node and node.kind == "dir" then
+			rev_seq += 1
+			node.rev = rev_seq
+			node.mtime = now_mtime()
+		end
+	end
+
 	local function ensure_dir(path: string, mode: string?)
 		local norm = normalize_path("/", path)
 		local cur = ""
@@ -378,6 +388,9 @@ function M.new(config: SimConfig)
 			mtime = now_mtime(),
 			rev = rev_seq,
 		}
+		if not existing then
+			touch_dir(parent_dir(norm))
+		end
 		record("write", norm .. " (" .. tostring(#data) .. "B)")
 		return true, nil
 	end
@@ -417,6 +430,7 @@ function M.new(config: SimConfig)
 			if node.kind == "file" then
 				if node.durable == nil then
 					nodes[k] = nil
+					touch_dir(parent_dir(k))
 					lost += 1
 				elseif node.visible ~= node.durable then
 					rev_seq += 1
@@ -440,6 +454,7 @@ function M.new(config: SimConfig)
 			mtime = now_mtime(),
 			rev = rev_seq,
 		}
+		touch_dir(parent_dir(norm))
 		record("symlink", norm .. " -> " .. target)
 		return true, nil
 	end
@@ -581,6 +596,9 @@ function M.new(config: SimConfig)
 		for _, k in doomed do
 			nodes[k] = nil
 		end
+		if #doomed > 0 then
+			touch_dir(parent_dir(norm))
+		end
 	end
 
 	local function vfs_rename(src: string, dst: string): boolean
@@ -598,6 +616,8 @@ function M.new(config: SimConfig)
 			node.mtime = now_mtime()
 			nodes[to] = node
 			nodes[from] = nil
+			touch_dir(parent_dir(from))
+			touch_dir(parent_dir(to))
 			return true
 		end
 		return false

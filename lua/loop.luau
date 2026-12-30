@@ -1526,6 +1526,22 @@ function M.agent_budget(): {
 	}
 end
 
+function M.agent_identity(): {
+	name: string,
+	run: number,
+	isolated: boolean,
+}?
+	local agent = live.agent
+	if not agent then
+		return nil
+	end
+	return {
+		name = agent.name,
+		run = agent.run,
+		isolated = agent.isolated,
+	}
+end
+
 local function available(meter: Meter): number?
 	local limit = meter.limit
 	if limit.requests and meter.requests >= limit.requests then

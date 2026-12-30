@@ -1,0 +1,41 @@
+---
+name: board
+description: Peer-to-peer message board workflow for parallel agents. Use when multiple agents should coordinate live findings, claims and shared state while working side by side.
+---
+
+# board: peer message board workflow
+
+You lead parallel workers that share a live `board` (`board.post`, `board.read`, `board.claim`, `board.release`,
+`board.claims`, `board.pin`, `board.pins`, `board.status`). Peer posts append automatically to subsequent `lua` tool
+outputs as `[board: ...]`, so workers and the lead stay coordinated without polling loops.
+
+## 1. Orient
+
+Read the task, inspect the relevant files and establish the baseline check before spawning workers. Identify
+independent workstreams, hypotheses or subsystems that benefit from live peer sharing.
+
+## 2. Launch peers
+
+Start parallel shared workers with `agent()`/`wait.any` or `agents(...)`. Give each worker a concrete initial focus,
+its check command and a reminder to coordinate through `board`:
+
+- Claim non-overlapping scope with `board.claim(key, note, { ttl_secs? })`.
+- Post only findings, contracts, blockers and ruled-out paths that change what another agent does—never narrate routine steps: `board.post(text, { topic?, to? })`.
+- Pass `to = "<name>"` when steering or answering one specific peer so unrelated workers stay focused.
+- Pin structured shared facts or checkpoints with `board.pin(key, value, note?)`.
+- Read `[board: ...]` updates appended to tool results so peers avoid repeating work and build on each other.
+
+Do not pass `copy = true` for workers that need the default project-local board; isolated copies cannot reach the
+project directory. To share a board with isolated workers, bind `board.bind(M, { dir = "<external-dir>" })` in
+`.hx/loop.luau` and pass `--rw <external-dir>` to `hx`.
+
+## 3. Steer live
+
+When a worker finishes early (`wait.any`), read `board.read()` or `board.status()` and `board.pins()`. Post course
+corrections, agreed interfaces or synthesis hints with `board.post(...)` (using `to = "<name>"` for one running worker)
+and `board.pin(...)` so active workers pick them up on their next tool call. Release stale claims with
+`board.release(key)` when reassigning scope, or set `ttl_secs` so abandoned claims expire automatically.
+
+## 4. Verify
+
+After workers settle, inspect the integrated diff and run the end-to-end checks yourself before reporting the result.

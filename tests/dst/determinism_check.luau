@@ -92,7 +92,7 @@ function M.check_source(name: string, source: string): { string }
 	return violations
 end
 
-function M.run(sources: { loop: string, extensions: { [string]: string } })
+function M.run(sources: { loop: string, extensions: { [string]: string }, initializers: { [string]: string }? })
 	local all: { string } = {}
 	for _, msg in M.check_source("lua/loop.luau", sources.loop) do
 		table.insert(all, msg)
@@ -105,6 +105,18 @@ function M.run(sources: { loop: string, extensions: { [string]: string } })
 	for _, name in names do
 		for _, msg in M.check_source("lua/ext/" .. name .. ".luau", sources.extensions[name]) do
 			table.insert(all, msg)
+		end
+	end
+	if sources.initializers then
+		local init_names: { string } = {}
+		for name in sources.initializers do
+			table.insert(init_names, name)
+		end
+		table.sort(init_names)
+		for _, name in init_names do
+			for _, msg in M.check_source("lua/skills/" .. name .. "/init.luau", sources.initializers[name]) do
+				table.insert(all, msg)
+			end
 		end
 	end
 	if #all > 0 then
