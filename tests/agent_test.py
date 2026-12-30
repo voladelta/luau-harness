@@ -1673,6 +1673,35 @@ end
         self.assertIn("dm-to-beta", beta_joined)
         self.assertNotIn("beta-ready", beta_joined)
 
+    def test_host_write_cas_and_board_tasks_trust_pins(self):
+        done = self.run_hx("--workflow", "board", "cas it", script=[
+            call("lua", {"code": (
+                "local p = '.hx/cas_check.json'\n"
+                "assert(host.write(p, 'v1', { create_only = true }) == true)\n"
+                "local ok2, err2 = host.write(p, 'v2', { create_only = true })\n"
+                "assert(ok2 == nil and tostring(err2):find('File exists', 1, true))\n"
+                "local rev = assert(host.stat(p)).revision\n"
+                "local ok3, err3 = host.write(p, 'v2', { expected_revision = '0:0:0:0:0:0:0' })\n"
+                "assert(ok3 == nil and tostring(err3):find('revision mismatch', 1, true))\n"
+                "assert(host.write(p, 'v2', { expected_revision = rev }) == true)\n"
+                "assert(board.task_add('t1', 'step 1').ok)\n"
+                "assert(board.task_add('t2', 'step 2', { blocked_by = { 't1' } }).ok)\n"
+                "assert(board.task_claim('t2', 'early').reason == 'blocked')\n"
+                "assert(board.task_claim('t1', 'run').ok)\n"
+                "assert(board.task_done('t1', 'ok').ok)\n"
+                "local ready = board.task_ready()\n"
+                "assert(#ready == 1 and ready[1].id == 't2')\n"
+                "local pin = board.pin('spec', { v = 1 }, 'checked', { verified = true })\n"
+                "assert(pin.verified == true and pin.provenance == 'lead' and pin.revision ~= nil)\n"
+                "assert(not pcall(board.pin, 'spec', { v = 2 }, 'stale', { expected_rev = '0:0:0:0:0:0:0' }))\n"
+                "return 'cas-ok'"
+            )}, "cas-1"),
+            say("cas verified"),
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("cas verified", done.stdout)
+        self.assertEqual(self.tool_results()[0], "cas-ok")
+
     def test_climb_enforces_eval_network_env_and_concurrency_cap(self):
         overlap_log = os.path.join(self.project, "eval_overlap.log")
         with open(os.path.join(self.project, "eval.py"), "w") as f:

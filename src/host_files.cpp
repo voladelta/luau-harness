@@ -3,6 +3,7 @@
 #include <fnmatch.h>
 #include <linux/openat2.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -309,12 +310,91 @@ int read_file_lua(lua_State* L, double deadline) {
     return 1;
 }
 
+std::string stat_revision(const struct stat& st) {
+    return std::format("{}:{}:{}:{}:{}:{}:{}", st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
+                       st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
+}
+
+struct WriteCondition {
+    bool create_only = false;
+    bool has_expected_revision = false;
+    std::string expected_revision;
+};
+
+WriteCondition parse_write_condition(lua_State* L, int index) {
+    HX_ASSERT(L != nullptr);
+    WriteCondition condition;
+    if (lua_isnoneornil(L, index)) {
+        return condition;
+    }
+    luaL_checktype(L, index, LUA_TTABLE);
+    lua_getfield(L, index, "create_only");
+    if (!lua_isnil(L, -1)) {
+        luaL_checktype(L, -1, LUA_TBOOLEAN);
+        condition.create_only = lua_toboolean(L, -1) != 0;
+    }
+    lua_pop(L, 1);
+    lua_getfield(L, index, "expected_revision");
+    if (!lua_isnil(L, -1)) {
+        std::size_t len = 0;
+        const char* raw = luaL_checklstring(L, -1, &len);
+        condition.has_expected_revision = true;
+        condition.expected_revision.assign(raw, len);
+    }
+    lua_pop(L, 1);
+    return condition;
+}
+
+int write_file_conditional(lua_State* L, const char* path, const std::filesystem::path& parent,
+                           std::string_view data, const WriteCondition& condition) {
+    HX_ASSERT(L != nullptr);
+    HX_ASSERT(path != nullptr);
+    const std::filesystem::path lock_path = parent.empty() ? std::filesystem::path(".") : parent;
+    const UniqueFd dir_fd(open(lock_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!dir_fd.valid()) {
+        return fail_file(L, path, Access::Write);
+    }
+    while (flock(dir_fd.get(), LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            return fail_file(L, path, Access::Write);
+        }
+    }
+    struct stat entry{};
+    const bool exists = lstat(path, &entry) == 0;
+    if (!exists && errno != ENOENT) {
+        return fail_file(L, path, Access::Write);
+    }
+    if (condition.create_only && exists) {
+        return fail(L, std::format("{}: File exists", path));
+    }
+    if (condition.has_expected_revision &&
+        (!exists || stat_revision(entry) != condition.expected_revision)) {
+        return fail(L, std::format("{}: revision mismatch", path));
+    }
+    if (exists && !S_ISREG(entry.st_mode)) {
+        return fail(L, std::format("{}: not a regular file", path));
+    }
+    std::error_code ec;
+    const std::filesystem::path target = exists ? std::filesystem::canonical(path, ec) : path;
+    bool unable = false;
+    const mode_t mode = exists ? (entry.st_mode & 07777) : new_file_mode();
+    if (ec || !replace_file(target, mode, data, unable)) {
+        if (!ec && !unable) {
+            return fail_file(L, path, Access::Write);
+        }
+        return fail(L, std::format("{}: {}", path, ec ? ec.message() : std::strerror(errno)));
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 int write_file_lua(lua_State* L, double deadline) {
     const char* path = check_cstring(L, 1);
     const double until = now() + within_limit(deadline, kLongest);
     std::size_t length = 0;
     const char* raw = luaL_checklstring(L, 2, &length);
     const std::string_view data(raw, length);
+    const WriteCondition condition = parse_write_condition(L, 3);
 
     std::error_code ec;
     const std::filesystem::path parent = std::filesystem::path(path).parent_path();
@@ -324,6 +404,10 @@ int write_file_lua(lua_State* L, double deadline) {
             Host::file_denied(L, path, Access::Write, ec.value());
             return fail(L, std::format("{}: {}", parent.string(), ec.message()));
         }
+    }
+
+    if (condition.create_only || condition.has_expected_revision) {
+        return write_file_conditional(L, path, parent, data, condition);
     }
 
     struct stat st{};
@@ -396,10 +480,7 @@ int l_stat(lua_State* L) {
     set_number(
         L, "mtime",
         static_cast<double>(st.st_mtim.tv_sec) + (static_cast<double>(st.st_mtim.tv_nsec) * 1e-9));
-    set_text(
-        L, "revision",
-        std::format("{}:{}:{}:{}:{}:{}:{}", st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
-                    st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec));
+    set_text(L, "revision", stat_revision(st));
     set_text(L, "mode", std::format("{:o}", st.st_mode & 07777));
     if (S_ISLNK(st.st_mode)) {
         std::error_code ec;

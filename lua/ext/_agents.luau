@@ -16,7 +16,7 @@ type Handle = {
 }
 type JobState = "queued" | "running" | "stopping"
 type Job = { state: JobState, handle: Handle, task: string, child: number?, started: number? }
-type Settings = { read agent_limit: number, read agent_wait: number }
+type Settings = { read agent_limit: number, read agent_wait: number, read agent_settle_secs: number? }
 type Finish = (string, boolean, string, number, boolean) -> Outcome
 
 return function(M: Settings, start: (string, string) -> number, finish: Finish, lead: () -> ())
@@ -95,10 +95,25 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 		return true
 	end
 
-	local function wait(handles: { Handle }, seconds: number?, any_one: boolean): Result?
+	local function settle_ready(deadline: number, settle_secs: number)
+		if settle_secs <= 0 or count == 0 then
+			return
+		end
+		local settle_until = math.min(deadline, os.clock() + settle_secs)
+		while count > 0 do
+			local left = settle_until - os.clock()
+			if left <= 0 or not collect(left, running) then
+				return
+			end
+		end
+	end
+
+	local function wait(handles: { Handle }, seconds: number?, any_one: boolean, settle_override: number?): Result?
 		lead()
 		local delay = if seconds == nil then M.agent_wait else seconds
+		local settle_secs = if settle_override == nil then (M.agent_settle_secs or 0) else settle_override
 		assert(type(delay) == "number" and delay >= 0 and delay < math.huge, "invalid wait timeout")
+		assert(type(settle_secs) == "number" and settle_secs >= 0 and settle_secs < math.huge, "invalid settle timeout")
 		assert(type(handles) == "table" and (not any_one or #handles > 0), "expected a list of requests")
 		local n, size = #handles, 0
 		for i, handle in handles do
@@ -110,6 +125,7 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 		assert(size == n, "expected a dense list of requests")
 		local deadline = os.clock() + delay
 		local first = 1
+		local waited = false
 		while true do
 			for i = first, n do
 				local handle = handles[i]
@@ -121,6 +137,9 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 				end
 				if results[handle] then
 					if any_one then
+						if waited and delay > 0 then
+							settle_ready(deadline, settle_secs)
+						end
 						return results[handle]
 					end
 					if i == first then
@@ -131,18 +150,28 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 				end
 			end
 			local left = deadline - os.clock()
-			if left <= 0 or first > n or not (dispatch() or count > 0 and collect(left, running)) then
+			if left <= 0 or first > n then
 				return nil
+			end
+			local progressed = dispatch()
+			if not progressed then
+				if count == 0 then
+					return nil
+				end
+				waited = true
+				if not collect(left, running) then
+					return nil
+				end
 			end
 		end
 	end
 
 	local function one(handle: Handle, seconds: number?): Result?
-		return wait({ handle }, seconds, true)
+		return wait({ handle }, seconds, true, 0)
 	end
 
 	local function all(handles: { Handle }, seconds: number?): { Result }?
-		wait(handles, seconds, false)
+		wait(handles, seconds, false, 0)
 		local out: { Result } = {}
 		for i, handle in handles do
 			if not results[handle] then
@@ -205,7 +234,9 @@ return function(M: Settings, start: (string, string) -> number, finish: Finish, 
 			return results[handle], if job and job.handle == handle then job.started else nil
 		end,
 		wait = table.freeze({
-			any = function(handles: { Handle }, seconds: number?) return wait(handles, seconds, true) end,
+			any = function(handles: { Handle }, seconds: number?, settle_secs: number?)
+				return wait(handles, seconds, true, settle_secs)
+			end,
 			all = all,
 		}),
 	}

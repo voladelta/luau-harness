@@ -673,6 +673,152 @@ local function scenario_isolated_and_faults(engine: any, sources: any, seed: num
 	return posts, faults, info :: number, sim.hash()
 end
 
+local function test_tasks_queue(sim: any, api: any)
+	assert(api.task_add("t1", "first task").ok == true, "task_add t1 failed")
+	assert(api.task_add("t1", "dup").reason == "already_exists", "duplicate task accepted")
+	assert(not pcall(api.task_add, "self", "bad", { blocked_by = { "self" } }), "self blocker accepted")
+	assert(api.task_add("t2", "second task", { blocked_by = { "t1" } }).ok == true, "task_add t2 failed")
+	local ready1 = api.task_ready()
+	assert(#ready1 == 1 and ready1[1].id == "t1", "expected only t1 ready")
+	local blocked = api.task_claim("t2", "early")
+	assert(blocked.ok == false and blocked.reason == "blocked", "t2 should be blocked")
+	assert(api.task_claim("t1", "take", { ttl_secs = 2 }).ok == true, "lead claim t1 failed")
+	sim.host.sleep(2.2)
+	local ready_exp = api.task_ready()
+	assert(#ready_exp == 1 and ready_exp[1].id == "t1", "expired task claim not ready")
+	assert(api.task_claim("t1", "re-take").ok == true, "re-claim expired task failed")
+	assert(api.task_done("t1", "finished").ok == true, "task_done t1 failed")
+	local ready2 = api.task_ready()
+	assert(#ready2 == 1 and ready2[1].id == "t2", "t2 should be unblocked after t1 done")
+	assert(api.status().tasks.done == 1 and api.status().tasks.ready == 1, "task status counts mismatch")
+end
+
+local function test_trust_pins_and_cas(sim: any, loop: any, api: any)
+	local path = api.dir .. "/cas_probe.json"
+	assert(sim.host.write(path, "v1", { create_only = true }) == true, "create_only initial failed")
+	assert(sim.host.write(path, "v2", { create_only = true }) == nil, "create_only allowed overwrite")
+	local rev1 = assert(sim.host.stat(path)).revision
+	assert(sim.host.write(path, "v2", { expected_revision = "stale:0" }) == nil, "stale CAS allowed")
+	assert(sim.host.write(path, "v2", { expected_revision = rev1 }) == true, "matching CAS failed")
+
+	local host_pin = api.pin_host("best", 10, "evaluator")
+	assert(host_pin.provenance == "host" and host_pin.verified == true, "host pin provenance wrong")
+	local public_board: any = nil
+	for _, fn in loop.functions do
+		if type(fn) == "table" and fn.name == "board" then
+			public_board = fn.run
+		end
+	end
+	assert(public_board ~= nil and public_board.pin_host == nil, "pin_host leaked into model API")
+	local ver = api.pin("ver_key", { ok = true }, "checked", { verified = true })
+	assert(ver.provenance == "lead" and ver.verified == true, "verified lead pin wrong")
+	assert(not pcall(api.pin, "ver_key", { ok = false }, "stale", { expected_rev = "bad:0" }), "stale pin CAS allowed")
+	local updated = api.pin("ver_key", { ok = true, n = 2 }, "next", { expected_rev = ver.revision, verified = true })
+	assert(updated.revision ~= ver.revision, "pin revision did not advance")
+end
+
+local function test_sub_cursor_and_settle(sim: any, loop: any, board_mod: any, api: any)
+	local orig_write = sim.host.write
+	local conflict_once = true
+	sim.host.write = function(path: string, data: string, opts: any)
+		if conflict_once and path:find("/claims/cas_retry", 1, true) then
+			conflict_once = false
+			return nil, path .. ": File exists"
+		end
+		return orig_write(path, data, opts)
+	end
+	assert(api.claim("cas_retry", "retried").ok == true, "claim did not retry CAS conflict")
+
+	api.subscribe({ "alpha" })
+	write_raw_msg(sim, api.dir, "001767000010-000000000-p1-0001-0001", "p1", "drop-me")
+	local p_alpha = real_json.encode({
+		v = 1, id = "001767000011-000000000-p1-0001-0001", seq = 1, author = "p1",
+		run = 1, ts_sec = 1767000011, ts_nsec = 0, topic = "alpha", text = "keep-alpha",
+	})
+	local p_dm = real_json.encode({
+		v = 1, id = "001767000012-000000000-p1-0001-0002", seq = 2, author = "p1", to = "lead",
+		run = 1, ts_sec = 1767000012, ts_nsec = 0, topic = "beta", text = "keep-dm",
+	})
+	sim.vfs.write(api.dir .. "/msgs/001767000011-000000000-p1-0001-0001.json", p_alpha, true)
+	sim.vfs.write(api.dir .. "/msgs/001767000012-000000000-p1-0001-0002.json", p_dm, true)
+	local sub_out = loop.tools[1].run({ code = "return 'sub'" })
+	assert(sub_out:find("keep-alpha", 1, true) and sub_out:find("keep-dm", 1, true), "sub missed message: " .. sub_out)
+	assert(not sub_out:find("drop-me", 1, true), "sub leaked unsubscribed broadcast: " .. sub_out)
+
+	local loop2 = sim.load_loop()
+	board_mod.bind(loop2, { dir = api.dir, persist_cursor = true, nudge_after_calls = 0 })
+	assert(not loop2.tools[1].run({ code = "return 'resumed'" }):find("keep-alpha", 1, true),
+		"persist_cursor re-delivered old message")
+
+	local msgs = {
+		{ id = "1", author = "a", run = 1, ts_sec = 1, text = string.rep("A", 80) },
+		{ id = "2", author = "b", run = 1, ts_sec = 2, text = string.rep("B", 80) },
+	}
+	local pin_dig = board_mod.format_digest(msgs, 180, { "best", "contract" })
+	assert(#pin_dig <= 180 and pin_dig:find("pins: best, contract", 1, true), "missing pin hint: " .. pin_dig)
+
+	local h_fast = loop.agent("fast_w"):send("ROLE:FAST")
+	local h_slow = loop.agent("slow_w"):send("ROLE:SLOW")
+	local first = loop.wait.any({ h_fast, h_slow }, 10, 0.8)
+	assert(first ~= nil and h_fast:wait(0) ~= nil and h_slow:wait(0) ~= nil, "settle_secs did not coalesce workers")
+end
+
+local function scenario_sota_features(engine: any, sources: any, seed: number): (number, number, string)
+	local sim = engine.new({
+		seed = seed + 53,
+		sources = sources,
+		on_post = function(proc: any, _ep: string, body: string)
+			local decoded: any = real_json.decode(body)
+			local steps = if type(decoded) == "table" and type(decoded.input) == "table" then decoded.input else {}
+			local prompt = extract_last_text(steps)
+			local last_step = steps[#steps]
+			if last_step and last_step.type == "user_input" then
+				local code = if prompt:find("ROLE:GUARD", 1, true)
+					then "assert(not pcall(board.pin, 'contract', 1)) "
+						.. "assert(not pcall(board.pin, 'best', 99)) "
+						.. "assert(not pcall(board.pin, 'ver_key', 2)) "
+						.. "return 'guarded'"
+					elseif prompt:find("ROLE:FAST", 1, true)
+					then "host.sleep(0.05) return 'fast'"
+					else "host.sleep(0.20) return 'slow'"
+				return {
+					latency_ticks = 2,
+					status = 200,
+					text = engine.make_reply({
+						{ type = "function_call", id = ("so-%d"):format(proc.id), name = "lua", arguments = { code = code } },
+					}, "requires_action", 60, 20),
+				}
+			end
+			return {
+				latency_ticks = 2,
+				status = 200,
+				text = engine.make_reply({
+					{ type = "model_output", content = { { type = "text", text = "ok" } } },
+				}, "completed", 60, 10),
+			}
+		end,
+	})
+	local ok, info = sim.run(function()
+		local loop = sim.load_loop()
+		loop.agent_limit = 4
+		local board_mod = load_board_ext(sim, sources)
+		local api = board_mod.bind(loop, {
+			trusted_keys = { "contract" },
+			persist_cursor = true,
+			nudge_after_calls = 0,
+		})
+		test_tasks_queue(sim, api)
+		test_trust_pins_and_cas(sim, loop, api)
+		assert(loop.agent("w_guard"):send("ROLE:GUARD"):wait(10).kind == "completed")
+		test_sub_cursor_and_settle(sim, loop, board_mod, api)
+		return sim.now()
+	end)
+	if not ok then
+		error(("board_dst sota seed=%d: %s"):format(seed, tostring(info)), 0)
+	end
+	return 3, info :: number, sim.hash()
+end
+
 local function run_seed(engine: any, sources: any, seed: number): (number, number, number, string)
 	local p1, f1, v1, h1 = scenario_concurrent_peers(engine, sources, seed)
 	local p2, v2, h2 = scenario_cache_and_racy_guard(engine, sources, seed)
@@ -680,7 +826,9 @@ local function run_seed(engine: any, sources: any, seed: number): (number, numbe
 	local v4, h4 = scenario_claims_pins(engine, sources, seed)
 	local p5, v5, h5 = scenario_limits_and_nudge(engine, sources, seed)
 	local p6, f6, v6, h6 = scenario_isolated_and_faults(engine, sources, seed)
-	return p1 + p2 + p3 + p5 + p6, f1 + f6, v1 + v2 + v3 + v4 + v5 + v6, table.concat({ h1, h2, h3, h4, h5, h6 }, "|")
+	local p7, v7, h7 = scenario_sota_features(engine, sources, seed)
+	return p1 + p2 + p3 + p5 + p6 + p7, f1 + f6, v1 + v2 + v3 + v4 + v5 + v6 + v7,
+		table.concat({ h1, h2, h3, h4, h5, h6, h7 }, "|")
 end
 
 function M.run(engine: any, sources: any, seeds: { number }): {

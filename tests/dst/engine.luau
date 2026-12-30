@@ -903,8 +903,21 @@ function M.new(config: SimConfig)
 		return vfs_read(path, opts)
 	end
 
-	sim_host.write = function(path: string, data: string): (boolean?, string?)
+	sim_host.write = function(path: string, data: string, opts: { [string]: any }?): (boolean?, string?)
 		check_proc_interrupts(current_proc)
+		if opts ~= nil then
+			local norm = resolve_path(path)
+			local existing = nodes[norm]
+			if opts.create_only == true and existing then
+				return nil, norm .. ": File exists"
+			end
+			if type(opts.expected_revision) == "string" then
+				local cur_rev = if existing then ("%s:%d"):format(norm, existing.rev) else nil
+				if cur_rev ~= opts.expected_revision then
+					return nil, norm .. ": revision mismatch"
+				end
+			end
+		end
 		local ok, err = vfs_write(path, data, false)
 		if not ok then
 			return nil, err
