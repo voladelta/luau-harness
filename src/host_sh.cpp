@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -492,13 +493,27 @@ void renew_limit_timer() noexcept {
     keep_limit_check();
 }
 
+const sigset_t& stop_signal_mask() noexcept {
+    static const sigset_t stops = [] {
+        sigset_t set;
+        sigemptyset(&set);
+        for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
+            sigaddset(&set, sig);
+        }
+        return set;
+    }();
+    return stops;
+}
+
 void wait_for(std::span<pollfd> fds, double seconds) noexcept {
-    sigset_t stops;
-    sigset_t before;
-    sigemptyset(&stops);
-    for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
-        sigaddset(&stops, sig);
+    if (seconds == 0.0) {
+        if (!fds.empty()) {
+            poll(fds.data(), fds.size(), 0);
+        }
+        return;
     }
+    sigset_t before;
+    const sigset_t& stops = stop_signal_mask();
     pthread_sigmask(SIG_BLOCK, &stops, &before);
     if (g_pending_signal == 0) {
         seconds = std::min(seconds, kLongest);
@@ -605,6 +620,93 @@ ShOptions parse_sh_options(lua_State* L, double deadline, const std::vector<Rule
     }
     return opts;
 }
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+struct SpawnActionsGuard {
+    posix_spawn_file_actions_t actions{};
+    bool valid = false;
+
+    SpawnActionsGuard() noexcept : valid(posix_spawn_file_actions_init(&actions) == 0) {}
+    ~SpawnActionsGuard() {
+        if (valid) {
+            posix_spawn_file_actions_destroy(&actions);
+        }
+    }
+    SpawnActionsGuard(const SpawnActionsGuard&) = delete;
+    SpawnActionsGuard& operator=(const SpawnActionsGuard&) = delete;
+};
+
+struct SpawnAttrGuard {
+    posix_spawnattr_t attr{};
+    bool valid = false;
+
+    SpawnAttrGuard() noexcept : valid(posix_spawnattr_init(&attr) == 0) {}
+    ~SpawnAttrGuard() {
+        if (valid) {
+            posix_spawnattr_destroy(&attr);
+        }
+    }
+    SpawnAttrGuard(const SpawnAttrGuard&) = delete;
+    SpawnAttrGuard& operator=(const SpawnAttrGuard&) = delete;
+};
+
+pid_t try_spawn_sh_child(ShOptions& opts, std::vector<char*>& env_ptrs, const UniqueFd& in_r,
+                         const UniqueFd& out_w, const UniqueFd& err_w) noexcept {
+    HX_ASSERT(out_w.valid());
+    if (opts.wall || !opts.network) {
+        return -1;
+    }
+    const int err_fd = opts.split ? err_w.get() : out_w.get();
+    if (out_w.get() <= STDERR_FILENO || err_fd <= STDERR_FILENO ||
+        (in_r.valid() && in_r.get() <= STDERR_FILENO)) {
+        return -1;
+    }
+    SpawnActionsGuard actions;
+    SpawnAttrGuard attr;
+    if (!actions.valid || !attr.valid) {
+        return -1;
+    }
+    if (opts.cwd &&
+        posix_spawn_file_actions_addchdir_np(&actions.actions, opts.cwd->c_str()) != 0) {
+        return -1;
+    }
+    const int in_ok =
+        in_r.valid()
+            ? posix_spawn_file_actions_adddup2(&actions.actions, in_r.get(), STDIN_FILENO)
+            : posix_spawn_file_actions_addopen(&actions.actions, STDIN_FILENO, "/dev/null",
+                                               O_RDONLY, 0);
+    if (in_ok != 0 ||
+        posix_spawn_file_actions_adddup2(&actions.actions, out_w.get(), STDOUT_FILENO) != 0 ||
+        posix_spawn_file_actions_adddup2(&actions.actions, err_fd, STDERR_FILENO) != 0 ||
+        posix_spawn_file_actions_addclosefrom_np(&actions.actions, STDERR_FILENO + 1) != 0) {
+        return -1;
+    }
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    for (const int sig : {SIGINT, SIGTERM, SIGHUP, SIGPIPE}) {
+        sigaddset(&defaults, sig);
+    }
+    if (posix_spawnattr_setflags(&attr.attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF) != 0 ||
+        posix_spawnattr_setsigdefault(&attr.attr, &defaults) != 0) {
+        return -1;
+    }
+    std::array<char, 5> argv0{'b', 'a', 's', 'h', '\0'};
+    std::array<char, 3> argv1{'-', 'c', '\0'};
+    std::array<char*, 4> argv{argv0.data(), argv1.data(), opts.command.data(), nullptr};
+    char** const envp = opts.env_entries ? env_ptrs.data() : environ;
+    pid_t pid = -1;
+    if (posix_spawnp(&pid, "bash", &actions.actions, &attr.attr, argv.data(), envp) != 0) {
+        return -1;
+    }
+    HX_ASSERT(pid > 0);
+    return pid;
+}
+#else
+pid_t try_spawn_sh_child(ShOptions&, std::vector<char*>&, const UniqueFd&, const UniqueFd&,
+                         const UniqueFd&) noexcept {
+    return -1;
+}
+#endif
 
 [[noreturn]] void exec_sh_child(const ShOptions& opts, std::vector<char*>& env_ptrs,
                                 const UniqueFd& in_r, const UniqueFd& out_w,
@@ -758,12 +860,15 @@ int run_sh(lua_State* L, double deadline, const std::vector<Rule>& system_rules)
     auto [err_r, err_w] = opts.split ? make_pipe(L) : std::pair<UniqueFd, UniqueFd>{};
     auto [in_r, in_w] = opts.input_data ? make_pipe(L) : std::pair<UniqueFd, UniqueFd>{};
     const double started = now();
-    const pid_t pid = fork();
+    pid_t pid = try_spawn_sh_child(opts, env_ptrs, in_r, out_w, err_w);
     if (pid < 0) {
-        luaL_error(L, "fork: %s", error_text().c_str());
-    }
-    if (pid == 0) {
-        exec_sh_child(opts, env_ptrs, in_r, out_w, err_w);
+        pid = fork();
+        if (pid < 0) {
+            luaL_error(L, "fork: %s", error_text().c_str());
+        }
+        if (pid == 0) {
+            exec_sh_child(opts, env_ptrs, in_r, out_w, err_w);
+        }
     }
     out_w.reset();
     err_w.reset();

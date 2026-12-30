@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -310,9 +311,37 @@ int read_file_lua(lua_State* L, double deadline) {
     return 1;
 }
 
-std::string stat_revision(const struct stat& st) {
-    return std::format("{}:{}:{}:{}:{}:{}:{}", st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
-                       st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
+template <typename T>
+char* append_dec(char* out, char* end, T value) noexcept {
+    const auto [ptr, ec] = std::to_chars(out, end, value);
+    HX_ASSERT(ec == std::errc{});
+    return ptr;
+}
+
+std::string_view format_stat_revision(const struct stat& st, std::array<char, 160>& buf) noexcept {
+    char* out = buf.data();
+    char* const end = buf.data() + buf.size();
+    out = append_dec(out, end, st.st_dev);
+    *out++ = ':';
+    out = append_dec(out, end, st.st_ino);
+    *out++ = ':';
+    out = append_dec(out, end, st.st_size);
+    *out++ = ':';
+    out = append_dec(out, end, st.st_mtim.tv_sec);
+    *out++ = ':';
+    out = append_dec(out, end, st.st_mtim.tv_nsec);
+    *out++ = ':';
+    out = append_dec(out, end, st.st_ctim.tv_sec);
+    *out++ = ':';
+    out = append_dec(out, end, st.st_ctim.tv_nsec);
+    HX_ASSERT(out <= end);
+    return {buf.data(), static_cast<std::size_t>(out - buf.data())};
+}
+
+std::string_view format_octal_mode(mode_t mode, std::array<char, 16>& buf) noexcept {
+    const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), mode & 07777U, 8);
+    HX_ASSERT(ec == std::errc{});
+    return {buf.data(), static_cast<std::size_t>(ptr - buf.data())};
 }
 
 struct WriteCondition {
@@ -367,9 +396,11 @@ int write_file_conditional(lua_State* L, const char* path, const std::filesystem
     if (condition.create_only && exists) {
         return fail(L, std::format("{}: File exists", path));
     }
-    if (condition.has_expected_revision &&
-        (!exists || stat_revision(entry) != condition.expected_revision)) {
-        return fail(L, std::format("{}: revision mismatch", path));
+    if (condition.has_expected_revision) {
+        std::array<char, 160> rev_buf{};
+        if (!exists || format_stat_revision(entry, rev_buf) != condition.expected_revision) {
+            return fail(L, std::format("{}: revision mismatch", path));
+        }
     }
     if (exists && !S_ISREG(entry.st_mode)) {
         return fail(L, std::format("{}: not a regular file", path));
@@ -480,8 +511,10 @@ int l_stat(lua_State* L) {
     set_number(
         L, "mtime",
         static_cast<double>(st.st_mtim.tv_sec) + (static_cast<double>(st.st_mtim.tv_nsec) * 1e-9));
-    set_text(L, "revision", stat_revision(st));
-    set_text(L, "mode", std::format("{:o}", st.st_mode & 07777));
+    std::array<char, 160> rev_buf{};
+    std::array<char, 16> mode_buf{};
+    set_text(L, "revision", format_stat_revision(st, rev_buf));
+    set_text(L, "mode", format_octal_mode(st.st_mode, mode_buf));
     if (S_ISLNK(st.st_mode)) {
         std::error_code ec;
         const std::string target = std::filesystem::read_symlink(path, ec).string();

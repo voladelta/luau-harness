@@ -113,6 +113,7 @@ class Host {
     double deadline_ = 0;
     int tries_ = 0;
     std::unique_ptr<CURL, CurlDeleter> curl_;
+    std::string post_buffer_;
     std::vector<Spawned> spawned_;
     int spawn_count_ = 0;
     bool is_child_ = false;

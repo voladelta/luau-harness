@@ -661,6 +661,22 @@ void configure_post_curl(CURL* curl, const std::string& url, std::string_view bo
     }
 }
 
+constexpr std::size_t kMaxRetainedPostBufferBytes = std::size_t{2} << 20;
+static_assert(kMaxRetainedPostBufferBytes >= HttpResponse::kInitialReserveBytes);
+
+struct PostBufferGuard {
+    std::string& slot;
+    std::string& active;
+
+    ~PostBufferGuard() {
+        active.clear();
+        if (active.capacity() > kMaxRetainedPostBufferBytes) {
+            active.shrink_to_fit();
+        }
+        slot = std::move(active);
+    }
+};
+
 }
 
 int Host::l_post(lua_State* L) {
@@ -690,7 +706,8 @@ int Host::l_post(lua_State* L) {
     const auto* chat =
         name == kSessionEndpoint && host.config_.chat ? &host.config_.chat.value() : nullptr;
     const auto headers = build_post_headers(L, endpoint, chat, body, timeout_secs);
-    HttpResponse response(kMaxResponse);
+    HttpResponse response(kMaxResponse, std::move(host.post_buffer_));
+    const PostBufferGuard post_buffer_guard{host.post_buffer_, response.body};
     std::array<char, CURL_ERROR_SIZE> error_buffer{};
     configure_post_curl(curl, url, body, headers.get(), timeout_secs, host.config_.ca_bundle,
                         response, error_buffer);

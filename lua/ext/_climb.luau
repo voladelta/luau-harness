@@ -143,7 +143,7 @@ type Assignment = {
 
 type IpcState =
 	{ phase: "connecting" }
-	| { phase: "connected", dir: string, last_rev: string?, last_tel_rev: string?, last_poll: number }
+	| { phase: "connected", dir: string, last_rev: string?, last_tel_rev: string?, last_poll: number, has_tmp: boolean }
 
 type RefereeState =
 	{ phase: "idle" }
@@ -186,6 +186,7 @@ type ActiveLeg = {
 	leg_best_score: number?,
 	referee: RefereeState,
 	eval_children: { [number]: boolean },
+	claimed_reqs: { [string]: boolean },
 	last_finish_steps: number?,
 	lifecycle: LegLifecycle,
 }
@@ -228,7 +229,11 @@ local OUTPUT_SUMMARY_MAX = 300
 local OUTPUT_TAIL_MAX = 1200
 local MAX_SLOT_RETRIES = 4
 local MAX_ACTIVE_SPAWNS = 56
-local POLL_SECS = 0.05
+local POLL_MIN_SECS = 0.05
+local POLL_MAX_SECS = 0.5
+local POLL_BACKOFF_FACTOR = 1.5
+local WORKER_POLL_MAX_SECS = 0.25
+local IPC_FALLBACK_POLL_SECS = 1.0
 local USD_MIN_FLOOR = 0.25
 local USD_MIN_CAP = 3.5
 local REQ_MIN_FLOOR = 2
@@ -634,17 +639,24 @@ local function append_jsonl(path: string, value: any)
 	assert(host.write(path, existing .. json.encode(value) .. "\n"))
 end
 
-local function wait_json_file(path: string, timeout_secs: number, poll_secs: number): any?
+local function wait_json_file(path: string, timeout_secs: number, poll_secs: number, remove_after: boolean?): any?
 	local deadline = os.clock() + timeout_secs
-	while os.clock() < deadline do
+	local step = poll_secs
+	while true do
 		local raw = host.read(path)
 		if raw then
-			rm_f(path)
+			if remove_after then
+				rm_f(path)
+			end
 			return json.decode(raw)
 		end
-		host.sleep(poll_secs)
+		local remaining = deadline - os.clock()
+		if remaining <= 0 then
+			return nil
+		end
+		host.sleep(math.min(step, remaining))
+		step = math.min(WORKER_POLL_MAX_SECS, step * POLL_BACKOFF_FACTOR)
 	end
-	return nil
 end
 
 local EXCLUDE_FIND_EXPR = (function(): string
@@ -1646,7 +1658,7 @@ local function run_worker_turns(M: any, worker_system: string, talk: any, tel: W
 			live_context_tokens = tel.live_ctx,
 			elapsed_secs = os.clock() - tel.leg_started,
 		})
-		local decided = wait_json_file(finish_resp, 180, 0.05)
+		local decided = wait_json_file(finish_resp, 180, 0.05, true)
 		if not decided or decided.action ~= "continue" then
 			break
 		end
@@ -2303,6 +2315,7 @@ local function launch_worker_for_assignment(
 		leg_best_score = nil,
 		referee = { phase = "idle" },
 		eval_children = {},
+		claimed_reqs = {},
 		last_finish_steps = nil,
 		lifecycle = { phase = "running" },
 	}
@@ -2413,24 +2426,30 @@ local function spawn_referee(ctx: RunContext, leg: ActiveLeg, for_finish: boolea
 	return true
 end
 
-local function poll_eval_requests(ctx: RunContext, leg: ActiveLeg, ipc: string, entries: { string }): boolean
+local function poll_eval_requests(ctx: RunContext, leg: ActiveLeg, ipc: string, entries: { string }): (boolean, boolean, boolean)
 	local has_finish = false
+	local claimed_any = false
+	local has_tmp = false
 	for _, name in entries do
+		if name:find("%.tmp%.") then
+			has_tmp = true
+			continue
+		end
 		if name == "finish-req.json" then
 			has_finish = true
 			continue
 		end
 		local req_id: string? = name:match("^req%-(.+)%.json$")
-		if not req_id then
+		if not req_id or leg.claimed_reqs[req_id] then
 			continue
 		end
-		local claim_path = ipc .. "/proc-" .. req_id .. ".json"
-		if host.sh({ "mv", "--", ipc .. "/" .. name, claim_path }, { timeout = 10 }).code ~= 0 then
+		local raw_req = host.read(ipc .. "/" .. name)
+		if not raw_req then
 			continue
 		end
-		local raw_req = host.read(claim_path)
-		rm_f(claim_path)
-		local req = if raw_req then decode_table(raw_req) else nil
+		leg.claimed_reqs[req_id] = true
+		claimed_any = true
+		local req = decode_table(raw_req)
 		if not req then
 			continue
 		end
@@ -2442,7 +2461,9 @@ local function poll_eval_requests(ctx: RunContext, leg: ActiveLeg, ipc: string, 
 			continue
 		end
 		local stage_copy = leg.host_leg_dir .. "/eval-stage-" .. req_id
-		remove_tree(stage_copy)
+		if host.stat(stage_copy) ~= nil then
+			remove_tree(stage_copy)
+		end
 		mkdir_p(stage_copy)
 		local ok_cp, cp_err = pcall(climb.overlay_keep_files, cand_dir :: string, stage_copy, ctx.plan.keep, "stage")
 		if not ok_cp then
@@ -2453,7 +2474,7 @@ local function poll_eval_requests(ctx: RunContext, leg: ActiveLeg, ipc: string, 
 		table.insert(ctx.eval_queue, { leg = leg, req_id = req_id, stage_dir = stage_copy })
 		dispatch_queued_evals(ctx)
 	end
-	return has_finish
+	return has_finish, claimed_any, has_tmp
 end
 
 local function poll_finish_request(ctx: RunContext, leg: ActiveLeg, ipc: string, has_finish: boolean)
@@ -2487,19 +2508,19 @@ end
 
 local function poll_leg_telemetry(
 	leg: ActiveLeg,
-	ipc_state: { phase: "connected", dir: string, last_rev: string?, last_tel_rev: string?, last_poll: number }
-)
+	ipc_state: { phase: "connected", dir: string, last_rev: string?, last_tel_rev: string?, last_poll: number, has_tmp: boolean }
+): boolean
 	local tel_path = ipc_state.dir .. "/telemetry.json"
 	local tel_stat = host.stat(tel_path)
 	local tel_rev = if tel_stat then tel_stat.revision else nil
 	if not tel_rev or tel_rev == ipc_state.last_tel_rev then
-		return
+		return false
 	end
 	ipc_state.last_tel_rev = tel_rev
 	local tel_raw = host.read(tel_path)
 	local tel = if tel_raw then decode_table(tel_raw) else nil
 	if not tel then
-		return
+		return false
 	end
 	if type(tel.live_context_tokens) == "number" then
 		leg.live_ctx = tel.live_context_tokens
@@ -2514,6 +2535,7 @@ local function poll_leg_telemetry(
 	if type(tel.turns) == "number" then
 		leg.turns = tel.turns
 	end
+	return true
 end
 
 local function maybe_trigger_referee(ctx: RunContext, leg: ActiveLeg)
@@ -2539,7 +2561,8 @@ local function maybe_trigger_referee(ctx: RunContext, leg: ActiveLeg)
 	end
 end
 
-local function maybe_poll_leg_ipc(ctx: RunContext, leg: ActiveLeg)
+local function maybe_poll_leg_ipc(ctx: RunContext, leg: ActiveLeg): boolean
+	local activity = false
 	if leg.ipc.phase == "connecting" then
 		local ptr = leg.work_dir .. "/.climb-ipc-ptr"
 		local raw = host.read(ptr)
@@ -2548,39 +2571,51 @@ local function maybe_poll_leg_ipc(ctx: RunContext, leg: ActiveLeg)
 				local reason: StopReason = if (os.clock() - leg.started_at) >= ctx.leg_max_seconds then "timed_out" else "budget_reached"
 				leg.lifecycle = { phase = "stopping", reason = reason }
 				host.stop(leg.worker_child)
+				return true
 			end
-			return
+			return false
 		end
-		leg.ipc = { phase = "connected", dir = trim(raw), last_rev = nil, last_tel_rev = nil, last_poll = 0 }
+		leg.ipc = { phase = "connected", dir = trim(raw), last_rev = nil, last_tel_rev = nil, last_poll = 0, has_tmp = false }
 		rm_f(ptr)
+		activity = true
 	end
 	local ipc_state = leg.ipc
 	if ipc_state.phase ~= "connected" then
-		return
+		return activity
 	end
 	local ipc = ipc_state.dir
 	local now = os.clock()
 	local dir_stat = host.stat(ipc)
 	local dir_rev = if dir_stat then dir_stat.revision else nil
-	local ipc_changed = dir_rev == nil or dir_rev ~= ipc_state.last_rev or (now - ipc_state.last_poll) >= 0.25
+	local ipc_changed = dir_rev == nil
+		or dir_rev ~= ipc_state.last_rev
+		or ipc_state.has_tmp
+		or (now - ipc_state.last_poll) >= IPC_FALLBACK_POLL_SECS
 
 	if ipc_changed then
 		ipc_state.last_rev = dir_rev
 		ipc_state.last_poll = now
-		poll_leg_telemetry(leg, ipc_state)
+		if poll_leg_telemetry(leg, ipc_state) then
+			activity = true
+		end
 	end
 	if leg.lifecycle.phase == "running" and leg_budget_exceeded(ctx, leg) then
 		local reason: StopReason = if (now - leg.started_at) >= ctx.leg_max_seconds then "timed_out" else "budget_reached"
 		leg.lifecycle = { phase = "stopping", reason = reason }
 		host.stop(leg.worker_child)
-		return
+		return true
 	end
 	if ipc_changed then
 		local entries = host.list(ipc) or {}
-		local has_finish = poll_eval_requests(ctx, leg, ipc, entries)
+		local has_finish, claimed_any, has_tmp = poll_eval_requests(ctx, leg, ipc, entries)
+		ipc_state.has_tmp = has_tmp
 		poll_finish_request(ctx, leg, ipc, has_finish)
+		if has_finish or claimed_any then
+			activity = true
+		end
 	end
 	maybe_trigger_referee(ctx, leg)
+	return activity
 end
 
 local function handle_hint_done(ctx: RunContext, entry: HintChild, ok: boolean, text: string)
@@ -3022,10 +3057,33 @@ local function cleanup_all(ctx: RunContext)
 	end
 end
 
+local function run_event_loop_wait_secs(ctx: RunContext, poll_secs: number): number
+	local wait_secs = poll_secs
+	local now = os.clock()
+	local total_max = ctx.max_seconds_opt or ctx.plan.max_seconds
+	if total_max ~= nil then
+		wait_secs = math.min(wait_secs, math.max(POLL_MIN_SECS, (ctx.run_started + total_max) - now))
+	end
+	for _, slot in ctx.slots do
+		if slot.phase == "backoff" then
+			wait_secs = math.min(wait_secs, math.max(POLL_MIN_SECS, slot.retry_after - now))
+		elseif slot.phase == "running" and slot.leg.lifecycle.phase == "running" then
+			wait_secs = math.min(wait_secs, math.max(POLL_MIN_SECS, (slot.leg.started_at + ctx.leg_max_seconds) - now))
+		end
+	end
+	return wait_secs
+end
+
 local function run_event_loop(ctx: RunContext)
+	local poll_secs = POLL_MIN_SECS
 	while true do
+		local activity = false
 		for i = 1, ctx.workers do
+			local before = ctx.slots[i].phase
 			try_start_slot(ctx, i)
+			if ctx.slots[i].phase ~= before then
+				activity = true
+			end
 		end
 		local any_active = false
 		for _, slot in ctx.slots do
@@ -3033,15 +3091,19 @@ local function run_event_loop(ctx: RunContext)
 				any_active = true
 			end
 			if slot.phase == "running" then
-				maybe_poll_leg_ipc(ctx, slot.leg)
+				if maybe_poll_leg_ipc(ctx, slot.leg) then
+					activity = true
+				end
 			end
 		end
 		if not any_active and next(ctx.children) == nil then
 			break
 		end
+		local wait_secs = if activity then POLL_MIN_SECS else run_event_loop_wait_secs(ctx, poll_secs)
 		if next(ctx.children) ~= nil then
-			local id, child_ok, child_text = host.wait(POLL_SECS, ctx.children)
+			local id, child_ok, child_text = host.wait(wait_secs, ctx.children)
 			if id then
+				activity = true
 				local entry = ctx.children[id]
 				ctx.children[id] = nil
 				ctx.active_spawns = math.max(0, ctx.active_spawns - 1)
@@ -3059,8 +3121,9 @@ local function run_event_loop(ctx: RunContext)
 				end
 			end
 		else
-			host.sleep(POLL_SECS)
+			host.sleep(wait_secs)
 		end
+		poll_secs = if activity then POLL_MIN_SECS else math.min(POLL_MAX_SECS, poll_secs * POLL_BACKOFF_FACTOR)
 	end
 end
 
