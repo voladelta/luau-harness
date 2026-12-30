@@ -13,8 +13,8 @@ local function check_delimiter(fname: string, value: unknown): string
 	if value == nil then
 		return ","
 	end
-	if val_type(value) ~= "string" then
-		error(("csv.%s: delimiter must be a string, not %s"):format(fname, val_type(value)), 0)
+	if type(value) ~= "string" then
+		error(("csv.%s: delimiter must be a string, not %s"):format(fname, type(value)), 0)
 	end
 	if #value ~= 1 or value == '"' or value == "\r" or value == "\n" then
 		error(("csv.%s: delimiter must be a single byte other than quote or newline"):format(fname), 0)

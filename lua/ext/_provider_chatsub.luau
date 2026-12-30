@@ -1,6 +1,9 @@
 --!strict
 
-local responses: typeof(require("./_responses")) = assert(host.load(host.extensions._responses, "=hx/ext/_responses"))()
+local load_responses: () -> any = assert(
+	host.load(host.extensions._responses, "=hx/ext/_responses")
+)
+local responses: typeof(require("./_responses")) = load_responses()
 local chatsub = { stable_prefix = true }
 local priority = host.chat_priority
 local reported_tier: string? = nil

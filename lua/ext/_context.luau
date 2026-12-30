@@ -104,7 +104,7 @@ local M = {}
 
 local str_find, str_sub = string.find, string.sub
 local tbl_create, tbl_concat = table.create, table.concat
-local math_min, val_type, json_encode = math.min, type, json.encode
+local math_min, json_encode = math.min, json.encode
 
 local function said_to_model(step: Step): boolean
 	return step.type == "user_input" or step.type == "function_result"
@@ -124,7 +124,7 @@ local function parts_text(parts: { Part }?): string
 	end
 	if count == 1 then
 		local part = parts[1]
-		if part.type == "text" and val_type(part.text) == "string" then
+		if part.type == "text" and type(part.text) == "string" then
 			return part.text
 		elseif part.type == "image" or part.type == "document" then
 			return ("[%s %s]"):format(part.type, part.mime_type or "")
@@ -135,7 +135,7 @@ local function parts_text(parts: { Part }?): string
 	local n = 0
 	for i = 1, count do
 		local part = parts[i]
-		if part.type == "text" and val_type(part.text) == "string" and part.text ~= "" then
+		if part.type == "text" and type(part.text) == "string" and part.text ~= "" then
 			n += 1
 			chunks[n] = part.text
 		elseif part.type == "image" or part.type == "document" then
@@ -208,7 +208,7 @@ function M.new_ids(): IdState
 	}
 end
 
-function M.parse_id(value: any): number?
+function M.parse_id(value: unknown): number?
 	if type(value) == "number" then
 		return if value % 1 == 0 and value >= 1 then value else nil
 	elseif type(value) == "string" then
@@ -298,7 +298,7 @@ function M.index_turns(steps: { Step }, ids: IdState, upto: number?): { TurnInfo
 	while i <= stop_at do
 		local step = steps[i]
 		if step.type == "user_input" then
-			table.insert(turns, {
+			local entry: TurnInfo = {
 				id = assign_id(ids, step),
 				kind = "user",
 				start = i,
@@ -306,7 +306,8 @@ function M.index_turns(steps: { Step }, ids: IdState, upto: number?): { TurnInfo
 				bytes = step_bytes(step),
 				preview = preview_text(parts_text(step.content), 90),
 				results = {},
-			})
+			}
+			table.insert(turns, entry)
 			i += 1
 		else
 			local start, id, bytes, preview = i, assign_id(ids, step), 0, ""
@@ -338,7 +339,7 @@ function M.index_turns(steps: { Step }, ids: IdState, upto: number?): { TurnInfo
 				})
 				i += 1
 			end
-			table.insert(turns, {
+			local entry: TurnInfo = {
 				id = id,
 				kind = "model",
 				start = start,
@@ -346,7 +347,8 @@ function M.index_turns(steps: { Step }, ids: IdState, upto: number?): { TurnInfo
 				bytes = bytes,
 				preview = preview,
 				results = results,
-			})
+			}
+			table.insert(turns, entry)
 		end
 	end
 	return setmetatable(turns, turn_list_meta) :: any
@@ -633,8 +635,10 @@ function M.shrink_tail_results(steps: { Step }, ids: IdState): ({ Step }?, numbe
 	return copy, saved
 end
 
+type EvictCandidate = { idx: number, bytes: number }
+
 function M.evict_bulky_results(steps: { Step }, ids: IdState, target_fraction: number?): ({ Step }?, number)
-	local candidates: { { idx: number, bytes: number } } = {}
+	local candidates: { EvictCandidate } = {}
 	local total_result_bytes = 0
 	for i, step in steps do
 		if step.type == "function_result" then
@@ -648,7 +652,7 @@ function M.evict_bulky_results(steps: { Step }, ids: IdState, target_fraction: n
 	if #candidates == 0 then
 		return nil, 0
 	end
-	table.sort(candidates, function(a, b)
+	table.sort(candidates, function(a: EvictCandidate, b: EvictCandidate): boolean
 		if a.bytes ~= b.bytes then
 			return a.bytes > b.bytes
 		end
@@ -691,7 +695,7 @@ end
 function M.record_prefix(state: PrefixState, system: string, tools: { any }, steps: { Step }): (number, number)
 	local header = system .. "\0" .. json_encode(tools)
 	local count = #steps
-	local encoded_list: { string } = tbl_create(count + 1)
+	local encoded_list: { string } = tbl_create(count + 1, "")
 	encoded_list[1] = header
 	local total = #header
 	for i = 1, count do

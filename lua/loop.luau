@@ -55,6 +55,13 @@ type Skill = {
 	source: string?,
 	builtin: string?,
 }
+type ContextApi = {
+	read list: () -> { any },
+	read read: (any) -> string,
+	read replace: (any, any) -> string,
+	read collapse: (any, any, any) -> string,
+	read stats: () -> any,
+}
 
 local M = {}
 
@@ -86,6 +93,7 @@ M.shell_network = true
 M.request_seconds = 900
 M.max_output_tokens = nil :: number?
 M.effort = host.effort :: string?
+M.ctx = nil :: ContextApi?
 
 type Count = { model: string, replies: number, input: number, cached: number, output: number }
 type Allowance = { requests: number?, output_tokens: number?, seconds: number? }
@@ -1946,7 +1954,9 @@ function M.system_prompt(): string
 	end
 	if M.provider.stable_prefix then
 		local role = table.remove(parts, 1)
-		table.insert(parts, role)
+		if role then
+			table.insert(parts, role)
+		end
 	end
 	local layout = M.layout()
 	if layout then
@@ -2304,7 +2314,7 @@ local function run_ctx_edit(
 	return ("staged %s %s (-%d bytes)"):format(kind, label, saved)
 end
 
-M.ctx = table.freeze({
+local ctx_api: ContextApi = table.freeze({
 	list = function()
 		local talk, draft = active_context()
 		return context.index_turns(draft, talk.ids)
@@ -2340,6 +2350,7 @@ M.ctx = table.freeze({
 		return context.snapshot(talk.budget, talk.prefix, effective, talk.ids, bytes, M.compact_at, #draft)
 	end,
 })
+M.ctx = ctx_api
 
 local function ask(system: string, talk: Conversation, effort: string?): Reply
 	local state = talk:state()
@@ -2562,11 +2573,12 @@ end
 
 local function ask_with_recovery(system: string, talk: Conversation): Reply
 	for recoveries = 0, 2 do
-		local ok, result = pcall(ask, system, talk)
+		local ok, result = pcall(ask, system, talk, nil)
 		if ok then
 			return result
 		end
-		if recoveries == 2 or not is_overflow_error(result) or (live.meter and live.meter.reason) then
+		local meter = live.meter
+		if recoveries == 2 or not is_overflow_error(result) or (meter and meter.reason) then
 			error(result, 0)
 		end
 		progress("  context overflow; attempting automatic recovery")
@@ -2818,7 +2830,7 @@ local function turn(system: string, talk: Conversation): string?
 	elseif live.turns == 1 then
 		before_finish, finish_feedback, hook_name = M.before_finish, M.finish_feedback, "before_finish"
 	else
-		before_finish, finish_feedback, hook_name = nil, nil, ""
+		before_finish, finish_feedback, hook_name = nil, "", ""
 	end
 	local spent = talk.replies or 0
 	talk.replies = nil
@@ -3554,7 +3566,7 @@ local mode_labels: { [AgentMode]: string } = {
 local valid_efforts: { [string]: boolean } = { low = true, medium = true, high = true, xhigh = true }
 local deepseek_efforts: { [string]: boolean } = { minimal = true, max = true, ultra = true }
 
-local function is_valid_agent_name(name: any): boolean
+local function is_valid_agent_name(name: unknown): boolean
 	return type(name) == "string" and name:match("^[%w_%-]+$") ~= nil and #name <= 40
 end
 

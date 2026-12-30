@@ -245,7 +245,9 @@ function M.sha256(data: string): string
 			local t1 = hh + s1 + choice + K256[i] + w[i]
 			local s0 = bxor(rrotate(a, 2), rrotate(a, 13), rrotate(a, 22))
 			local majority = bxor(band(a, b), band(a, c), band(b, c))
-			hh, g, f, e, d, c, b, a = g, f, e, band(d + t1, 0xFFFFFFFF), c, b, a, band(t1 + s0 + majority, 0xFFFFFFFF)
+			local next_e = band(d + t1, 0xFFFFFFFF)
+			local next_a = band(t1 + s0 + majority, 0xFFFFFFFF)
+			hh, g, f, e, d, c, b, a = g, f, e, next_e, c, b, a, next_a
 		end
 		h1 = band(h1 + a, 0xFFFFFFFF)
 		h2 = band(h2 + b, 0xFFFFFFFF)

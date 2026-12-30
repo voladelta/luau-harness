@@ -1196,7 +1196,8 @@ local function stage_eval_dirs(base_dir: string, scratch_parent: string): (strin
 		error("stage_eval_dirs failed: " .. trim(res.err or res.out), 0)
 	end
 	local lines = {}
-	for ln in (res.out or ""):gmatch("[^\r\n]+") do
+	local out: string = res.out or ""
+	for ln in out:gmatch("[^\r\n]+") do
 		table.insert(lines, ln)
 	end
 	assert(#lines >= 2 and lines[1] ~= "" and lines[2] ~= "", "stage_eval_dirs returned unexpected output")
