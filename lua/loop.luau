@@ -809,6 +809,10 @@ end
 function M.skill(name: string?): string
 	local skills = M.skills()
 	if #skills == 0 then
+		if name then
+			error(("No skill is named %q. There are no skills in %s."):format(name,
+				table.concat(live.skill_dirs or M.skill_dirs, ", ")), 0)
+		end
 		return "There are no skills. A skill is a directory with a SKILL.md, looked for in "
 			.. table.concat(live.skill_dirs or M.skill_dirs, ", ") .. "."
 	end
@@ -820,13 +824,16 @@ function M.skill(name: string?): string
 		for _, skill in found do
 			table.insert(lines, skill_line(skill) .. " (" .. skill.path .. ")")
 		end
-		return table.concat(lines, "\n")
+		error(table.concat(lines, "\n"), 0)
 	end
 
 	local listed = listed_skills()
 	local lines = { if name then ("No skill is named %q."):format(name) else "The skills:" }
 	if #listed == 0 then
-		return if name then lines[1] else "No skill is listed."
+		if name then
+			error(lines[1], 0)
+		end
+		return "No skill is listed."
 	end
 	if name then
 		table.insert(lines, "Pick one of these and load it by its name:")
@@ -836,6 +843,9 @@ function M.skill(name: string?): string
 	end
 	if #listed > M.skill_listed then
 		table.insert(lines, ("and %d more, named in the system prompt"):format(#listed - M.skill_listed))
+	end
+	if name then
+		error(table.concat(lines, "\n"), 0)
 	end
 	return table.concat(lines, "\n")
 end
@@ -1403,7 +1413,7 @@ if host.file_permission then
 			end
 			local ok, detail = host.file_permission("request", path, access)
 			if not ok then
-				return "cannot request access: " .. tostring(detail)
+				error("ask_access: " .. tostring(detail), 0)
 			end
 			return ("requested --%s %s; the user will be prompted after this call. If approved, hx restarts with "
 				.. "that grant; otherwise the request was declined."):format(access, tostring(detail))
@@ -1445,7 +1455,7 @@ local function lua_description(): string
 	table.insert(lines, "- host.walk(dir, {glob?, depth?}) -> sorted paths, .git excluded, directories end in /. "
 		.. "Example glob: '**/*.luau'. host.stat(path) -> {type, size, mtime, mode, revision} or nil.")
 	table.insert(lines, "- host.read(path) -> text or nil,error. host.write(path, text) -> true or nil,error. "
-		.. "Use assert to retain errors: rows = json.decode(assert(host.read('rows.json'))). "
+		.. "Use assert to retain errors: rows = assert(json.decode(assert(host.read('rows.json')))). "
 		.. "Also host.list(dir), host.env(name), json.encode(value, {indent?}). List primitives with for name in host do.")
 	table.insert(lines, "Write Luau (with json, host.read/write/walk and ext('bytes'|'text'|'path'|'csv'|'data'|'search'|'http')) "
 		.. "for logic, parsing, formatting and file work—not python3 -c, heredocs, awk or jq in bash()/run(). "
@@ -2885,6 +2895,10 @@ end
 local started_at: number, started_ns: number = host.wall_time()
 local log_path = (".hx/log/%s-t%dn%09dx%s.json"):format(os.date("%Y%m%d-%H%M%S", started_at), started_at, started_ns,
 	(host.env("TMPDIR") :: string? or ""):match("([%w]+)/*$") or "0")
+local function is_not_found(err: string?): boolean
+	return type(err) == "string" and err:find("No such file or directory", 1, true) ~= nil
+end
+
 local function save(
 	system: string,
 	talk: Conversation,
@@ -2893,8 +2907,15 @@ local function save(
 ): (boolean?, string?)
 	local restart = options and options.restart_replies
 	if not (live.agent and live.agent.isolated) and (restart or host.list(".hx")) then
-		if not host.read(".hx/log/.gitignore") then
-			host.write(".hx/log/.gitignore", "*\n")
+		local gi_st, gi_err = host.stat(".hx/log/.gitignore")
+		if not gi_st then
+			if not is_not_found(gi_err) then
+				return nil, gi_err
+			end
+			local ok_gi, err_gi = host.write(".hx/log/.gitignore", "*\n")
+			if not ok_gi then
+				return nil, err_gi
+			end
 		end
 		local prefix = context.prefix_summary(talk.prefix)
 		return host.write(path, json.encode({
@@ -2909,6 +2930,18 @@ local function save(
 		}))
 	end
 	return nil, nil
+end
+
+local function save_or_warn(
+	system: string,
+	talk: Conversation,
+	path: string,
+	options: { steps: { Step }?, restart_replies: number? }?
+)
+	local saved, why = save(system, talk, path, options)
+	if not saved and why ~= nil then
+		host.log(M.printable(("warning: could not save conversation log %s: %s"):format(path, tostring(why))))
+	end
 end
 
 local sub_logs: { [Conversation]: string } = {}
@@ -2927,7 +2960,7 @@ function M.turn(system: string, talk: Conversation)
 	local path: string? = if live.turns > 0 then sub_log(talk) else nil
 	if path and not talk.on_answer then
 		talk.on_answer = function()
-			save(system, talk, path)
+			save_or_warn(system, talk, path)
 		end
 	end
 	local outer_talk, outer_system = live.talk, live.system
@@ -2937,7 +2970,7 @@ function M.turn(system: string, talk: Conversation)
 	live.turns -= 1
 	live.talk, live.system = outer_talk, outer_system
 	if path then
-		save(system, talk, path)
+		save_or_warn(system, talk, path)
 	end
 	if not ok then
 		error(result, 0)
@@ -3078,51 +3111,88 @@ local function copy_tree(agent: Agent): string
 	return trim(copy_git(agent, "write-tree"))
 end
 
+local function copy_entries(from: string, skip: { [string]: boolean }): string
+	local listed_entries, list_err = host.list(from)
+	if not listed_entries then
+		error(("make_copy: cannot list %s: %s"):format(from, tostring(list_err)), 0)
+	end
+	local paths = {}
+	for _, name in listed_entries do
+		local bare = name:gsub("/$", "")
+		if not skip[bare] then
+			table.insert(paths, quoted(from .. "/" .. bare))
+		end
+	end
+	return table.concat(paths, " ")
+end
+
+local function make_copy_forced(dir: string): { string }?
+	local listed = host.sh({ "git", "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" },
+		{ cwd = host.cwd, timeout = 60, split = true })
+	if listed.timed_out or listed.signal or listed.omitted then
+		error("git ls-files: " .. command_status(listed), 0)
+	end
+	if listed.code ~= 0 then
+		if listed.code == 127 or (listed.code == 128 and listed.err:find("not a git repository", 1, true) ~= nil) then
+			return nil
+		end
+		error("git ls-files: " .. trim(listed.err), 0)
+	end
+	local forced = {}
+	for path in (listed.out :: string):gmatch("[^%z]+") do
+		if host.stat(dir .. "/" .. path) then
+			table.insert(forced, path)
+		end
+	end
+	return if #forced > 0 then forced else nil
+end
+
 local function make_copy(agent: Agent)
 	local dir = ("%s/%s-%d"):format(host.copies, agent.name, agent.runs)
 	local run: AgentRun = { dir = dir }
 	agent.run = run
-	local function entries(from: string, skip: { [string]: boolean }): string
-		local paths = {}
-		for _, name in host.list(from) or {} do
-			local bare = name:gsub("/$", "")
-			if not skip[bare] then
-				table.insert(paths, quoted(from .. "/" .. bare))
-			end
-		end
-		return table.concat(paths, " ")
+	local top = copy_entries(host.cwd, { [".git"] = true, [".hx"] = true })
+	local hx_dir = host.cwd .. "/.hx"
+	local hx_st, hx_err = host.stat(hx_dir)
+	if not hx_st and not is_not_found(hx_err) then
+		error(("make_copy: cannot stat %s: %s"):format(hx_dir, tostring(hx_err)), 0)
 	end
-	local top = entries(host.cwd, { [".git"] = true, [".hx"] = true })
-	local own = if host.list(host.cwd .. "/.hx") then entries(host.cwd .. "/.hx", { log = true }) else nil
+	local own = if hx_st then copy_entries(hx_dir, { log = true }) else nil
 	local made = host.sh(("copy() { cp -a --reflink=auto -- \"$@\" 2>/dev/null || cp -a -- \"$@\"; }; "
 		.. "mkdir -p %s && { [ -d %s/git ] || git init --quiet --bare %s/git; } && { [ -z %s ] || copy %s %s/; } && "
 		.. "%s find %s -mindepth 2 -name .git -prune -exec rm -rf {} + && git init --quiet %s && : > %s.since")
 		:format(quoted(dir), quoted(host.copies), quoted(host.copies), quoted(top), top, quoted(dir),
 			if own then ("mkdir %s/.hx && { [ -z %s ] || copy %s %s/.hx/; } &&"):format(quoted(dir), quoted(own), own,
 				quoted(dir)) else "", quoted(dir), quoted(dir), quoted(dir)), { timeout = 600 })
-	if made.code ~= 0 then
-		error(trim(made.out), 0)
+	if made.timed_out or made.signal or made.code ~= 0 then
+		error(trim(made.out) ~= "" and trim(made.out) or command_status(made), 0)
 	end
-	local listed = host.sh({ "git", "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" },
-		{ cwd = host.cwd, timeout = 60, split = true })
-	local forced, tracked_ignored = {}, if listed.code == 0 then listed.out :: string else ""
-	for path in tracked_ignored:gmatch("[^%z]+") do
-		if host.stat(dir .. "/" .. path) then
-			table.insert(forced, path)
-		end
-	end
-	run.forced = if #forced > 0 then forced else nil
+	run.forced = make_copy_forced(dir)
 	local seed, index = host.copies .. "/seed.index", ("%s/%s.index"):format(host.copies, agent.name)
-	host.sh({ "cp", "-f", seed, index })
+	local seed_st, seed_err = host.stat(seed)
+	if seed_st then
+		local seeded = host.sh({ "cp", "-f", seed, index })
+		if seeded.timed_out or seeded.signal or seeded.code ~= 0 then
+			error("cp seed index: " .. (trim(seeded.out) ~= "" and trim(seeded.out) or command_status(seeded)), 0)
+		end
+	elseif not is_not_found(seed_err) then
+		error(("make_copy: cannot stat %s: %s"):format(seed, tostring(seed_err)), 0)
+	end
 	local stale = git_in(agent, { "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" })
-	if stale.code == 0 and stale.out ~= "" then
+	if stale.code ~= 0 then
+		error("git ls-files: " .. trim(stale.err), 0)
+	end
+	if stale.out ~= "" then
 		local result = git_in(agent, { "update-index", "--force-remove", "-z", "--stdin" }, stale.out)
 		if result.code ~= 0 then
 			error("git update-index: " .. trim(result.err), 0)
 		end
 	end
 	run.base = copy_tree(agent)
-	host.sh({ "cp", "-f", index, seed })
+	local saved_seed = host.sh({ "cp", "-f", index, seed })
+	if saved_seed.timed_out or saved_seed.signal or saved_seed.code ~= 0 then
+		error("cp seed index: " .. (trim(saved_seed.out) ~= "" and trim(saved_seed.out) or command_status(saved_seed)), 0)
+	end
 end
 
 local function moved(seen: { [string]: string }, from: string, to: string): { [string]: string }
@@ -3139,6 +3209,13 @@ local function left_out(agent: Agent, patched: { string }): { string }
 	local dir = (agent.run :: AgentRun).dir
 	local found = host.sh({ "find", ".", "-cnewer", dir .. ".since", "(", "-type", "f", "-o", "-type", "l", ")",
 		"-print0" }, { cwd = dir, timeout = 600, split = true })
+	if found.timed_out or found.signal or found.code ~= 0 then
+		local detail = trim(found.err)
+		error("find in copy: " .. (if detail ~= "" then detail else command_status(found)), 0)
+	end
+	if found.omitted then
+		error("find in copy: output exceeded 16 MiB", 0)
+	end
 	local in_patch: { [string]: boolean } = {}
 	for _, file in patched do
 		in_patch[file] = true
@@ -3166,7 +3243,7 @@ local function left_out(agent: Agent, patched: { string }): { string }
 	return left
 end
 
-local function take_patch(agent: Agent): (string, string?)
+local function take_patch(agent: Agent): (string, string?, string?)
 	local run = agent.run :: AgentRun
 	local dir = run.dir
 	local base = run.base :: string
@@ -3189,9 +3266,15 @@ local function take_patch(agent: Agent): (string, string?)
 		table.insert(lines, ("[left out of the patch, since git ignores them or they are hx's own: %s]"):format(
 			preview_list(left, M.agent_wrote_listed)))
 	end
-	host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s %s.since"):format(quoted(dir), quoted(dir), quoted(dir)))
+	local removed = host.sh(("chmod -R u+w %s 2>/dev/null; rm -rf %s %s.since"):format(quoted(dir), quoted(dir), quoted(dir)))
 	agent.run = nil
-	return table.concat(lines, "\n"), patch
+	local cleanup_error: string? = nil
+	if removed.timed_out or removed.signal or removed.code ~= 0 then
+		local detail = trim(removed.out)
+		cleanup_error = ("its copy could not be removed: %s; it is still in %s"):format(
+			if detail ~= "" then detail else command_status(removed), dir)
+	end
+	return table.concat(lines, "\n"), patch, cleanup_error
 end
 
 local function last_words(steps: { Step }): string
@@ -3274,7 +3357,7 @@ local function work(agent: Agent, system: string, task: string): string
 		local was_owing = talk:state() == "owing"
 		talk:abandon("the turn ended: " .. tostring(err))
 		if not was_owing then
-			save(system, talk, sub_log(talk))
+			save_or_warn(system, talk, sub_log(talk))
 		end
 	end
 	local words = submission or last_words(talk.steps)
@@ -3351,9 +3434,9 @@ local function finish_collect_copy(agent: Agent, copied: string?): (string?, str
 		return nil, nil, nil, nil
 	end
 	if agent.mode == "copy" then
-		local taken, description, path = pcall(take_patch, agent)
+		local taken, description, path, cleanup_error = pcall(take_patch, agent)
 		if taken then
-			return description, path, nil, nil
+			return description, path, nil, cleanup_error
 		end
 		local patch_error = ("its copy could not be read: %s; it is still in %s"):format(
 			tostring(description), tostring(copied))
@@ -3405,19 +3488,24 @@ local function finish(name: string, returned: boolean, text: string, started: nu
 		seconds: number,
 		error: string?,
 	}? = nil
+	local decode_err: string? = nil
 	if returned then
-		local decoded: any = json.decode(text, host.chat_profile ~= nil)
+		local decoded: any, err: string? = json.decode(text, host.chat_profile ~= nil)
 		if type(decoded) == "table" and type(decoded.steps) == "table" then
 			done = decoded
+		else
+			decode_err = err
 		end
 	end
 	local usage: AgentUsage = { requests = 0, input = 0, cached = 0, output = 0, complete = false }
 	if not done then
-		return finish_stopped(agent, returned, text, started, stopping, change, patch, cleanup_error, usage)
+		local failed_text = if returned and decode_err then "its result could not be read: " .. decode_err else text
+		return finish_stopped(agent, returned and decode_err == nil, failed_text, started, stopping, change, patch,
+			cleanup_error, usage)
 	end
 	usage.requests, usage.complete = done.requests, done.complete
 	if agent.mode == "copy" and fleet.copy_system then
-		save(fleet.copy_system, agent.talk, sub_log(agent.talk), { steps = done.steps })
+		save_or_warn(fleet.copy_system, agent.talk, sub_log(agent.talk), { steps = done.steps })
 	end
 	if not agent.fresh then
 		agent.talk.steps = done.steps
@@ -3506,8 +3594,8 @@ local function read_worker_liveness(agent: Agent?, elapsed_secs: number): Livene
 	if not raw then
 		return nil
 	end
-	local ok, rec = pcall(json.decode, raw)
-	if not ok or type(rec) ~= "table" or type(rec.ts) ~= "number" then
+	local rec = json.decode(raw)
+	if type(rec) ~= "table" or type(rec.ts) ~= "number" then
 		return nil
 	end
 	local idle_secs = math.min(elapsed_secs, math.max(0, wall_now() - rec.ts))
@@ -3935,9 +4023,10 @@ end
 
 function M.resumed(talk: Conversation, named: string): string?
 	local path = M.resume_log(named)
-	local ok, saved = pcall(json.decode, or_raise(host.read(path)), host.chat_profile ~= nil)
-	if not ok or type(saved) ~= "table" or type(saved.steps) ~= "table" then
-		error(("--resume: %s is not a conversation hx saved"):format(path), 0)
+	local saved, decode_err = json.decode(or_raise(host.read(path)), host.chat_profile ~= nil)
+	if type(saved) ~= "table" or type(saved.steps) ~= "table" then
+		local why = if decode_err then ": " .. tostring(decode_err) else ""
+		error(("--resume: %s is not a conversation hx saved%s"):format(path, why), 0)
 	end
 	assert(saved.chat_profile == host.chat_profile, "--resume requires the original ChatGPT profile and provider")
 	if host.chat_profile and type(saved.prompt_cache_key) == "string" then
@@ -4037,7 +4126,7 @@ local function main_noninteractive(system: string, talk: Conversation, task: str
 		ok, err = host.try(lead_turn, system, talk, task)
 	end
 	if not state.restarting then
-		save(system, talk, log_path)
+		save_or_warn(system, talk, log_path)
 		report()
 	end
 	if not ok then
@@ -4051,7 +4140,7 @@ local function main_interactive(system: string, talk: Conversation, state: { res
 		local ok, err = host.try(fn, system, talk, ...)
 		if not ok then
 			if err == "terminated" then
-				save(system, talk, log_path)
+				save_or_warn(system, talk, log_path)
 				host.log(PASTE_OFF)
 				error(err, 0)
 			end
@@ -4064,7 +4153,7 @@ local function main_interactive(system: string, talk: Conversation, state: { res
 			end
 		end
 		if not state.restarting then
-			save(system, talk, log_path)
+			save_or_warn(system, talk, log_path)
 		end
 	end
 
@@ -4119,7 +4208,7 @@ function M.main(): number
 		system = saved_system
 	end
 	talk.on_answer = function()
-		save(system, talk, log_path)
+		save_or_warn(system, talk, log_path)
 	end
 	local state = { restarting = false }
 	attach_permission_hooks(system, talk, state)

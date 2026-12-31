@@ -55,6 +55,9 @@ function M.search(query: string, options: SearchOptions?)
 			text = if given.content then { maxCharacters = M.content_limit } else nil,
 		},
 	})
+	if type(answer.results) ~= "table" then
+		error("web.search: Exa response is missing results", 0)
+	end
 	return setmetatable(http.sources(answer.results, true), Results)
 end
 

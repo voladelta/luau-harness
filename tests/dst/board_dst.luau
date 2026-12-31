@@ -614,13 +614,47 @@ local function scenario_isolated_and_faults(engine: any, sources: any, seed: num
 		local iso_local = loop_local.agent("iso_local", { workspace = { files = {} } }):send("MODE:LOCAL"):wait(15)
 		assert(iso_local ~= nil and iso_local.kind == "completed", "iso_local failed: " .. tostring(iso_local and iso_local.error))
 
-		sim.vfs.write(api_local.dir .. "/msgs/001767000001-000000000-bad-0001-0001.json", "{broken", true)
-		sim.vfs.write(api_local.dir .. "/msgs/001767000001-000000000-num-0001-0001.json", "42", true)
 		sim.vfs.write(api_local.dir .. "/msgs/.00001.json.hx-123", '{"id":"x","author":"a","text":"tmp"}', true)
-		sim.vfs.write(api_local.dir .. "/claims/bad.json", "{broken", true)
-		sim.vfs.write(api_local.dir .. "/pins/bad.json", "{broken", true)
-		assert(#api_local.read() == 0, "corrupt files leaked into read()")
-		assert(api_local.status().messages == 0, "corrupt files leaked into status()")
+		assert(#api_local.read() == 0, "dotfile leaked into read()")
+		assert(api_local.status().messages == 0, "dotfile leaked into status()")
+
+		local bad_msg = api_local.dir .. "/msgs/001767000001-000000000-bad-0001-0001.json"
+		local num_msg = api_local.dir .. "/msgs/001767000001-000000000-num-0001-0001.json"
+		local bad_claim = api_local.dir .. "/claims/bad.json"
+		local bad_pin = api_local.dir .. "/pins/bad.json"
+		sim.vfs.write(bad_msg, "{broken", true)
+		local ok_read, err_read = pcall(api_local.read)
+		assert(not ok_read and tostring(err_read):find("corrupt JSON", 1, true) ~= nil, "corrupt msg did not fail read()")
+		local ok_st, err_st = pcall(api_local.status)
+		assert(not ok_st and tostring(err_st):find("corrupt JSON", 1, true) ~= nil, "corrupt msg did not fail status()")
+		sim.vfs.remove(bad_msg)
+
+		sim.vfs.write(num_msg, "42", true)
+		local ok_num, err_num = pcall(api_local.read)
+		assert(not ok_num and tostring(err_num):find("corrupt JSON", 1, true) ~= nil, "non-object msg did not fail read()")
+		sim.vfs.remove(num_msg)
+
+		sim.vfs.write(bad_claim, "{broken", true)
+		local ok_cl, err_cl = pcall(api_local.claim, "bad", "takeover")
+		assert(not ok_cl and tostring(err_cl):find("corrupt JSON", 1, true) ~= nil, "corrupt claim did not fail claim()")
+		local ok_rel, err_rel = pcall(api_local.release, "bad")
+		assert(not ok_rel and tostring(err_rel):find("corrupt JSON", 1, true) ~= nil, "corrupt claim did not fail release()")
+		sim.vfs.remove(bad_claim)
+
+		sim.vfs.write(bad_pin, "{broken", true)
+		local ok_pins, err_pins = pcall(api_local.pins, "bad")
+		assert(not ok_pins and tostring(err_pins):find("corrupt JSON", 1, true) ~= nil, "corrupt pin did not fail pins()")
+		sim.vfs.remove(bad_pin)
+
+		local peer_msg = api_local.dir .. "/msgs/001767000002-000000000-peer-0001-0001.json"
+		sim.vfs.write(peer_msg, '{"v":1,"id":"001767000002-000000000-peer-0001-0001","author":"peer","text":"must-not-lose"}', true)
+		sim.vfs.deny_read(peer_msg, true)
+		local ok_denied = pcall(api_local.read, { unread_only = true })
+		assert(not ok_denied, "unreadable message was silently skipped")
+		sim.vfs.deny_read(peer_msg, false)
+		local recovered_msgs = api_local.read({ unread_only = true })
+		assert(#recovered_msgs == 1 and recovered_msgs[1].text == "must-not-lose", "transient read error lost message")
+		sim.vfs.remove(peer_msg)
 
 		local orig_write = sim.host.write
 		local fail_once = true

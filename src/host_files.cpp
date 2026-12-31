@@ -678,11 +678,7 @@ int l_walk(lua_State* L) {
     if (root_raw < 0) {
         const int error = errno;
         if (error == EACCES || error == EPERM) {
-            if (Host::file_denied(L, options.root, Access::Read, error)) {
-                return fail(L, std::format("{}: {}", options.root, error_text(error)));
-            }
-            lua_createtable(L, 0, 0);
-            return 1;
+            Host::file_denied(L, options.root, Access::Read, error);
         }
         return fail(L, std::format("{}: {}", options.root, error_text(error)));
     }

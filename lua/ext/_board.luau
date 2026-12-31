@@ -376,10 +376,17 @@ local function is_json_entry(name: string): boolean
 	return name:sub(1, 1) ~= "." and #name > 5 and name:sub(-5) == ".json"
 end
 
+local function is_not_found(err: string?): boolean
+	return type(err) == "string" and err:find("No such file or directory", 1, true) ~= nil
+end
+
 local function list_json_entries(dir: string): { string }
-	local entries = host.list(dir)
+	local entries, err = host.list(dir)
 	if not entries then
-		return {}
+		if is_not_found(err) then
+			return {}
+		end
+		error(("board: cannot list %s: %s"):format(dir, tostring(err)), 0)
 	end
 	local out: { string } = {}
 	for _, name in entries do
@@ -391,21 +398,35 @@ local function list_json_entries(dir: string): { string }
 	return out
 end
 
-local function read_json_file(path: string): { [string]: any }?
-	local raw = host.read(path)
+local function read_json_optional(where: string, path: string): { [string]: any }?
+	local raw, err = host.read(path)
 	if not raw then
-		return nil
+		if is_not_found(err) then
+			return nil
+		end
+		error(("%s: cannot read %s: %s"):format(where, path, tostring(err)), 0)
 	end
-	local ok, decoded = pcall(json.decode, raw)
-	return if ok and type(decoded) == "table" then decoded else nil
+	local decoded, decode_err = json.decode(raw)
+	if type(decoded) ~= "table" then
+		local detail = if decode_err ~= nil then tostring(decode_err) else "expected JSON object, got " .. type(decoded)
+		error(("%s: corrupt JSON in %s: %s"):format(where, path, detail), 0)
+	end
+	return decoded
 end
 
-local function read_versioned_json(path: string): ({ [string]: any }?, string?)
-	local st = host.stat(path)
+local function read_versioned_json(where: string, path: string): ({ [string]: any }?, string?)
+	local st, st_err = host.stat(path)
 	if not st then
+		if is_not_found(st_err) then
+			return nil, nil
+		end
+		error(("%s: cannot stat %s: %s"):format(where, path, tostring(st_err)), 0)
+	end
+	local rec = read_json_optional(where, path)
+	if not rec then
 		return nil, nil
 	end
-	return read_json_file(path), st.revision :: string
+	return rec, st.revision :: string
 end
 
 local function rev_write_opts(revision: string?): WriteOpts
@@ -417,9 +438,9 @@ local function is_cas_conflict(err: string?): boolean
 		and (err:find("File exists", 1, true) ~= nil or err:find("revision mismatch", 1, true) ~= nil)
 end
 
-local function decode_message(rec: { [string]: any }): Message?
+local function decode_message(where: string, path: string, rec: { [string]: any }): Message
 	if type(rec.id) ~= "string" or type(rec.author) ~= "string" or type(rec.text) ~= "string" then
-		return nil
+		error(("%s: invalid message record %s"):format(where, path), 0)
 	end
 	return {
 		id = rec.id,
@@ -433,9 +454,15 @@ local function decode_message(rec: { [string]: any }): Message?
 	}
 end
 
-local function decode_claim_state(rec: { [string]: any }?, now_sec: number): ClaimState
-	if not rec or type(rec.owner) ~= "string" then
+local function decode_claim_state(where: string, path: string, rec: { [string]: any }?, now_sec: number): ClaimState
+	if not rec then
 		return { kind = "empty" }
+	end
+	if type(rec.owner) ~= "string" then
+		if type(rec.released_by) == "string" then
+			return { kind = "empty" }
+		end
+		error(("%s: invalid claim record %s"):format(where, path), 0)
 	end
 	local ts_sec = if type(rec.ts_sec) == "number" then rec.ts_sec else 0
 	local age_secs = math.max(0, now_sec - ts_sec)
@@ -648,9 +675,19 @@ local function ensure_gitignore(ctx: BoardContext)
 		return
 	end
 	local path = ctx.gitignore.root .. "/.gitignore"
-	if host.stat(path) or host.write(path, "*\n") then
+	local st, st_err = host.stat(path)
+	if st then
 		ctx.gitignore = { kind = "ready" :: "ready" }
+		return
 	end
+	if not is_not_found(st_err) then
+		error(("board: cannot stat %s: %s"):format(path, tostring(st_err)), 0)
+	end
+	local wrote, write_err = host.write(path, "*\n")
+	if not wrote then
+		error(("board: cannot write %s: %s"):format(path, tostring(write_err)), 0)
+	end
+	ctx.gitignore = { kind = "ready" :: "ready" }
 end
 
 local function write_record_cas(
@@ -688,11 +725,14 @@ local function load_cursor_once(ctx: BoardContext, state: AgentState, actor: Act
 	if state.cursor.kind ~= "pending" then
 		return
 	end
-	state.cursor = { kind = "loaded" :: "loaded" }
 	local path = ctx.cfg.cursors_dir .. "/" .. sanitize_author(actor.owner_key) .. ".json"
-	local rec = read_json_file(path)
-	if not rec or type(rec.seen) ~= "table" then
+	local rec = read_json_optional("board.cursor", path)
+	state.cursor = { kind = "loaded" :: "loaded" }
+	if not rec then
 		return
+	end
+	if type(rec.seen) ~= "table" then
+		error(("board.cursor: invalid cursor record %s"):format(path), 0)
 	end
 	for _, name in rec.seen :: { unknown } do
 		if type(name) == "string" then
@@ -718,9 +758,12 @@ end
 
 local function collect_unseen(ctx: BoardContext, state: AgentState, actor: Actor): { Message }
 	load_cursor_once(ctx, state, actor)
-	local st = host.stat(ctx.cfg.msgs_dir)
+	local st, st_err = host.stat(ctx.cfg.msgs_dir)
 	if not st then
-		return {}
+		if is_not_found(st_err) then
+			return {}
+		end
+		error(("board: cannot stat %s: %s"):format(ctx.cfg.msgs_dir, tostring(st_err)), 0)
 	end
 	if state.dir_cache.kind == "clean" and state.dir_cache.revision == st.revision then
 		return {}
@@ -731,12 +774,15 @@ local function collect_unseen(ctx: BoardContext, state: AgentState, actor: Actor
 	local marked = false
 	for _, name in list_json_entries(ctx.cfg.msgs_dir) do
 		if not state.seen[name] then
-			state.seen[name] = true
-			marked = true
-			local rec = read_json_file(ctx.cfg.msgs_dir .. "/" .. name)
-			local msg = if rec then decode_message(rec) else nil
-			if msg and is_for_agent(msg, actor.author, state.topics) then
-				table.insert(unseen, msg)
+			local path = ctx.cfg.msgs_dir .. "/" .. name
+			local rec = read_json_optional("board", path)
+			if rec then
+				local msg = decode_message("board", path, rec)
+				state.seen[name] = true
+				marked = true
+				if is_for_agent(msg, actor.author, state.topics) then
+					table.insert(unseen, msg)
+				end
 			end
 		end
 	end
@@ -820,10 +866,13 @@ local function board_read(ctx: BoardContext, opts: ReadOpts?): { Message }
 	for _, name in list_json_entries(ctx.cfg.msgs_dir) do
 		local stem = name:sub(1, -6)
 		if (not unread_only or not state.seen[name]) and (since == nil or stem > since) then
-			local rec = read_json_file(ctx.cfg.msgs_dir .. "/" .. name)
-			local msg = if rec then decode_message(rec) else nil
-			if msg and (topic == nil or msg.topic == topic) and (author == nil or msg.author == author) and (to == nil or msg.to == to) then
-				table.insert(matched, { filename = name, msg = msg })
+			local path = ctx.cfg.msgs_dir .. "/" .. name
+			local rec = read_json_optional("board.read", path)
+			if rec then
+				local msg = decode_message("board.read", path, rec)
+				if (topic == nil or msg.topic == topic) and (author == nil or msg.author == author) and (to == nil or msg.to == to) then
+					table.insert(matched, { filename = name, msg = msg })
+				end
 			end
 		end
 	end
@@ -888,8 +937,9 @@ local function read_active_claims(claims_dir: string): { [string]: ActiveClaim }
 	local now_sec = select(1, host.wall_time())
 	local out: { [string]: ActiveClaim } = {}
 	for _, name in list_json_entries(claims_dir) do
-		local rec = read_json_file(claims_dir .. "/" .. name)
-		local state = decode_claim_state(rec, now_sec)
+		local path = claims_dir .. "/" .. name
+		local rec = read_json_optional("board.claims", path)
+		local state = decode_claim_state("board.claims", path, rec, now_sec)
 		if state.kind == "active" and rec then
 			local key = if type(rec.key) == "string" then rec.key else name:sub(1, -6)
 			out[key] = {
@@ -911,9 +961,9 @@ local function board_claim(ctx: BoardContext, key_raw: unknown, note_raw: unknow
 	local force, ttl_secs = parse_claim_opts("board.claim", opts, ctx.cfg.claim_ttl_secs)
 	local path = ctx.cfg.claims_dir .. "/" .. key .. ".json"
 	for _ = 1, CAS_RETRIES_MAX do
-		local rec, rev = read_versioned_json(path)
+		local rec, rev = read_versioned_json("board.claim", path)
 		local sec, nsec = host.wall_time()
-		local claim = decode_claim_state(rec, sec)
+		local claim = decode_claim_state("board.claim", path, rec, sec)
 		if claim.kind == "active" and claim.owner ~= actor.author and not force then
 			return table.freeze({ ok = false, key = key, owner = claim.owner, note = claim.note })
 		end
@@ -938,9 +988,9 @@ local function board_release(ctx: BoardContext, key_raw: unknown, opts: ForceOpt
 	local force = parse_force_opt("board.release", opts, 2)
 	local path = ctx.cfg.claims_dir .. "/" .. key .. ".json"
 	for _ = 1, CAS_RETRIES_MAX do
-		local rec, rev = read_versioned_json(path)
+		local rec, rev = read_versioned_json("board.release", path)
 		local sec, nsec = host.wall_time()
-		local claim = decode_claim_state(rec, sec)
+		local claim = decode_claim_state("board.release", path, rec, sec)
 		if rev == nil or claim.kind ~= "active" then
 			return table.freeze({ ok = true, key = key, reason = "not_claimed" })
 		end
@@ -958,9 +1008,9 @@ local function board_release(ctx: BoardContext, key_raw: unknown, opts: ForceOpt
 	error(("board.release: contention limit exceeded for %q"):format(key), 0)
 end
 
-local function decode_pin(rec: { [string]: any }?, revision: string?): PinEntry?
-	if not rec or rec.value == nil or type(rec.author) ~= "string" then
-		return nil
+local function decode_pin(where: string, path: string, rec: { [string]: any }, revision: string?): PinEntry
+	if rec.value == nil or type(rec.author) ~= "string" then
+		error(("%s: invalid pin record %s"):format(where, path), 0)
 	end
 	local prov: PinProvenance = if rec.provenance == "host"
 		then "host"
@@ -981,9 +1031,10 @@ local function read_all_pins(pins_dir: string): ({ [string]: PinEntry }, { strin
 	local out: { [string]: PinEntry } = {}
 	local keys: { string } = {}
 	for _, name in list_json_entries(pins_dir) do
-		local rec, rev = read_versioned_json(pins_dir .. "/" .. name)
-		local entry = decode_pin(rec, rev)
-		if entry and rec then
+		local path = pins_dir .. "/" .. name
+		local rec, rev = read_versioned_json("board.pins", path)
+		if rec then
+			local entry = decode_pin("board.pins", path, rec, rev)
 			local key = if type(rec.key) == "string" then rec.key else name:sub(1, -6)
 			out[key] = entry
 			table.insert(keys, key)
@@ -1025,10 +1076,12 @@ local function write_pin(
 		if ctx.cfg.trusted_keys[key] then
 			error(("board.pin: key %q is restricted to lead or host"):format(key), 0)
 		end
-		local rec, rev = read_versioned_json(path)
-		local existing = decode_pin(rec, rev)
-		if existing and (existing.verified or existing.provenance == "host") then
-			error(("board.pin: key %q is protected (verified or host-pinned)"):format(key), 0)
+		local rec, rev = read_versioned_json("board.pin", path)
+		if rec then
+			local existing = decode_pin("board.pin", path, rec, rev)
+			if existing.verified or existing.provenance == "host" then
+				error(("board.pin: key %q is protected (verified or host-pinned)"):format(key), 0)
+			end
 		end
 		if write_opts == nil then
 			write_opts = rev_write_opts(rev)
@@ -1060,11 +1113,12 @@ local function board_pins(ctx: BoardContext, key_raw: unknown): any
 		return out
 	end
 	local key = validate_key(key_raw, "key")
-	local rec, rev = read_versioned_json(ctx.cfg.pins_dir .. "/" .. key .. ".json")
-	local entry = decode_pin(rec, rev)
-	if not entry then
+	local path = ctx.cfg.pins_dir .. "/" .. key .. ".json"
+	local rec, rev = read_versioned_json("board.pins", path)
+	if not rec then
 		return nil
 	end
+	local entry = decode_pin("board.pins", path, rec, rev)
 	return {
 		key = key, value = entry.value, author = entry.author, note = entry.note,
 		ts_sec = entry.ts_sec, provenance = entry.provenance, verified = entry.verified,
@@ -1072,9 +1126,9 @@ local function board_pins(ctx: BoardContext, key_raw: unknown): any
 	}
 end
 
-local function decode_task(rec: { [string]: any }?): TaskRecord?
-	if not rec or type(rec.id) ~= "string" or type(rec.title) ~= "string" then
-		return nil
+local function decode_task(where: string, path: string, rec: { [string]: any }): TaskRecord
+	if type(rec.id) ~= "string" or type(rec.title) ~= "string" then
+		error(("%s: invalid task record %s"):format(where, path), 0)
 	end
 	local status: TaskStatus = if rec.status == "claimed" then "claimed" elseif rec.status == "done" then "done" else "pending"
 	local blockers: { string } = {}
@@ -1105,8 +1159,10 @@ end
 local function read_all_tasks(tasks_dir: string): { [string]: TaskRecord }
 	local out: { [string]: TaskRecord } = {}
 	for _, name in list_json_entries(tasks_dir) do
-		local task = decode_task(read_json_file(tasks_dir .. "/" .. name))
-		if task then
+		local path = tasks_dir .. "/" .. name
+		local rec = read_json_optional("board.tasks", path)
+		if rec then
+			local task = decode_task("board.tasks", path, rec)
 			out[task.id] = task
 		end
 	end
@@ -1117,7 +1173,12 @@ local function task_claim_state(task: TaskRecord, now_sec: number): ClaimState
 	if task.status ~= "claimed" then
 		return { kind = "empty" }
 	end
-	return decode_claim_state({ owner = task.owner, ts_sec = task.claimed_ts_sec, ttl_secs = task.ttl_secs }, now_sec)
+	return decode_claim_state(
+		"board.tasks",
+		task.id,
+		{ owner = task.owner, ts_sec = task.claimed_ts_sec, ttl_secs = task.ttl_secs },
+		now_sec
+	)
 end
 
 local function open_blockers(task: TaskRecord, all_tasks: { [string]: TaskRecord }): { string }
@@ -1212,14 +1273,11 @@ local function board_task_claim(ctx: BoardContext, id_raw: unknown, note_raw: un
 	local force, ttl_override = parse_claim_opts("board.task_claim", opts, nil)
 	local path = ctx.cfg.tasks_dir .. "/" .. id .. ".json"
 	for _ = 1, CAS_RETRIES_MAX do
-		local rec, rev = read_versioned_json(path)
-		if not rev then
+		local rec, rev = read_versioned_json("board.task_claim", path)
+		if not rec or not rev then
 			return table.freeze({ ok = false, id = id, reason = "not_found" })
 		end
-		local task = decode_task(rec)
-		if not task then
-			return table.freeze({ ok = false, id = id, reason = "corrupt" })
-		end
+		local task = decode_task("board.task_claim", path, rec)
 		if task.status == "done" then
 			return table.freeze({ ok = false, id = id, reason = "already_done" })
 		end
@@ -1257,14 +1315,11 @@ local function board_task_done(ctx: BoardContext, id_raw: unknown, result_raw: u
 	local force = parse_force_opt("board.task_done", opts, 3)
 	local path = ctx.cfg.tasks_dir .. "/" .. id .. ".json"
 	for _ = 1, CAS_RETRIES_MAX do
-		local rec, rev = read_versioned_json(path)
-		if not rev then
+		local rec, rev = read_versioned_json("board.task_done", path)
+		if not rec or not rev then
 			return table.freeze({ ok = false, id = id, reason = "not_found" })
 		end
-		local task = decode_task(rec)
-		if not task then
-			return table.freeze({ ok = false, id = id, reason = "corrupt" })
-		end
+		local task = decode_task("board.task_done", path, rec)
 		if task.status == "done" then
 			return table.freeze({ ok = true, id = id, reason = "already_done" })
 		end
@@ -1330,9 +1385,10 @@ local function board_status(ctx: BoardContext): { [string]: any }
 	local message_count = 0
 	local unseen_count = 0
 	for _, name in list_json_entries(ctx.cfg.msgs_dir) do
-		local rec = read_json_file(ctx.cfg.msgs_dir .. "/" .. name)
-		local msg = if rec then decode_message(rec) else nil
-		if msg then
+		local path = ctx.cfg.msgs_dir .. "/" .. name
+		local rec = read_json_optional("board.status", path)
+		if rec then
+			local msg = decode_message("board.status", path, rec)
 			message_count += 1
 			authors[msg.author] = (authors[msg.author] or 0) + 1
 			if not state.seen[name] and is_for_agent(msg, actor.author, state.topics) then

@@ -117,7 +117,13 @@ function M.deep(query: string, objective: string, options: DeepOptions?)
 			note("  exa warning: " .. w.message)
 		end
 	end
-	local output = type(answer.output) == "table" and answer.output or {}
+	if type(answer.output) ~= "table" then
+		error("exa.deep: Exa response is missing output", 0)
+	end
+	if type(answer.results) ~= "table" then
+		error("exa.deep: Exa response is missing results", 0)
+	end
+	local output = answer.output
 	local cost = type(answer.costDollars) == "table" and answer.costDollars.total or nil
 	local research: Research = {
 		answer = output.content ~= json.null and output.content or nil,

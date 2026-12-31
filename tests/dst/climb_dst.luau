@@ -572,6 +572,21 @@ local function run_crash_resume_scenario(engine: any, sources: any, seed: number
 		assert(best_ev.ok and best_ev.score ~= nil and math.abs(best_ev.score - resumed.incumbent_score) < 1e-6,
 			("seed=%d: resumed best eval mismatch"):format(seed))
 		assert(sim.stats().active_children == 0, ("seed=%d: leaked children after resumed run"):format(seed))
+
+		local saved_state = assert(sim.vfs.read("/sim/project/.hx/climb/state.json"))
+		assert(sim.vfs.write("/sim/project/.hx/climb/state.json", '{"corrupt_state":', true))
+		local ok_st, err_st = pcall(climb2.status)
+		assert(not ok_st and tostring(err_st):find("corrupt JSON", 1, true) ~= nil,
+			("seed=%d: corrupt state.json did not fail loudly"):format(seed))
+		assert(sim.vfs.write("/sim/project/.hx/climb/state.json", saved_state, true))
+
+		local saved_plan = assert(sim.vfs.read("/sim/project/.hx/climb/plan.json"))
+		assert(sim.vfs.write("/sim/project/.hx/climb/plan.json", '{"corrupt_plan":', true))
+		local ok_pl, err_pl = pcall(climb2.status)
+		assert(not ok_pl and tostring(err_pl):find("corrupt JSON", 1, true) ~= nil,
+			("seed=%d: corrupt plan.json did not fail loudly"):format(seed))
+		assert(sim.vfs.write("/sim/project/.hx/climb/plan.json", saved_plan, true))
+
 		return { legs = resumed.completed_legs, virtual_secs = sim.now() }
 	end)
 

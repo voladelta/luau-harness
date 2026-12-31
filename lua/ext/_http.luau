@@ -9,8 +9,8 @@ function M.note(text: string)
 end
 
 function M.message(text: string?): string
-	local ok, body = pcall(json.decode, text or "")
-	if ok and type(body) == "table" then
+	local body = json.decode(text or "")
+	if type(body) == "table" then
 		local err = body.error
 		if type(err) == "table" and type(err.message) == "string" then
 			return err.message
@@ -110,16 +110,10 @@ function M.call(request: Request): { [string]: any }
 			boundary = request.boundary,
 		})
 		if status == 200 then
-			local ok, value = pcall(json.decode, text)
-			if not ok or type(value) ~= "table" then
-				error(
-					("%s: %s sent an answer that is not JSON: %s"):format(
-						request.label,
-						request.sender,
-						tostring(text):sub(1, 300)
-					),
-					0
-				)
+			local value, decode_err = json.decode(text)
+			if type(value) ~= "table" then
+				local detail = if decode_err then tostring(decode_err) else tostring(text):sub(1, 300)
+				error(("%s: %s sent an answer that is not JSON: %s"):format(request.label, request.sender, detail), 0)
 			end
 			return value
 		end

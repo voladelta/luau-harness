@@ -56,13 +56,31 @@ local function ensure_dir(fname: string, dir: string?)
 	end
 end
 
-local function listed(args: { string }, dir: string?): { string }?
+local function is_not_git_repo(result: { code: number, err: string }): boolean
+	return result.code == 127
+		or (result.code == 128 and result.err:find("not a git repository", 1, true) ~= nil)
+end
+
+local function listed(args: { string }, dir: string?, allow_not_repo: boolean): { string }?
 	local result = host.sh(args, { split = true, cwd = dir, timeout = M.seconds })
+	if result.timed_out then
+		error(("search.files: git ls-files timed out after %d s"):format(M.seconds), 0)
+	end
+	if result.signal then
+		error(("search.files: git ls-files killed by signal %s"):format(tostring(result.signal)), 0)
+	end
 	if result.omitted then
 		error("search.files: shell output was clipped; narrow dir or glob", 0)
 	end
 	if result.code ~= 0 then
-		return nil
+		if allow_not_repo and is_not_git_repo(result) then
+			return nil
+		end
+		local detail = result.err:gsub("%s+$", "")
+		if detail == "" then
+			detail = "exit " .. tostring(result.code)
+		end
+		error("search.files: git ls-files failed: " .. detail, 0)
 	end
 	local paths = {}
 	for _, path in result.out:split("\0") do
@@ -88,11 +106,12 @@ local function find_files(glob: string?, dir: string?): { string }
 	local gone = { "git", "ls-files", "-z", "--deleted" }
 	table.move(spec, 1, #spec, #list + 1, list)
 	table.move(spec, 1, #spec, #gone + 1, gone)
-	local found = listed(list, where)
+	local found = listed(list, where, true)
 	local out = {}
 	if found then
 		local seen = {}
-		for _, path in listed(gone, where) or {} do
+		local deleted = listed(gone, where, false) :: { string }
+		for _, path in deleted do
 			seen[path] = true
 		end
 		for _, path in found do
@@ -102,7 +121,11 @@ local function find_files(glob: string?, dir: string?): { string }
 			end
 		end
 	else
-		for _, path in host.walk(where or ".", { glob = glob }) do
+		local walked, walk_err = host.walk(where or ".", { glob = glob })
+		if not walked then
+			error("search.files: " .. tostring(walk_err), 0)
+		end
+		for _, path in walked do
 			if path:sub(-1) ~= "/" then
 				table.insert(out, prefix .. path)
 			end
@@ -182,7 +205,52 @@ if ((status[1] != 0)); then exit 250; fi
 exit "${status[0]}"
 ]]
 
-local function collect(args: { string }, limit: number, unreadable_in: (line: string) -> (string?, boolean?), input: string?): { Match }
+local function is_sigpipe_noise(line: string): boolean
+	return line:find("terminated by signal 13", 1, true) ~= nil
+		or line:find("Broken pipe", 1, true) ~= nil
+end
+
+local function collect_check_status(
+	result: { code: number, signal: number? },
+	more: boolean,
+	unreadable: { string },
+	problems: { string },
+	allow_xargs_no_match: boolean
+)
+	if more then
+		local real_problems = {}
+		for _, line in problems do
+			if not is_sigpipe_noise(line) then
+				table.insert(real_problems, line)
+			end
+		end
+		if #real_problems > 0 then
+			error("search.grep: " .. table.concat(real_problems, "\n"), 0)
+		end
+		return
+	end
+	if result.signal then
+		error(("search.grep: killed by signal %s"):format(tostring(result.signal)), 0)
+	end
+	if #problems > 0 then
+		error("search.grep: " .. table.concat(problems, "\n"), 0)
+	end
+	local ok_code = result.code == 0
+		or result.code == 1
+		or (result.code == 2 and #unreadable > 0)
+		or (allow_xargs_no_match and result.code == 123)
+	if not ok_code then
+		error(("search.grep: exited with status %s"):format(tostring(result.code)), 0)
+	end
+end
+
+local function collect(
+	args: { string },
+	limit: number,
+	unreadable_in: (line: string) -> (string?, boolean?),
+	input: string?,
+	allow_xargs_no_match: boolean?
+): { Match }
 	local command = { "bash", "-c", preview_matches, "search.grep", tostring(limit + 1), tostring(M.text_limit) }
 	table.move(args, 1, #args, #command + 1, command)
 	local result = host.sh(command, { split = true, input = input, timeout = M.seconds })
@@ -192,19 +260,29 @@ local function collect(args: { string }, limit: number, unreadable_in: (line: st
 	if result.omitted then
 		error("search.grep: shell output was clipped; narrow dir or glob, or lower limit", 0)
 	end
+	if result.err_omitted then
+		error("search.grep: stderr was clipped; narrow dir or glob", 0)
+	end
 	local matches: any = {}
 	local at = 1
 	while at <= #result.out do
-		local separator = result.out:find("\0", at, true) :: number
-		local colon = result.out:find(":", separator + 1, true) :: number
-		local stop = result.out:find("\n", colon + 1, true) :: number
+		local separator = result.out:find("\0", at, true)
+		local colon = if separator then result.out:find(":", separator + 1, true) else nil
+		local stop = if colon then result.out:find("\n", colon + 1, true) else nil
+		if not separator or not colon or not stop then
+			error("search.grep: malformed match record from grep pipeline", 0)
+		end
 		if #matches == limit then
 			matches.more = true
 			break
 		end
+		local line_num = tonumber(result.out:sub(separator + 1, colon - 1))
+		if not line_num then
+			error("search.grep: malformed line number from grep pipeline", 0)
+		end
 		table.insert(matches, {
 			path = (result.out:sub(at, separator - 1):gsub("^%./", "")),
-			line = tonumber(result.out:sub(separator + 1, colon - 1)) :: number,
+			line = line_num,
 			text = result.out:sub(colon + 1, stop - 1),
 		})
 		at = stop + 1
@@ -221,9 +299,7 @@ local function collect(args: { string }, limit: number, unreadable_in: (line: st
 			table.insert(problems, line)
 		end
 	end
-	if #matches == 0 and not matches.more and result.code ~= 0 and #problems > 0 then
-		error("search.grep: " .. table.concat(problems, "\n"), 0)
-	end
+	collect_check_status(result, matches.more == true, unreadable, problems, allow_xargs_no_match == true)
 	if #unreadable > 0 then
 		table.sort(unreadable)
 		matches.unreadable = unreadable
@@ -311,7 +387,7 @@ local function with_grep(pattern: string, options: Options, limit: number): { Ma
 	return collect(args, limit, function(line: string): (string?, boolean?)
 		local path = line:match("^grep: (.+): [^:]+$")
 		return if path and listed_paths[path] then path else nil, nil
-	end, table.concat(paths, "\0"))
+	end, table.concat(paths, "\0"), true)
 end
 
 function M.grep(pattern: string, options: Options?): { Match }

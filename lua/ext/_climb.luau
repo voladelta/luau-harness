@@ -274,9 +274,13 @@ local function quoted(path: string): string
 	return "'" .. path:gsub("'", "'\\''") .. "'"
 end
 
+local function is_not_found(err: string?): boolean
+	return type(err) == "string" and err:find("No such file or directory", 1, true) ~= nil
+end
+
 local function decode_table(raw: string): { [string]: any }?
-	local ok, decoded = pcall(json.decode, raw)
-	return if ok and type(decoded) == "table" then decoded else nil
+	local decoded = json.decode(raw)
+	return if type(decoded) == "table" then decoded else nil
 end
 
 local function zero_usage(): UsageCounts
@@ -590,23 +594,51 @@ local function parent_dir(path: string): string?
 	return if dir and dir ~= "" then dir else nil
 end
 
+local function sh_failed(res: { code: number, signal: number?, timed_out: boolean? }): boolean
+	return res.timed_out == true or res.signal ~= nil or res.code ~= 0
+end
+
+local function sh_detail(res: { out: string?, err: string?, code: number, signal: number?, timed_out: boolean? }): string
+	local text = trim(if res.err and res.err ~= "" then res.err else (res.out or ""))
+	if text ~= "" then
+		return text
+	end
+	if res.timed_out then
+		return "timed out"
+	end
+	if res.signal then
+		return "killed by signal " .. tostring(res.signal)
+	end
+	return "exit " .. tostring(res.code)
+end
+
 local function mkdir_p(dir: string)
 	local res = host.sh({ "mkdir", "-p", "--", dir }, { timeout = 30 })
-	if res.code ~= 0 then
-		error("mkdir failed for " .. dir .. ": " .. trim(res.out), 0)
+	if sh_failed(res) then
+		error("mkdir failed for " .. dir .. ": " .. sh_detail(res), 0)
 	end
 end
 
 local function rm_f(path: string)
-	host.sh({ "rm", "-f", "--", path }, { timeout = 10 })
+	local res = host.sh({ "rm", "-f", "--", path }, { timeout = 10 })
+	if sh_failed(res) then
+		error("rm failed for " .. path .. ": " .. sh_detail(res), 0)
+	end
 end
 
 local function remove_tree(path: string)
-	if not host.stat(path) then
-		return
+	local st, st_err = host.stat(path)
+	if not st then
+		if is_not_found(st_err) then
+			return
+		end
+		error(("stat failed for %s: %s"):format(path, tostring(st_err)), 0)
 	end
 	host.sh({ "chmod", "-R", "u+rwX", "--", path }, { timeout = 60 })
-	host.sh({ "rm", "-rf", "--", path }, { timeout = 60 })
+	local rm = host.sh({ "rm", "-rf", "--", path }, { timeout = 60 })
+	if sh_failed(rm) then
+		error("rm failed for " .. path .. ": " .. sh_detail(rm), 0)
+	end
 end
 
 local function cleanup_leg_dirs(leg: ActiveLeg)
@@ -624,9 +656,13 @@ local function write_json_atomic(path: string, value: any)
 	local tmp = ("%s.tmp.%d.%d"):format(path, now_ms(), atomic_seq)
 	assert(host.write(tmp, json.encode(value, { indent = 2 }) .. "\n"))
 	local moved = host.sh({ "mv", "-f", "--", tmp, path }, { timeout = 30 })
-	if moved.code ~= 0 then
-		rm_f(tmp)
-		error("atomic rename failed for " .. path .. ": " .. trim(moved.out), 0)
+	if sh_failed(moved) then
+		local cleaned, clean_err = pcall(rm_f, tmp)
+		local msg = "atomic rename failed for " .. path .. ": " .. sh_detail(moved)
+		if not cleaned then
+			msg ..= " (cleanup: " .. tostring(clean_err) .. ")"
+		end
+		error(msg, 0)
 	end
 end
 
@@ -635,7 +671,13 @@ local function append_jsonl(path: string, value: any)
 	if dir then
 		mkdir_p(dir)
 	end
-	local existing = host.read(path) or ""
+	local existing, read_err = host.read(path)
+	if existing == nil then
+		if not is_not_found(read_err) then
+			error(("read failed for %s: %s"):format(path, tostring(read_err)), 0)
+		end
+		existing = ""
+	end
 	assert(host.write(path, existing .. json.encode(value) .. "\n"))
 end
 
@@ -643,12 +685,19 @@ local function wait_json_file(path: string, timeout_secs: number, poll_secs: num
 	local deadline = os.clock() + timeout_secs
 	local step = poll_secs
 	while true do
-		local raw = host.read(path)
-		if raw then
+		local raw, read_err = host.read(path)
+		if raw ~= nil then
 			if remove_after then
 				rm_f(path)
 			end
-			return json.decode(raw)
+			local decoded, decode_err = json.decode(raw)
+			if decoded == nil and decode_err ~= nil then
+				error(("corrupt JSON in %s: %s"):format(path, tostring(decode_err)), 0)
+			end
+			return decoded
+		end
+		if not is_not_found(read_err) then
+			error(("read failed for %s: %s"):format(path, tostring(read_err)), 0)
 		end
 		local remaining = deadline - os.clock()
 		if remaining <= 0 then
@@ -673,8 +722,12 @@ local function copy_clean_tree(from_dir: string, to_dir: string, exclude_rel: st
 	mkdir_p(to_dir)
 	local clean_excl = if exclude_rel then (exclude_rel:gsub("^%./", ""):gsub("/+$", "")) else nil
 	local exclude_top = if clean_excl and not clean_excl:find("/", 1, true) then clean_excl else nil
+	local entries, list_err = host.list(from_dir)
+	if not entries then
+		error(("copy_clean_tree: cannot list %s: %s"):format(from_dir, tostring(list_err)), 0)
+	end
 	local sources = {}
-	for _, entry in host.list(from_dir) or {} do
+	for _, entry in entries do
 		local bare = (entry:gsub("/$", ""))
 		if not ALWAYS_EXCLUDED[bare] and bare ~= exclude_top then
 			table.insert(sources, quoted(from_dir .. "/" .. bare))
@@ -684,8 +737,8 @@ local function copy_clean_tree(from_dir: string, to_dir: string, exclude_rel: st
 		local cmd = ("copy() { cp -a --reflink=auto -- \"$@\" 2>/dev/null || cp -a -- \"$@\"; }; copy %s %s/")
 			:format(table.concat(sources, " "), quoted(to_dir))
 		local res = host.sh(cmd, { timeout = 300 })
-		if res.code ~= 0 then
-			error("copy_clean_tree failed: " .. trim(res.out), 0)
+		if sh_failed(res) then
+			error("copy_clean_tree failed: " .. sh_detail(res), 0)
 		end
 	end
 	if clean_excl and clean_excl ~= "" and clean_excl:sub(1, 1) ~= "/" then
@@ -693,7 +746,10 @@ local function copy_clean_tree(from_dir: string, to_dir: string, exclude_rel: st
 	end
 	local prune = ("find %s -mindepth 1 \\( %s \\) -prune -exec rm -rf {} +")
 		:format(quoted(to_dir), EXCLUDE_FIND_EXPR)
-	host.sh(prune, { timeout = 120 })
+	local prune_res = host.sh(prune, { timeout = 120 })
+	if sh_failed(prune_res) then
+		error("copy_clean_tree prune failed: " .. sh_detail(prune_res), 0)
+	end
 end
 
 function climb.overlay_keep_files(source_root: string, dest_root: string, keep: { string }, _purpose: OverlayPurpose?)
@@ -1173,8 +1229,12 @@ function climb.build_worker_prompt(plan: Plan, starting_score: number, target: n
 end
 
 local function stage_eval_dirs(base_dir: string, scratch_parent: string): (string, string)
+	local entries, list_err = host.list(base_dir)
+	if not entries then
+		error(("stage_eval_dirs: cannot list %s: %s"):format(base_dir, tostring(list_err)), 0)
+	end
 	local sources = {}
-	for _, entry in host.list(base_dir) or {} do
+	for _, entry in entries do
 		local bare = (entry:gsub("/$", ""))
 		if not ALWAYS_EXCLUDED[bare] then
 			table.insert(sources, quoted(base_dir .. "/" .. bare))
@@ -1204,8 +1264,8 @@ local function stage_eval_dirs(base_dir: string, scratch_parent: string): (strin
 		EXCLUDE_FIND_EXPR
 	)
 	local res = host.sh(cmd, { timeout = 300, split = true })
-	if res.code ~= 0 then
-		error("stage_eval_dirs failed: " .. trim(res.err or res.out), 0)
+	if sh_failed(res) then
+		error("stage_eval_dirs failed: " .. sh_detail(res), 0)
 	end
 	local lines = {}
 	local out: string = res.out or ""
@@ -1228,7 +1288,10 @@ local function cleanup_eval_dirs(verify_dir: string?, eval_tmp: string?)
 		return
 	end
 	local joined = table.concat(targets, " ")
-	host.sh(("chmod -R u+rwX -- %s 2>/dev/null || true; rm -rf -- %s"):format(joined, joined), { timeout = 60 })
+	local res = host.sh(("chmod -R u+rwX -- %s 2>/dev/null || true; rm -rf -- %s"):format(joined, joined), { timeout = 60 })
+	if sh_failed(res) then
+		error("cleanup_eval_dirs failed: " .. sh_detail(res), 0)
+	end
 end
 
 local function build_eval_env(verify_dir: string, eval_tmp: string, eval_opts: EvalOptions?): { [string]: string }
@@ -1334,9 +1397,16 @@ function climb.evaluate_clean(
 		})
 		return interpret_eval_result(res, math.floor((os.clock() - started) * 1000), timeout_secs, min_score, max_score)
 	end)
-	cleanup_eval_dirs(verify_dir, eval_tmp)
+	local cleaned, clean_err = pcall(cleanup_eval_dirs, verify_dir, eval_tmp)
 	if not ok_all then
-		error(result_or_err, 0)
+		local message = tostring(result_or_err)
+		if not cleaned then
+			message ..= "\ncleanup: " .. tostring(clean_err)
+		end
+		error(message, 0)
+	end
+	if not cleaned then
+		error(clean_err, 0)
 	end
 	return result_or_err
 end
@@ -1381,7 +1451,9 @@ local function load_plan(state_dir: string): Plan
 	local path = state_dir .. "/plan.json"
 	local raw, err = host.read(path)
 	assert(raw, "read " .. path .. " (call climb.init first): " .. tostring(err))
-	local plan: Plan = json.decode(raw)
+	local decoded, decode_err = json.decode(raw)
+	assert(type(decoded) == "table", ("corrupt JSON in %s: %s"):format(path, tostring(decode_err or type(decoded))))
+	local plan: Plan = decoded
 	plan.targets = plan.targets or {}
 	validate_plan(plan)
 	return plan
@@ -1391,7 +1463,9 @@ local function load_state(state_dir: string): RunState
 	local path = state_dir .. "/state.json"
 	local raw, err = host.read(path)
 	assert(raw, "read " .. path .. ": " .. tostring(err))
-	return json.decode(raw)
+	local decoded, decode_err = json.decode(raw)
+	assert(type(decoded) == "table", ("corrupt JSON in %s: %s"):format(path, tostring(decode_err or type(decoded))))
+	return decoded
 end
 
 local function dedup_scores(scores: { number }): { number }
@@ -2131,8 +2205,7 @@ local function dispatch_queued_evals(ctx: RunContext)
 end
 
 local function live_caps(ctx: RunContext): (number?, number?, number?, number?)
-	local ok_disk, disk = pcall(load_plan, ctx.state_dir)
-	local dp = if ok_disk then disk else ctx.plan
+	local dp = load_plan(ctx.state_dir)
 	return dp.max_requests or ctx.max_requests_opt,
 		dp.max_output_tokens or ctx.max_output_opt,
 		dp.max_seconds or ctx.max_seconds_opt,
@@ -2881,6 +2954,10 @@ local function evaluate_leg_candidates(ctx: RunContext, leg: ActiveLeg, cp_dir: 
 	local best_hash: string? = nil
 	local has_cp = host.stat(cp_dir) ~= nil
 	local ok_wh, work_hash = pcall(climb.hash_keep_files, leg.work_dir, ctx.plan.keep)
+	if not ok_wh then
+		host.log(("climb: warning: leg %02d work_dir keep files unreadable (%s); skipping final work_dir eval"):format(
+			leg.leg_number, tostring(work_hash)))
+	end
 	local need_work_eval = ok_wh and work_hash ~= leg.seed_hash
 	if has_cp or need_work_eval then
 		wait_eval_slot(ctx)

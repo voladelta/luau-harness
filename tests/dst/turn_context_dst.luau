@@ -260,6 +260,17 @@ return "too few turns"
 		engine.assert_conversation_valid(recovered, seed, "after_abandon_resume")
 		assert(recovered:state() == "ready", ("seed=%d: recovered conversation not ready"):format(seed))
 
+		local bad_skill_ok, bad_skill_err = pcall(loop.skill, "no-such-skill")
+		assert(not bad_skill_ok and tostring(bad_skill_err):find("No skill is named", 1, true) ~= nil,
+			("seed=%d: missing skill did not fail loudly"):format(seed))
+
+		local corrupt_log = "/sim/project/.hx/log/dst-corrupt.json"
+		assert(sim.vfs.write(corrupt_log, '{"corrupt":', true))
+		local bad_resume_ok, bad_resume_err = pcall(loop.resumed, loop.Conversation.new(), ".hx/log/dst-corrupt.json")
+		assert(not bad_resume_ok and tostring(bad_resume_err):find("is not a conversation hx saved:", 1, true) ~= nil,
+			("seed=%d: corrupt resume log did not include decode error"):format(seed))
+		sim.vfs.remove(corrupt_log)
+
 		return {
 			requests = req_count,
 			faults = faults_injected,

@@ -209,6 +209,9 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 		error(("http.request %s: the response body: %s"):format(display, without_path(data_err, body_file)), 0)
 	end
 	local status, response = last_block(head)
+	if status == 0 then
+		error(("http.request %s: missing HTTP status line in response headers"):format(display), 0)
+	end
 	return { status = status, headers = response, body = data }
 end
 

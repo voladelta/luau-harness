@@ -29,6 +29,8 @@ export type ShReply = {
 	code: number?,
 	signal: number?,
 	timed_out: boolean?,
+	omitted: number?,
+	err_omitted: number?,
 	on_done: (() -> ())?,
 }
 
@@ -1026,11 +1028,11 @@ function M.new(config: SimConfig)
 			out = sh_reply.out or "",
 			err = sh_reply.err or "",
 			code = code,
-			signal = sh_reply.signal or 0,
+			signal = sh_reply.signal,
 			timed_out = timed_out,
 			seconds = (tick - started_tick) * tick_secs,
-			omitted = 0,
-			err_omitted = 0,
+			omitted = sh_reply.omitted,
+			err_omitted = sh_reply.err_omitted,
 		}
 	end
 
