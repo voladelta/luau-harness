@@ -84,6 +84,7 @@ type Process = {
 	co: thread,
 	cwd: string,
 	tmpdir: string,
+	write_roots: { string }?,
 	is_child: boolean,
 	deadline_tick: number?,
 	tries: number,
@@ -922,8 +923,20 @@ function M.new(config: SimConfig)
 	sim_host.write = function(path: string, data: string, opts: { [string]: any }?): (boolean?, string?)
 		reject_unknown_options("host.write", opts, { "create_only", "expected_revision" })
 		check_proc_interrupts(current_proc)
+		local norm = resolve_path(path)
+		if current_proc.write_roots ~= nil then
+			local allowed = false
+			for _, root in current_proc.write_roots do
+				if is_beneath(norm, root) then
+					allowed = true
+					break
+				end
+			end
+			if not allowed then
+				return nil, norm .. ": Permission denied"
+			end
+		end
 		if opts ~= nil then
-			local norm = resolve_path(path)
 			local existing = nodes[norm]
 			if opts.create_only == true and existing then
 				return nil, norm .. ": File exists"
@@ -1117,20 +1130,68 @@ function M.new(config: SimConfig)
 		assert(type(fn) == "function", "host.spawn: expected function")
 		local child_cwd = parent.cwd
 		local child_tmp = parent.tmpdir
+		local child_write_roots: { string }? = parent.write_roots
 		if opts then
-			reject_unknown_options("host.spawn", opts, { "cwd", "inherit_grants" })
+			reject_unknown_options("host.spawn", opts, { "cwd", "inherit_grants", "read_only", "write" })
+			if opts.inherit_grants ~= nil then
+				assert(type(opts.inherit_grants) == "boolean", "host.spawn: inherit_grants must be a boolean")
+			end
 			if opts.inherit_grants == false and not sandboxed then
 				error("host.spawn: dropping grants requires the sandbox", 0)
 			end
-			assert(type(opts.cwd) == "string", "host.spawn: the options are { cwd = DIR }")
-			local norm_cwd = resolve_path(opts.cwd)
-			local st = nodes[norm_cwd]
-			assert(st and st.kind == "dir", "host.spawn: cwd is not a directory")
-			assert(not is_beneath(norm_cwd, project) and not is_beneath(project, norm_cwd),
-				"host.spawn: cwd must be outside the project")
-			child_cwd = norm_cwd
-			child_tmp = tmpdir .. "/spawn-" .. tostring(next_proc_id + 1)
-			ensure_dir(child_tmp)
+			local has_cwd = opts.cwd ~= nil
+			local read_only = false
+			if opts.read_only ~= nil then
+				assert(type(opts.read_only) == "boolean", "host.spawn: read_only must be a boolean")
+				read_only = opts.read_only
+			end
+			local has_write = opts.write ~= nil
+			local modes = (if has_cwd then 1 else 0) + (if read_only then 1 else 0) + (if has_write then 1 else 0)
+			assert(modes <= 1, "host.spawn: cwd, read_only and write are mutually exclusive")
+			if has_cwd then
+				assert(type(opts.cwd) == "string", "host.spawn: cwd must be a directory path")
+				local norm_cwd = resolve_path(opts.cwd)
+				local st = nodes[norm_cwd]
+				assert(st and st.kind == "dir", "host.spawn: cwd is not a directory")
+				assert(not is_beneath(norm_cwd, project) and not is_beneath(project, norm_cwd),
+					"host.spawn: cwd must be outside the project")
+				child_cwd = norm_cwd
+				child_tmp = tmpdir .. "/spawn-" .. tostring(next_proc_id + 1)
+				ensure_dir(child_tmp)
+			elseif read_only then
+				assert(sandboxed, "host.spawn: read_only requires the sandbox")
+				child_tmp = tmpdir .. "/spawn-" .. tostring(next_proc_id + 1)
+				ensure_dir(child_tmp)
+				child_write_roots = { child_tmp }
+			elseif has_write then
+				assert(sandboxed, "host.spawn: write requires the sandbox")
+				assert(type(opts.write) == "table", "host.spawn: write must be a list of paths")
+				local n = #opts.write
+				assert(n >= 1, "host.spawn: write must be a nonempty list of paths")
+				local count = 0
+				for _ in pairs(opts.write) do
+					count += 1
+				end
+				assert(count == n, "host.spawn: write must be a dense list of paths")
+				child_tmp = tmpdir .. "/spawn-" .. tostring(next_proc_id + 1)
+				ensure_dir(child_tmp)
+				local roots: { string } = { child_tmp }
+				for i = 1, n do
+					local raw = opts.write[i]
+					assert(type(raw) == "string" and raw ~= "", "host.spawn: write entry must be a nonempty path string")
+					local resolved: string = resolve_path(raw)
+					assert(nodes[resolved] ~= nil, "host.spawn: write path missing: " .. raw)
+					assert(is_beneath(resolved, project), "host.spawn: write path must stay inside the project")
+					local rel: string = if resolved == project then "" else resolved:sub(#project + 2)
+					for _, part in string.split(rel, "/") do
+						assert(part ~= ".git", "host.spawn: write cannot grant access to .git")
+					end
+					table.insert(roots, resolved)
+				end
+				child_write_roots = roots
+			elseif opts.inherit_grants == false then
+				error("host.spawn: inherit_grants = false requires cwd, read_only or write", 0)
+			end
 		end
 		next_proc_id += 1
 		total_spawns += 1
@@ -1157,6 +1218,7 @@ function M.new(config: SimConfig)
 			co = co,
 			cwd = child_cwd,
 			tmpdir = child_tmp,
+			write_roots = child_write_roots,
 			is_child = true,
 			deadline_tick = nil,
 			tries = 1,
@@ -1297,6 +1359,7 @@ function M.new(config: SimConfig)
 			co = co,
 			cwd = project,
 			tmpdir = tmpdir,
+			write_roots = nil,
 			is_child = false,
 			deadline_tick = nil,
 			tries = 0,

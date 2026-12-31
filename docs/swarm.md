@@ -1,0 +1,96 @@
+# Swarm workflows
+
+`lua/ext/_swarm.luau` runs predefined single-agent or multi-agent workflows driven by a
+deterministic Luau `PostOffice` loop instead of a lead LLM. Roles stay dormant at zero token cost
+until messaged, write boundaries are enforced by Landlock via `host.spawn`, and every run is
+persisted under `.hx/swarm/<run-id>/` so finished runs can be resumed with follow-up messages or
+extra budget.
+
+## Single-role workflow
+
+Use `swarm.single(opts)` to construct a 1-role `SwarmSpec` (omitting `send_message` from tools and
+prompts while keeping Landlock write restrictions, `shell_network`, allowances, logging and resume):
+
+```lua
+--!strict
+local swarm = assert(host.load(host.extensions._swarm, "=hx/ext/_swarm"))()
+
+local spec = swarm.single({
+	name = "pr-review",
+	write = "none",
+	shell_network = false,
+	effort = "high",
+	allowance = { requests = 25, output_tokens = 60000, seconds = 600 },
+	prompt = "Review uncommitted changes for concrete regressions and missing tests.",
+})
+
+return {
+	main = function()
+		return swarm.main(spec)
+	end,
+}
+```
+
+## Multi-role workflow
+
+Define roles, named `policies`, `start` roles and optional `pool` caps:
+
+```lua
+--!strict
+local swarm = assert(host.load(host.extensions._swarm, "=hx/ext/_swarm"))()
+
+local spec = {
+	name = "build-review",
+	start = { "builder" },
+	pool = { requests = 80, output_tokens = 200000, seconds = 1800 },
+	policies = {
+		builder = { send = { "reviewer" }, write = "project", shell_network = false },
+		reviewer = { send = {}, write = "none", shell_network = false },
+	},
+	roles = {
+		{
+			id = "builder",
+			policy = "builder",
+			effort = "high",
+			allowance = { requests = 50, output_tokens = 120000, turns = 10 },
+			prompt = "Implement the change with tests. Ask reviewer with expect_reply = true, fix findings, and do not commit.",
+		},
+		{
+			id = "reviewer",
+			policy = "reviewer",
+			effort = "high",
+			allowance = { requests = 30, output_tokens = 80000, turns = 10 },
+			prompt = "Review the working tree diff and run tests. Reply with in_reply_to = N naming defects or approval.",
+		},
+	},
+}
+
+return {
+	main = function()
+		return swarm.main(spec)
+	end,
+}
+```
+
+## Running and resuming
+
+```sh
+hx --run .hx/workflows/build_review.luau -- --validate
+hx --run .hx/workflows/build_review.luau -- "Add parse_ranges with tests"
+hx --run .hx/workflows/build_review.luau -- --status last
+hx --run .hx/workflows/build_review.luau -- --resume last --to builder --add-requests 20 "Also reject empty ranges"
+```
+
+A project skill's `init.luau` can also bind `M.workflow_main = function() return swarm.main(spec) end`
+to invoke the workflow directly with `hx --workflow NAME TASK`.
+
+## Policies and messaging
+
+- `write = "none"` runs the role behind `host.spawn({ read_only = true })` and removes `write` and `edit`.
+- `write = { "docs", "tests" }` runs the role behind `host.spawn({ write = { ... } })` (rejecting `.git` and symlinks).
+- `write = "project"` edits the working tree directly; `write = "copy"` works in a fresh copy and saves patches under `patches/`.
+- `shell_network = false` applies seccomp network blocking to shell commands while keeping model API calls working.
+- `send_message(to, text, { expect_reply?, in_reply_to?, wake? })` queues envelopes delivered when the turn ends.
+- Receiving message `#N` grants a one-shot reply right (`may_reply`) even when `send = {}`; request replies persist across turns until answered so multi-hop chains (`A -> B -> C -> B -> A`) settle cleanly.
+- Open `expect_reply = true` requests automatically receive a host receipt if the recipient ends its turn without replying (and is not itself waiting on a peer), exhausts its budget or fails.
+- Runs terminate with `quiescent`, `deadlocked`, `pool_budget_reached`, `timed_out`, `interrupted` or `failed`.

@@ -939,17 +939,93 @@ int Host::l_file_permission(lua_State* L) {
 
 namespace {
 
+enum class SpawnWall : std::uint8_t { Inherit, ConfinedCwd, ReadOnly, ScopedWrite };
+
 struct SpawnOptions {
+    SpawnWall wall = SpawnWall::Inherit;
     std::string cwd;
+    std::vector<std::string> write_paths;
     bool inherit_grants = true;
 };
+
+bool has_git_component(const std::filesystem::path& relative) {
+    for (const auto& part : relative) {
+        if (part == ".git") {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> parse_spawn_write_paths(lua_State* L, int idx,
+                                                 const std::filesystem::path& project) {
+    HX_ASSERT(L != nullptr);
+    HX_ASSERT(lua_istable(L, idx));
+    const int abs_idx = lua_absindex(L, idx);
+    const int n = lua_objlen(L, abs_idx);
+    if (n < 1) {
+        luaL_error(L, "host.spawn: write must be a nonempty list of paths");
+    }
+    int entries = 0;
+    lua_pushnil(L);
+    while (lua_next(L, abs_idx) != 0) {
+        ++entries;
+        lua_pop(L, 1);
+    }
+    if (entries != n) {
+        luaL_error(L, "host.spawn: write must be a dense list of paths");
+    }
+    std::vector<std::string> paths;
+    paths.reserve(static_cast<std::size_t>(n));
+    for (int i = 1; i <= n; ++i) {
+        lua_rawgeti(L, abs_idx, i);
+        if (lua_type(L, -1) != LUA_TSTRING) {
+            luaL_error(L, "host.spawn: write[%d] must be a nonempty path string", i);
+        }
+        const char* raw = check_cstring(L, -1);
+        if (raw[0] == '\0') {
+            luaL_error(L, "host.spawn: write[%d] must be a nonempty path string", i);
+        }
+        const std::filesystem::path req(raw);
+        const std::filesystem::path candidate = req.is_absolute() ? req : project / req;
+        std::error_code ec;
+        const std::filesystem::path resolved = std::filesystem::canonical(candidate, ec);
+        if (ec) {
+            luaL_error(L, "host.spawn: write[%d] %s: %s", i, raw, ec.message().c_str());
+        }
+        if (!beneath(resolved, project)) {
+            luaL_error(L, "host.spawn: write[%d] %s must stay inside the project", i, raw);
+        }
+        if (has_git_component(resolved.lexically_relative(project))) {
+            luaL_error(L, "host.spawn: write[%d] %s cannot grant access to .git", i, raw);
+        }
+        paths.push_back(resolved.string());
+        lua_pop(L, 1);
+    }
+    return paths;
+}
+
+std::string parse_spawn_cwd(lua_State* L, int idx, const std::filesystem::path& project) {
+    HX_ASSERT(L != nullptr);
+    const char* requested = check_cstring(L, idx);
+    std::error_code ec;
+    const auto dir = std::filesystem::canonical(requested, ec);
+    if (ec || !std::filesystem::is_directory(dir, ec)) {
+        luaL_error(L, "host.spawn: cwd %s is not a directory", requested);
+    }
+    if (beneath(dir, project) || beneath(project, dir)) {
+        luaL_error(
+            L, "host.spawn: cwd must be outside the project, which a child given one cannot write");
+    }
+    return dir.string();
+}
 
 SpawnOptions parse_spawn_options(lua_State* L, const HostConfig& config, bool sandboxed) {
     SpawnOptions opts;
     if (!lua_istable(L, 1)) {
         return opts;
     }
-    check_options(L, 1, "host.spawn", {"cwd", "inherit_grants"});
+    check_options(L, 1, "host.spawn", {"cwd", "inherit_grants", "read_only", "write"});
     lua_getfield(L, 1, "inherit_grants");
     if (!lua_isnil(L, -1)) {
         luaL_checktype(L, -1, LUA_TBOOLEAN);
@@ -959,37 +1035,84 @@ SpawnOptions parse_spawn_options(lua_State* L, const HostConfig& config, bool sa
         }
     }
     lua_pop(L, 1);
-    lua_getfield(L, 1, "cwd");
-    if (lua_type(L, -1) != LUA_TSTRING) {
-        luaL_error(L, "host.spawn: the options are { cwd = DIR }");
+
+    lua_getfield(L, 1, "read_only");
+    bool read_only = false;
+    if (!lua_isnil(L, -1)) {
+        luaL_checktype(L, -1, LUA_TBOOLEAN);
+        read_only = lua_toboolean(L, -1) != 0;
     }
-    std::error_code ec;
-    const char* requested = check_cstring(L, -1);
-    const auto dir = std::filesystem::canonical(requested, ec);
-    if (ec || !std::filesystem::is_directory(dir, ec)) {
-        luaL_error(L, "host.spawn: cwd %s is not a directory", requested);
-    }
-    if (beneath(dir, config.project) || beneath(config.project, dir)) {
-        luaL_error(
-            L, "host.spawn: cwd must be outside the project, which a child given one cannot write");
-    }
-    opts.cwd = dir.string();
     lua_pop(L, 1);
+
+    lua_getfield(L, 1, "cwd");
+    const bool has_cwd = !lua_isnil(L, -1);
+    if (has_cwd) {
+        if (lua_type(L, -1) != LUA_TSTRING) {
+            luaL_error(L, "host.spawn: cwd must be a directory path");
+        }
+        opts.cwd = parse_spawn_cwd(L, -1, config.project);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "write");
+    const bool has_write = !lua_isnil(L, -1);
+    if (has_write) {
+        if (!lua_istable(L, -1)) {
+            luaL_error(L, "host.spawn: write must be a list of paths");
+        }
+        opts.write_paths = parse_spawn_write_paths(L, -1, config.project);
+    }
+    lua_pop(L, 1);
+
+    const int modes = static_cast<int>(has_cwd) + static_cast<int>(read_only) +
+                      static_cast<int>(has_write);
+    if (modes > 1) {
+        luaL_error(L, "host.spawn: cwd, read_only and write are mutually exclusive");
+    }
+    if (has_cwd) {
+        opts.wall = SpawnWall::ConfinedCwd;
+    } else if (read_only) {
+        if (!sandboxed) {
+            luaL_error(L, "host.spawn: read_only requires the sandbox");
+        }
+        opts.wall = SpawnWall::ReadOnly;
+    } else if (has_write) {
+        if (!sandboxed) {
+            luaL_error(L, "host.spawn: write requires the sandbox");
+        }
+        opts.wall = SpawnWall::ScopedWrite;
+    } else if (!opts.inherit_grants) {
+        luaL_error(L, "host.spawn: inherit_grants = false requires cwd, read_only or write");
+    }
     lua_remove(L, 1);
     return opts;
 }
 
 std::optional<Wall> prepare_spawn_wall(lua_State* L, const HostConfig& config, bool sandboxed,
                                        const SpawnOptions& opts, const std::string& tmp) {
-    if (!sandboxed || opts.cwd.empty()) {
+    if (!sandboxed || opts.wall == SpawnWall::Inherit) {
         return std::nullopt;
     }
+    HX_ASSERT(!tmp.empty());
     std::vector<Rule> rules = config.confined_rules.system;
     if (opts.inherit_grants) {
         rules.append_range(config.confined_rules.grants);
     }
-    rules.push_back({.path = opts.cwd, .access = Access::Write, .required = true});
     rules.push_back({.path = tmp, .access = Access::Write, .required = true});
+    if (opts.wall == SpawnWall::ConfinedCwd) {
+        HX_ASSERT(!opts.cwd.empty());
+        rules.push_back({.path = opts.cwd, .access = Access::Write, .required = true});
+    } else if (opts.wall == SpawnWall::ReadOnly) {
+        rules.push_back(
+            {.path = config.project.string(), .access = Access::Read, .required = true});
+    } else {
+        HX_ASSERT(opts.wall == SpawnWall::ScopedWrite);
+        rules.push_back(
+            {.path = config.project.string(), .access = Access::Read, .required = true});
+        for (const std::string& path : opts.write_paths) {
+            rules.push_back({.path = path, .access = Access::Write, .required = true});
+        }
+    }
     try {
         return Wall::prepare(rules);
     } catch (const SandboxError& error) {
@@ -1016,7 +1139,7 @@ int Host::l_spawn(lua_State* L) {
     raise_if_signaled(L);
     std::string tmp;
     std::optional<TempDirGuard> tmp_guard;
-    if (!opts.cwd.empty()) {
+    if (opts.wall != SpawnWall::Inherit) {
         tmp = (std::filesystem::path(env_or("TMPDIR", "/tmp")) / "spawn-XXXXXX").string();
         if (mkdtemp(tmp.data()) == nullptr) {
             luaL_error(L, "host.spawn: cannot make the child's TMPDIR: %s", error_text().c_str());
@@ -1065,15 +1188,20 @@ int Host::l_spawn(lua_State* L) {
         deadline_ = 0;
         ++tries_;
         if (!cwd.empty()) {
-            if (chdir(cwd.c_str()) != 0 || (wall && !wall->enter())) {
+            if (chdir(cwd.c_str()) != 0) {
                 throw std::runtime_error("host.spawn: cannot move the child into its cwd");
             }
-            setenv("TMPDIR", tmp.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
             lua_getfield(L, LUA_GLOBALSINDEX, "host");
             lua_setreadonly(L, -1, 0);
             set_text(L, "cwd", cwd);
             lua_setreadonly(L, -1, 1);
             lua_pop(L, 1);
+        }
+        if (wall && !wall->enter()) {
+            throw std::runtime_error("host.spawn: cannot enter child sandbox");
+        }
+        if (!tmp.empty()) {
+            setenv("TMPDIR", tmp.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
         }
         renew_limit_timer();
         prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);

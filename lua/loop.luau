@@ -77,6 +77,7 @@ M.budget_wrap_up = 0.85
 M.before_turn = nil :: ((string) -> string?)?
 M.before_finish = nil :: ((Reply, string) -> string?)?
 M.agent_before_finish = nil :: ((Reply, string) -> string?)?
+M.workflow_main = nil :: (() -> number)?
 M.finish_feedback = "Your last reply was not shown to the user: a check this project runs on a final reply "
 	.. "sent it back, saying:\n\n%s\n\nDeal with that, then write your final reply again in full, since the user "
 	.. "has seen none of the last one."
@@ -4263,6 +4264,10 @@ function M.main(): number
 	end
 	if not host.model_explicit and M.model == host.model and M.default_model then
 		M.model = M.default_model
+	end
+	if M.workflow_main ~= nil then
+		assert(type(M.workflow_main) == "function", "M.workflow_main must be a function")
+		return M.workflow_main()
 	end
 	local talk = Conversation.new()
 	local saved_system = if host.resume then M.resumed(talk, host.resume) else nil

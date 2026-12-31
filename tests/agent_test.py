@@ -4213,6 +4213,131 @@ print(pcall(host.sh, "true", { inert = "box" }))
         with open(cfg_path) as f:
             self.assertEqual(json.load(f), {"effort": "medium", "no-sandbox": True})
 
+    def test_spawn_read_only_and_scoped_write_landlock(self):
+        os.makedirs(os.path.join(self.project, "docs"))
+        os.makedirs(os.path.join(self.project, "src"))
+        os.makedirs(os.path.join(self.project, ".git"))
+        with open(os.path.join(self.project, "src", "keep.txt"), "w") as f:
+            f.write("original\n")
+        script = (
+            "local id1 = host.spawn({ read_only = true }, function()\n"
+            "  local r = host.read('src/keep.txt')\n"
+            "  local w_ok, w_err = host.write('src/keep.txt', 'changed')\n"
+            "  local sh_res = host.sh('echo hack > src/keep.txt')\n"
+            "  local t_ok = host.write(host.env('TMPDIR') .. '/scratch.txt', 'ok')\n"
+            "  return json.encode({ r = r, w_ok = w_ok ~= nil, w_err = tostring(w_err), sh_code = sh_res.code, t_ok = t_ok == true })\n"
+            "end)\n"
+            "local _, ok1, out1 = host.wait(30, { [id1] = true })\n"
+            "assert(ok1, tostring(out1))\n"
+            "print('RO:' .. out1)\n"
+            "local id2 = host.spawn({ write = { 'docs' } }, function()\n"
+            "  local d_ok = host.write('docs/new.txt', 'allowed')\n"
+            "  local s_ok, s_err = host.write('src/new.txt', 'blocked')\n"
+            "  local sh_res = host.sh('echo blocked > src/sh.txt')\n"
+            "  return json.encode({ d_ok = d_ok == true, s_ok = s_ok ~= nil, s_err = tostring(s_err), sh_code = sh_res.code })\n"
+            "end)\n"
+            "local _, ok2, out2 = host.wait(30, { [id2] = true })\n"
+            "assert(ok2, tostring(out2))\n"
+            "print('SCOPED:' .. out2)\n"
+            "print('GIT:' .. tostring(pcall(host.spawn, { write = { '.git' } }, function() return '' end)))\n"
+            "print('MUTEX:' .. tostring(pcall(host.spawn, { read_only = true, write = { 'docs' } }, function() return '' end)))\n"
+        )
+        done = self.run_hx("--run", "-", stdin=script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        ro = json.loads(lines[0].removeprefix("RO:"))
+        self.assertEqual(ro["r"], "original\n")
+        self.assertFalse(ro["w_ok"])
+        self.assertIn("Permission denied", ro["w_err"])
+        self.assertNotEqual(ro["sh_code"], 0)
+        self.assertTrue(ro["t_ok"])
+        sc = json.loads(lines[1].removeprefix("SCOPED:"))
+        self.assertTrue(sc["d_ok"])
+        self.assertFalse(sc["s_ok"])
+        self.assertIn("Permission denied", sc["s_err"])
+        self.assertNotEqual(sc["sh_code"], 0)
+        self.assertEqual(lines[2], "GIT:false")
+        self.assertEqual(lines[3], "MUTEX:false")
+        with open(os.path.join(self.project, "src", "keep.txt")) as f:
+            self.assertEqual(f.read(), "original\n")
+        with open(os.path.join(self.project, "docs", "new.txt")) as f:
+            self.assertEqual(f.read(), "allowed")
+
+    def test_swarm_workflow_and_single_resume(self):
+        wf_path = os.path.join(self.project, "wf.luau")
+        with open(wf_path, "w") as f:
+            f.write(
+                "local swarm = assert(host.load(host.extensions._swarm, '=hx/ext/_swarm'))()\n"
+                "local spec = {\n"
+                "  name = 'br',\n"
+                "  start = { 'builder' },\n"
+                "  policies = {\n"
+                "    builder = { send = { 'reviewer' }, write = 'project', shell_network = false },\n"
+                "    reviewer = { send = {}, write = 'none', shell_network = false },\n"
+                "  },\n"
+                "  roles = {\n"
+                "    { id = 'builder', policy = 'builder', prompt = 'Build.' },\n"
+                "    { id = 'reviewer', policy = 'reviewer', prompt = 'Review.' },\n"
+                "  },\n"
+                "}\n"
+                "return { main = function() return swarm.main(spec) end }\n"
+            )
+        val = self.run_hx("--run", "wf.luau", "--validate")
+        self.assertEqual(val.returncode, 0, val.stderr)
+        self.assertIn("OK: br (2 role(s), start: builder)", val.stdout)
+
+        def decide(req):
+            sys_txt = req.get("system_instruction", "")
+            steps = req.get("input", [])
+            fn_results = [s for s in steps if s.get("type") == "function_result"]
+            last_user = ""
+            for s in reversed(steps):
+                if s.get("type") == "user_input":
+                    last_user = "".join(p.get("text", "") for p in s.get("content", []))
+                    break
+            if "# Role: builder" in sys_txt:
+                if "follow up" in last_user:
+                    return say("RESUMED_BUILDER")
+                if "APPROVED" in last_user:
+                    return say("FINAL_SHIPPED")
+                if len(fn_results) == 0:
+                    return call("lua", {"code": "write('out.txt', 'hello') return send_message('reviewer', 'check out.txt', { expect_reply = true })"})
+                return say("waiting for review")
+            if "# Role: reviewer" in sys_txt:
+                if len(fn_results) == 0:
+                    return call("lua", {"code": "local ok_w = host.write('out.txt', 'bad') assert(not ok_w) local v = assert(host.read('out.txt')) assert(v == 'hello') return send_message('builder', 'APPROVED', { in_reply_to = 1 })"})
+                return say("reviewed")
+            return say("SINGLE_WORKFLOW_OK")
+
+        self.model.answer = decide
+        done = self.run_hx("--run", "wf.luau", "build it")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("FINAL_SHIPPED", done.stdout)
+        with open(os.path.join(self.project, "out.txt")) as f:
+            self.assertEqual(f.read(), "hello")
+
+        resumed = self.run_hx("--run", "wf.luau", "--", "--resume", "last", "--to", "builder", "follow up")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertIn("RESUMED_BUILDER", resumed.stdout)
+        self.assertEqual(len(os.listdir(os.path.join(self.project, ".hx", "swarm"))) - 1, 1)
+
+        skill_dir = os.path.join(self.project, ".hx", "skills", "quick-audit")
+        os.makedirs(skill_dir)
+        with open(os.path.join(skill_dir, "SKILL.md"), "w") as f:
+            f.write("---\nname: quick-audit\ndescription: Single role audit.\n---\nAudit.\n")
+        with open(os.path.join(skill_dir, "init.luau"), "w") as f:
+            f.write(
+                "return function(M)\n"
+                "  local swarm = assert(host.load(host.extensions._swarm, '=hx/ext/_swarm'))().bind(M)\n"
+                "  local spec = swarm.single({ name = 'audit', write = 'none', prompt = 'Audit.' })\n"
+                "  M.workflow_main = function() return swarm.main(spec) end\n"
+                "end\n"
+            )
+        wf_run = self.run_hx("--workflow", "quick-audit", "check everything")
+        self.assertEqual(wf_run.returncode, 0, wf_run.stderr)
+        self.assertIn("SINGLE_WORKFLOW_OK", wf_run.stdout)
+
+
 
 def default_jobs():
     cpus = os.cpu_count() or 1

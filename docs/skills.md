@@ -65,6 +65,8 @@ end
 A model selected on the command line or in config takes precedence over `M.default_model`. The
 initializer has the same access as the project loop. Its checks run inside the project's wall.
 A permission restart loads the workflow again. Keep durable evidence in files when needed.
+To replace the lead turn loop entirely (for example, to drive a predefined host-routed workflow
+with `_swarm`), set `M.workflow_main = function() ... return 0 end` inside `init.luau`.
 
 ## The hx skill
 
