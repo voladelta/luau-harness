@@ -622,7 +622,6 @@ double indent_option(lua_State* L, int idx) {
     if (lua_isnoneornil(L, idx)) {
         return 0;
     }
-    luaL_checktype(L, idx, LUA_TTABLE);
     check_options(L, idx, "json.encode", {"indent"});
     lua_getfield(L, idx, "indent");
     const double value = lua_isnil(L, -1) ? 0 : luaL_checknumber(L, -1);

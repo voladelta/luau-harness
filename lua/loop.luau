@@ -146,6 +146,8 @@ type LiveState = {
 	effort: string?,
 	skill_dirs: { string }?,
 	liveness: LiveTracker?,
+	warned: { [string]: boolean },
+	warned_count: number,
 }
 local function make_live(scratch_table: { [any]: any }?): LiveState
 	return {
@@ -169,6 +171,8 @@ local function make_live(scratch_table: { [any]: any }?): LiveState
 		effort = nil,
 		skill_dirs = nil,
 		liveness = nil,
+		warned = {},
+		warned_count = 0,
 	}
 end
 local live_threads: { [thread]: LiveState } = setmetatable({}, { __mode = "k" }) :: any
@@ -288,12 +292,16 @@ end
 
 M.printable = host.printable :: (string) -> string
 
-local warned: { [string]: boolean } = {}
+local WARNED_MAX = 64
 local function warn_once(text: string)
-	if not warned[text] then
-		warned[text] = true
-		host.log("warning: " .. M.printable(text))
+	if live.warned[text] then
+		return
 	end
+	if live.warned_count < WARNED_MAX then
+		live.warned[text] = true
+		live.warned_count += 1
+	end
+	host.log("warning: " .. M.printable(text))
 end
 
 local function headline(text: string): string
@@ -612,30 +620,31 @@ builtin_lookup = make_lookup(false)
 
 local function extension_index(): { string }
 	local lines, own = {}, {}
-	local function add(name: string, source: string, mark: string)
-		if name:sub(1, 1) ~= "_" then
-			table.insert(lines, ("- %s%s: %s"):format(name, mark, source:match("^%-%-%s*([^\n]*)") or "(no description)"))
-		end
+	local function add(name: string, description: string, mark: string)
+		table.insert(lines, ("- %s%s: %s"):format(name, mark, description))
+	end
+	local function header_of(source: string): string
+		return source:match("^%-%-%s*([^\n]*)") or "(no description)"
 	end
 	for _, file in files.optional(host.list(ext_dir)) or {} do
 		local name = file:match("^([%w_%-]+)%.luau$")
-		if name then
+		if name and name:sub(1, 1) ~= "_" then
 			own[name] = true
 			local source, err = host.read(ext_dir .. file)
-			add(name, source or "-- cannot be read: " .. M.printable(tostring(err)), "")
+			add(name, if source then header_of(source) else "cannot be read: " .. M.printable(tostring(err)), "")
 		end
 	end
 	local names = {}
 	local keyed = { exa = host.endpoints.exa, web = host.endpoints.exa }
 	for name in host.extensions do
-		if keyed[name] ~= false then
+		if name:sub(1, 1) ~= "_" and keyed[name] ~= false then
 			table.insert(names, name)
 		end
 	end
 	table.sort(names)
 	for _, name in names do
 		if not own[name] then
-			add(name, host.extensions[name], " (built in)")
+			add(name, header_of(host.extensions[name]), " (built in)")
 		end
 	end
 	return lines
@@ -1001,6 +1010,15 @@ local function or_raise<T>(value: T?, err: string?): T
 	return value
 end
 
+local function command_status(result: any): string
+	if result.timed_out then
+		return "timed out and was killed"
+	elseif result.signal then
+		return "killed by signal " .. result.signal
+	end
+	return "exit " .. result.code
+end
+
 local function git_files(): { string }?
 	local result = host.sh('git ls-files -z --cached --others --exclude-standard >"$TMPDIR/hx-files"',
 		{ timeout = 10, split = true, env = { LC_ALL = "C" } })
@@ -1008,7 +1026,8 @@ local function git_files(): { string }?
 		local no_repository = result.code == 127
 			or (result.code == 128 and result.err:find("not a git repository", 1, true) ~= nil)
 		if not no_repository then
-			local why = if result.timed_out then "timed out" else trim(result.err)
+			local detail = trim(result.err)
+			local why = if detail ~= "" then detail else command_status(result)
 			warn_once("the project layout is only the top directory, since git ls-files failed: " .. why)
 		end
 		return nil
@@ -1138,15 +1157,6 @@ function M.document(path: string, data: string): Part?
 		return { type = "document", data = M.ext("bytes").base64(data), mime_type = kind.type }
 	end
 	return nil
-end
-
-local function command_status(result: any): string
-	if result.timed_out then
-		return "timed out and was killed"
-	elseif result.signal then
-		return "killed by signal " .. result.signal
-	end
-	return "exit " .. result.code
 end
 
 M.functions = {
@@ -3818,7 +3828,6 @@ end
 function M.agent(name: string, options: AgentOptions?): Worker
 	lead_only()
 	assert(is_valid_agent_name(name), "invalid agent name")
-	assert(options == nil or type(options) == "table", "expected agent options")
 	check_options("agent", options, AGENT_OPTIONS)
 	local config: AgentOptions = options or {}
 	validate_agent(name, config)

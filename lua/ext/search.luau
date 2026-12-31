@@ -20,7 +20,7 @@ type Options = {
 
 local check = ext("_check")
 local check_options = ext("_options")
-local GREP_OPTIONS = { dir = "any", glob = "any", fixed = "any", ignore_case = "any", limit = "any" }
+local GREP_OPTIONS = { dir = "string", glob = "string", fixed = "boolean", ignore_case = "boolean", limit = "number" }
 local detected_ripgrep: boolean? = nil
 
 local function prefix_of(dir: string?): string
@@ -401,11 +401,6 @@ function M.grep(pattern: string, options: Options?): { Match }
 	check("search.grep", options, 2, "options", "table", true)
 	check_options("search.grep", options, GREP_OPTIONS)
 	local chosen: Options = options or {}
-	check("search.grep", chosen.dir, 2, "options.dir", "string", true)
-	check("search.grep", chosen.glob, 2, "options.glob", "string", true)
-	check("search.grep", chosen.fixed, 2, "options.fixed", "boolean", true)
-	check("search.grep", chosen.ignore_case, 2, "options.ignore_case", "boolean", true)
-	check("search.grep", chosen.limit, 2, "options.limit", "number", true)
 	ensure_dir("grep", chosen.dir)
 	if pattern == "" then
 		error("search.grep: argument 1 (pattern) is empty", 0)

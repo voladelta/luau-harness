@@ -3339,16 +3339,21 @@ end
         os.makedirs(locked)
         os.chmod(locked, 0o700 if os.geteuid() == 0 else 0)
         with open(os.path.join(self.project, "s.luau"), "w") as f:
-            f.write("print(host.walk('.'))\nprint(#host.walk('.', {depth = 1}))\n")
+            f.write("print(host.walk('.'))\nprint(host.walk('sub/'))\nprint(#host.walk('.', {depth = 1}))\n")
         try:
             done = subprocess.run([*become, HX, "--run", "s.luau"], cwd=self.project, env=self.env(TMPDIR=self.home),
                                   capture_output=True, text=True, timeout=60)
         finally:
             os.chmod(locked, 0o700)
-        self.assertEqual((done.returncode, done.stdout), (0, "nil\t./sub/locked: Permission denied\n2\n"), done.stderr)
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (0, "nil\t./sub/locked: Permission denied\nnil\tsub/locked: Permission denied\n2\n"),
+            done.stderr,
+        )
 
     def test_a_primitive_rejects_an_option_it_does_not_take(self):
         script = ("print(pcall(host.sh, 'true', {timeout_secs = 1}))\n"
+                  "print(pcall(host.sh, 'true', {['timeout\\0x'] = 1}))\n"
                   "print(pcall(host.read, 'a', {max = 1}))\n"
                   "print(pcall(host.write, 'a', 'b', {create = true}))\n"
                   "print(pcall(host.walk, '.', {'*.py'}))\n"
@@ -3362,12 +3367,12 @@ end
         done = self.run_hx("--run", "-", stdin=script)
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
-        self.assertEqual(len(lines), 11, done.stdout)
-        for line, name in zip(lines, ("host.sh", "host.read", "host.write", "host.walk", "host.post", "host.spawn",
-                                      "json.encode")):
+        self.assertEqual(len(lines), 12, done.stdout)
+        for line, name in zip(lines, ("host.sh", "host.sh", "host.read", "host.write", "host.walk", "host.post",
+                                      "host.spawn", "json.encode")):
             self.assertRegex(line, rf"^false\t.*{name}: unknown option")
-        self.assertTrue(lines[7].startswith("nil\t"), lines[7])
-        for line in lines[8:]:
+        self.assertTrue(lines[8].startswith("nil\t"), lines[8])
+        for line in lines[9:]:
             self.assertRegex(line, r"^false\t.*table expected")
 
     def test_a_trust_root_out_of_reach_does_not_stop_hx(self):

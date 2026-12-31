@@ -77,7 +77,9 @@ double option(lua_State* L, int idx, const char* name, double fallback) {
 
 void check_options(lua_State* L, int idx, const char* function,
                    std::initializer_list<std::string_view> names) {
+    HX_ASSERT(L != nullptr);
     HX_ASSERT(idx > 0);
+    HX_ASSERT(function != nullptr);
     HX_ASSERT(names.size() > 0);
     if (lua_isnoneornil(L, idx)) {
         return;
@@ -87,7 +89,14 @@ void check_options(lua_State* L, int idx, const char* function,
     while (lua_next(L, idx) != 0) {
         lua_pop(L, 1);
         const bool text = lua_type(L, -1) == LUA_TSTRING;
-        const std::string_view name = text ? lua_tostring(L, -1) : luaL_typename(L, -1);
+        std::string_view name;
+        if (text) {
+            std::size_t length = 0;
+            const char* raw = lua_tolstring(L, -1, &length);
+            name = std::string_view(raw, length);
+        } else {
+            name = luaL_typename(L, -1);
+        }
         if (text && std::ranges::contains(names, name)) {
             continue;
         }
@@ -96,8 +105,9 @@ void check_options(lua_State* L, int idx, const char* function,
             known += known.empty() ? "" : ", ";
             known += each;
         }
+        const std::string label = text ? std::format("{:?}", name) : std::string(name);
         const std::string message =
-            std::format("{}: unknown option {}; it takes {}", function, name, known);
+            std::format("{}: unknown option {}; it takes {}", function, label, known);
         lua_pushlstring(L, message.data(), message.size());
         lua_error(L);
     }

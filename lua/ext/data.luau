@@ -248,8 +248,12 @@ function M.map(rows: { any }, fn: any): { any }
 	if ftype ~= "function" and ftype ~= "string" and ftype ~= "number" and ftype ~= "table" then
 		error(("data.map: argument 2 (fn) must be a function, string, number or table, not %s"):format(ftype), 0)
 	end
-	for _, key in if ftype == "table" then fn else { fn } do
-		require_key("map", rows, key)
+	if ftype == "table" then
+		for _, key in fn do
+			require_key("map", rows, key)
+		end
+	elseif ftype ~= "function" then
+		require_key("map", rows, fn)
 	end
 	local row_count = #rows
 	local out: { any } = table.create(row_count)

@@ -592,6 +592,11 @@ local function run_crash_resume_scenario(engine: any, sources: any, seed: number
 		local ok_opt, err_opt = pcall(climb2.run, { worker = 1 })
 		assert(not ok_opt and tostring(err_opt):find('climb.run: unknown option "worker"', 1, true) ~= nil,
 			("seed=%d: climb.run took an unknown option: %s"):format(seed, tostring(err_opt)))
+		for _, bad_models in { 42 :: any, "", {}, { a = "m" } } do
+			local ok_m, err_m = pcall(climb2.run, { models = bad_models })
+			assert(not ok_m and tostring(err_m):find("models must be", 1, true) ~= nil,
+				("seed=%d: climb.run took invalid models: %s"):format(seed, tostring(err_m)))
+		end
 
 		local saved_state = assert(sim.vfs.read("/sim/project/.hx/climb/state.json"))
 		assert(sim.vfs.write("/sim/project/.hx/climb/state.json", '{"corrupt_state":', true))

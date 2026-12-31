@@ -249,7 +249,6 @@ int read_file_lua(lua_State* L, double deadline) {
     bool beneath = false;
     std::size_t limit = kMaxFile;
     if (!lua_isnoneornil(L, 2)) {
-        luaL_checktype(L, 2, LUA_TTABLE);
         check_options(L, 2, "host.read", {"beneath", "max_bytes"});
         lua_getfield(L, 2, "beneath");
         luaL_checktype(L, -1, LUA_TBOOLEAN);
@@ -357,7 +356,6 @@ WriteCondition parse_write_condition(lua_State* L, int index) {
     if (lua_isnoneornil(L, index)) {
         return condition;
     }
-    luaL_checktype(L, index, LUA_TTABLE);
     check_options(L, index, "host.write", {"create_only", "expected_revision"});
     lua_getfield(L, index, "create_only");
     if (!lua_isnil(L, -1)) {
@@ -581,6 +579,8 @@ bool walk_entry_is_dir(const WalkFrame& frame, const dirent* entry) {
 int walk_descend(lua_State* L, const char* root, const char* name, std::vector<WalkFrame>& stack,
                  std::vector<std::string>& ancestors, std::string& rel) {
     HX_ASSERT(!stack.empty());
+    const std::string_view root_view(root);
+    const char* sep = (!root_view.empty() && root_view.back() == '/') ? "" : "/";
     const int sub_fd =
         openat(stack.back().fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (sub_fd < 0) {
@@ -588,13 +588,13 @@ int walk_descend(lua_State* L, const char* root, const char* name, std::vector<W
         if (error == ENOENT || error == ENOTDIR || error == ELOOP) {
             return 0;
         }
-        return fail(L, std::format("{}/{}{}: {}", root, rel, name, error_text(error)));
+        return fail(L, std::format("{}{}{}{}: {}", root_view, sep, rel, name, error_text(error)));
     }
     UniqueDir sub_dir(fdopendir(sub_fd));
     if (!sub_dir) {
         const int error = errno;
         ::close(sub_fd);
-        return fail(L, std::format("{}: {}", root, error_text(error)));
+        return fail(L, std::format("{}{}{}{}: {}", root_view, sep, rel, name, error_text(error)));
     }
     const std::size_t prev_len = rel.size();
     rel.append(name);

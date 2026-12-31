@@ -4,7 +4,7 @@
 local M = {}
 
 local check_options = ext("_options")
-local OPTIONS = { method = "any", headers = "any", body = "any", json = "any", timeout = "any" }
+local OPTIONS = { method = "string", headers = "table", body = "string", json = "any", timeout = "number" }
 
 local largest_body = 64 * 1024 * 1024
 local too_large = "larger than 64 MiB"
@@ -75,13 +75,8 @@ local function safe_url(url: string): string
 end
 
 local function parse_request_options(options: Options?): (number, string?, string?, { [string]: string })
-	check(options, "options", "table")
 	check_options("http.request", options, OPTIONS)
 	local opts: Options = options or {}
-	check(opts.method, "method", "string")
-	check(opts.headers, "headers", "table")
-	check(opts.body, "body", "string")
-	check(opts.timeout, "timeout", "number")
 	if opts.body ~= nil and opts.json ~= nil then
 		error("http.request: give body or json, not both", 0)
 	end

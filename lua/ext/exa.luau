@@ -43,11 +43,13 @@ local function research_text(r: Research): string
 end
 local ResearchText = { __tostring = research_text }
 
+local DEEP_OPTIONS = { queries = "table", schema = "any", count = "any" }
+
 local function parse_deep_options(query: string, objective: string, options: DeepOptions?): (number, { string }?, { [string]: any }?)
 	http.check("exa.deep", query, 1, "query", "string")
 	http.check("exa.deep", objective, 2, "objective", "string")
 	http.check("exa.deep", options, 3, "options", "table", true)
-	http.options("exa.deep", options, { queries = "any", schema = "any", count = "any" })
+	http.options("exa.deep", options, DEEP_OPTIONS)
 	local given: DeepOptions = options or {}
 	if query:match("^%s*$") then
 		error("exa.deep: the query is empty", 0)
@@ -61,7 +63,6 @@ local function parse_deep_options(query: string, objective: string, options: Dee
 	end
 	local queries = given.queries
 	if queries ~= nil then
-		http.check("exa.deep", queries, 3, "options.queries", "table")
 		if #queries > 10 then
 			error("exa.deep: queries holds at most 10 searches", 0)
 		end

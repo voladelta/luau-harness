@@ -43,17 +43,13 @@ local function coerce(value: string): string | number
 end
 
 type Options = { headers: boolean?, delimiter: string?, numbers: boolean? }
+local PARSE_OPTIONS = { headers = "boolean", delimiter = "any", numbers = "boolean" }
+local ENCODE_OPTIONS = { headers = "any", delimiter = "any" }
 
 local function parse_options(fn: string, opts: Options?): (string, boolean, boolean)
 	check("csv." .. fn, opts, 2, "opts", "table", true)
-	check_options("csv." .. fn, opts, { headers = "any", delimiter = "any", numbers = "any" })
+	check_options("csv." .. fn, opts, PARSE_OPTIONS)
 	local options: Options = opts or {}
-	if options.headers ~= nil and val_type(options.headers) ~= "boolean" then
-		error(("csv.%s: headers must be a boolean, not %s"):format(fn, val_type(options.headers)), 0)
-	end
-	if options.numbers ~= nil and val_type(options.numbers) ~= "boolean" then
-		error(("csv.%s: numbers must be a boolean, not %s"):format(fn, val_type(options.numbers)), 0)
-	end
 	return check_delimiter(fn, options.delimiter), options.headers ~= false, options.numbers == true
 end
 
@@ -377,12 +373,14 @@ end
 function M.encode(rows: { any }, opts: EncodeOptions?): string
 	check("csv.encode", rows, 1, "rows", "table")
 	check("csv.encode", opts, 2, "opts", "table", true)
-	check_options("csv.encode", opts, { headers = "any", delimiter = "any" })
+	check_options("csv.encode", opts, ENCODE_OPTIONS)
 	local options: EncodeOptions = opts or {}
 	local delimiter = check_delimiter("encode", options.delimiter)
 	local headers_opt = options.headers
-	if headers_opt ~= nil and val_type(headers_opt) ~= "boolean" and val_type(headers_opt) ~= "table" then
-		error(("csv.encode: headers must be a boolean or table, not %s"):format(val_type(headers_opt)), 0)
+	if headers_opt ~= nil and val_type(headers_opt) ~= "boolean" then
+		if val_type(headers_opt) ~= "table" or not is_sequence(headers_opt :: { [any]: any }) then
+			error("csv.encode: headers must be a boolean or a list of column names", 0)
+		end
 	end
 
 	local quote_pattern = "[" .. escape_pattern(delimiter) .. '"\r\n]'

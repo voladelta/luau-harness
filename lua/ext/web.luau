@@ -34,10 +34,12 @@ local Results = {
 	end,
 }
 
+local SEARCH_OPTIONS = { count = "any", content = "boolean" }
+
 function M.search(query: string, options: SearchOptions?)
 	check("web.search", query, 1, "query", "string")
 	check("web.search", options, 2, "options", "table", true)
-	http.options("web.search", options, { count = "any", content = "boolean" })
+	http.options("web.search", options, SEARCH_OPTIONS)
 	local given: SearchOptions = options or {}
 	if query:match("^%s*$") or #query > 2000 then
 		error("web.search: the query must be 1 to 2000 bytes and not all spaces", 0)

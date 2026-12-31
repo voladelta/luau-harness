@@ -578,7 +578,6 @@ local function resolve_session_dir(raw: BindOpts, project_root: string, bind_seq
 		local fresh = if raw.fresh == nil then true else raw.fresh
 		return (if fresh then default_root .. "/" .. stamp else default_root), default_root
 	end
-	check("board.bind", raw.dir, 1, "dir", "string", true)
 	if raw.dir == "" then
 		error("board.bind: dir must be nonempty", 0)
 	end
@@ -588,28 +587,22 @@ local function resolve_session_dir(raw: BindOpts, project_root: string, bind_seq
 end
 
 local BIND_OPTIONS = {
-	dir = "any", fresh = "any", messages_max = "any", message_bytes_max = "any", posts_per_agent_max = "any",
+	dir = "string", fresh = "boolean", messages_max = "any", message_bytes_max = "any", posts_per_agent_max = "any",
 	inject_bytes_max = "any", pin_bytes_max = "any", tasks_max = "any", claim_ttl_secs = "any", trusted_keys = "any",
-	persist_cursor = "any", nudge_after_calls = "any", nudge_every_calls = "any", auto_inject = "any",
+	persist_cursor = "boolean", nudge_after_calls = "any", nudge_every_calls = "any", auto_inject = "boolean",
 }
 local POST_OPTIONS = { topic = "any", reply_to = "any", to = "any" }
 local READ_OPTIONS = {
-	since = "any", topic = "any", author = "any", to = "any", limit = "any", unread_only = "any", mark_seen = "any",
+	since = "any", topic = "any", author = "string", to = "any", limit = "any", unread_only = "boolean", mark_seen = "boolean",
 }
-local FORCE_OPTIONS = { force = "any" }
-local CLAIM_OPTIONS = { force = "any", ttl_secs = "any" }
-local PIN_OPTIONS = { expected_rev = "any", verified = "any" }
+local FORCE_OPTIONS = { force = "boolean" }
+local CLAIM_OPTIONS = { force = "boolean", ttl_secs = "any" }
+local PIN_OPTIONS = { expected_rev = "string", verified = "boolean" }
 local TASK_ADD_OPTIONS = { blocked_by = "any", topic = "any", note = "any", ttl_secs = "any" }
 
 local function parse_options(opts: BindOpts?, project_root: string, bind_seq: number): Config
-	if opts ~= nil and type(opts) ~= "table" then
-		error(("board.bind: options must be a table, not %s"):format(type(opts)), 0)
-	end
 	check_options("board.bind", opts, BIND_OPTIONS)
 	local raw: BindOpts = opts or {}
-	check("board.bind", raw.fresh, 1, "fresh", "boolean", true)
-	check("board.bind", raw.auto_inject, 1, "auto_inject", "boolean", true)
-	check("board.bind", raw.persist_cursor, 1, "persist_cursor", "boolean", true)
 	local session_dir, gitignore_root = resolve_session_dir(raw, project_root, bind_seq)
 	local raw_map = raw :: { [string]: any }
 	return {
@@ -867,9 +860,6 @@ local function parse_read_opts(cfg: Config, opts: ReadOpts?): (string?, string?,
 	end
 	check("board.read", opts, 1, "options", "table", true)
 	check_options("board.read", opts, READ_OPTIONS)
-	check("board.read", opts.author, 1, "author", "string", true)
-	check("board.read", opts.unread_only, 1, "unread_only", "boolean", true)
-	check("board.read", opts.mark_seen, 1, "mark_seen", "boolean", true)
 	local since = if opts.since ~= nil then validate_reply_id(opts.since) else nil
 	local topic = if opts.topic ~= nil then validate_key(opts.topic, "topic") else nil
 	local to = if opts.to ~= nil then validate_key(opts.to, "to") else nil
@@ -939,7 +929,6 @@ local function parse_force_opt(fname: string, opts: ForceOpts?, pos: number, kin
 	end
 	check(fname, opts, pos, "options", "table", true)
 	check_options(fname, opts, kinds)
-	check(fname, opts.force, pos, "force", "boolean", true)
 	return opts.force == true
 end
 
@@ -1071,8 +1060,6 @@ local function parse_pin_opts(opts: PinOpts?): (string?, boolean?)
 	end
 	check("board.pin", opts, 4, "options", "table", true)
 	check_options("board.pin", opts, PIN_OPTIONS)
-	check("board.pin", opts.expected_rev, 4, "expected_rev", "string", true)
-	check("board.pin", opts.verified, 4, "verified", "boolean", true)
 	return opts.expected_rev, opts.verified
 end
 

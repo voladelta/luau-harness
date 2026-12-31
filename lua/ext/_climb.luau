@@ -1495,16 +1495,20 @@ local function text_from_reply(reply: any): string
 	return table.concat(parts, "\n")
 end
 
-local function decode_stateless_reply(ok: boolean, raw: string): (string?, UsageCounts?, string?)
+type StatelessReply =
+	{ kind: "ok", text: string, usage: UsageCounts? }
+	| { kind: "error", error: string }
+
+local function decode_stateless_reply(ok: boolean, raw: string): StatelessReply
 	if not ok then
-		return nil, nil, raw
+		return { kind = "error", error = raw }
 	end
 	local payload = decode_table(raw)
 	if not payload then
-		return nil, nil, "its result is not JSON"
+		return { kind = "error", error = "its result is not JSON" }
 	end
 	local usage: UsageCounts? = if type(payload.usage) == "table" then (payload.usage :: any) else nil
-	return tostring(payload.text or ""), usage, nil
+	return { kind = "ok", text = tostring(payload.text or ""), usage = usage }
 end
 
 function climb.is_code_write_lua(code: string): boolean
@@ -1915,7 +1919,7 @@ end
 
 local INIT_OPTIONS = {
 	keep = "any", eval = "any", direction = "any", goal = "string", unit = "string", hint_first_leg = "boolean",
-	targets = "table", min_score = "number", max_score = "number", eval_timeout_secs = "any", eval_network = "any",
+	targets = "table", min_score = "number", max_score = "number", eval_timeout_secs = "number", eval_network = "boolean",
 	eval_env = "any", state_dir = "any", rates = "table",
 	max_requests = "number", max_output_tokens = "number", max_seconds = "number", budget_usd = "number",
 	leg_max_requests = "number", leg_max_output_tokens = "number", leg_max_seconds = "number", leg_budget_usd = "number",
@@ -1923,8 +1927,8 @@ local INIT_OPTIONS = {
 local RUN_OPTIONS = {
 	workers = "number", swarm_mode = "string", models = "any", effort = "string", referee_model = "string",
 	referee_effort = "string", referee = "boolean", plateau_threshold = "number", referee_wall_secs = "number",
-	min_calls_before_referee = "number", context_window = "number", seed_dirs = "table", eval_network = "any",
-	eval_env = "any", max_concurrent_evals = "any", apply = "boolean", state_dir = "any", rates = "table",
+	min_calls_before_referee = "number", context_window = "number", seed_dirs = "table", eval_network = "boolean",
+	eval_env = "any", max_concurrent_evals = "number", apply = "boolean", state_dir = "any", rates = "table",
 	max_legs = "number", max_requests = "number", max_output_tokens = "number", max_seconds = "number",
 	budget_usd = "number", leg_max_requests = "number", leg_max_output_tokens = "number", leg_max_seconds = "number",
 	leg_budget_usd = "number",
@@ -1938,13 +1942,12 @@ local function climb_init(M: any, opts: { [string]: any })
 	assert(type(opts.eval) == "string" and trim(opts.eval) ~= "", "climb.init: eval command is required")
 	assert(type(opts.direction) == "string", "climb.init: direction ('minimize' or 'maximize') is required")
 	local direction = climb.parse_direction(opts.direction)
-	local eval_timeout = if opts.eval_timeout_secs ~= nil then opts.eval_timeout_secs else DEFAULT_EVAL_TIMEOUT_SECS
-	assert(type(eval_timeout) == "number" and eval_timeout >= 1, "eval_timeout_secs must be >= 1")
+	local eval_timeout: number = if type(opts.eval_timeout_secs) == "number" then opts.eval_timeout_secs else DEFAULT_EVAL_TIMEOUT_SECS
+	assert(eval_timeout >= 1, "eval_timeout_secs must be >= 1")
 	local min_score: number? = opts.min_score
 	local max_score: number? = opts.max_score
 	validate_score_bounds(min_score, max_score)
 	local eval_network: boolean? = opts.eval_network
-	assert(eval_network == nil or type(eval_network) == "boolean", "eval_network must be a boolean")
 	local eval_env = normalize_eval_env(opts.eval_env)
 	local init_eval_opts = resolve_eval_opts(M, eval_network, nil, eval_env, nil)
 
@@ -2054,16 +2057,25 @@ end
 
 local function parse_run_models(M: any, raw_models: any): { string }
 	local models: { string } = {}
-	if type(raw_models) == "string" and raw_models ~= "" then
+	if raw_models == nil then
+		table.insert(models, M.agent_model or M.model)
+	elseif type(raw_models) == "string" then
+		assert(raw_models ~= "", "climb.run: models must be model IDs")
 		table.insert(models, raw_models)
 	elseif type(raw_models) == "table" then
-		for _, m in raw_models do
+		local count = 0
+		for k, m in raw_models do
+			assert(type(k) == "number" and k >= 1 and k % 1 == 0 and k <= #raw_models,
+				"climb.run: models must be a list of model IDs")
 			assert(type(m) == "string" and m ~= "", "climb.run: models must be model IDs")
-			table.insert(models, m)
+			count += 1
 		end
-	end
-	if #models == 0 then
-		table.insert(models, M.agent_model or M.model)
+		assert(count > 0 and count == #raw_models, "climb.run: models must be a non-empty list of model IDs")
+		for i = 1, count do
+			table.insert(models, raw_models[i])
+		end
+	else
+		error("climb.run: models must be a model ID or list of model IDs", 0)
 	end
 	assert(#models > 0, "climb.run requires at least one model")
 	return models
@@ -2155,12 +2167,10 @@ local function new_run_context(M: any, opts: { [string]: any }): RunContext
 	assert(workers >= 1 and workers <= 16, "workers must be between 1 and 16")
 	local swarm_mode: SwarmMode = if type(opts.swarm_mode) == "string" then climb.parse_swarm_mode(opts.swarm_mode) else "greedy"
 	local apply = opts.apply ~= false
-	local run_eval_net: boolean? = opts.eval_network
-	assert(run_eval_net == nil or type(run_eval_net) == "boolean", "eval_network must be a boolean")
-	local run_eval_opts = resolve_eval_opts(M, plan.eval_network, run_eval_net, plan.eval_env, normalize_eval_env(opts.eval_env))
+	local run_eval_opts = resolve_eval_opts(M, plan.eval_network, opts.eval_network, plan.eval_env, normalize_eval_env(opts.eval_env))
 	local max_concurrent_evals: number? = nil
 	if opts.max_concurrent_evals ~= nil then
-		assert(type(opts.max_concurrent_evals) == "number" and opts.max_concurrent_evals >= 1, "max_concurrent_evals must be >= 1")
+		assert(opts.max_concurrent_evals >= 1, "max_concurrent_evals must be >= 1")
 		max_concurrent_evals = math.floor(opts.max_concurrent_evals)
 	end
 	local eval_slots = if max_concurrent_evals ~= nil then math.min(workers, max_concurrent_evals) else workers
@@ -2733,12 +2743,11 @@ local function handle_hint_done(ctx: RunContext, entry: HintChild, ok: boolean, 
 		ctx.plan.min_score, ctx.plan.max_score)
 	local target: number? = if climb.is_better(ctx.plan.direction, fallback, entry.assignment.starting_score) then fallback else nil
 	local hint_usage = zero_usage()
-	local reply_text, usage, problem = decode_stateless_reply(ok, text)
-	if usage then
-		hint_usage = usage
-	end
-	if reply_text then
-		local raw = climb.extract_json_object(reply_text)
+	local reply = decode_stateless_reply(ok, text)
+	local problem: string? = nil
+	if reply.kind == "ok" then
+		hint_usage = reply.usage or hint_usage
+		local raw = climb.extract_json_object(reply.text)
 		if type(raw) == "table" and is_finite(raw.target) then
 			local clamped = climb.clamp_target(raw.target, ctx.plan.min_score, ctx.plan.max_score)
 			if climb.is_better(ctx.plan.direction, clamped, entry.assignment.starting_score) then
@@ -2747,6 +2756,8 @@ local function handle_hint_done(ctx: RunContext, entry: HintChild, ok: boolean, 
 		else
 			problem = "its reply has no numeric target"
 		end
+	else
+		problem = reply.error
 	end
 	if problem then
 		host.log(("climb: warning: slot %02d uses the fallback target, since the target call failed: %s"):format(
@@ -2846,29 +2857,25 @@ local function handle_referee_done(ctx: RunContext, entry: RefereeChild, ok: boo
 		usage = zero_usage(),
 	}
 	local should_reset = false
-	if ok then
-		local reply_text, usage, problem = decode_stateless_reply(true, text)
-		if usage then
-			rec.usage = usage
-			add_usage(leg.referee_usage, usage, ctx.rates)
+	local reply = decode_stateless_reply(ok, text)
+	if reply.kind == "ok" then
+		if reply.usage then
+			rec.usage = reply.usage
+			add_usage(leg.referee_usage, reply.usage, ctx.rates)
 		end
-		if reply_text then
-			local raw = climb.extract_json_object(reply_text)
-			if type(raw) == "table" then
-				local ps = if is_finite(raw.plateau_score) then math.floor(math.clamp(raw.plateau_score, 0, 100) + 0.5) else 50
-				local is_reset = type(raw.decision) == "string" and trim(raw.decision):upper() == "RESET"
-				rec.plateau_score = ps
-				rec.decision = if is_reset then "RESET" else "CONTINUE"
-				rec.reason = sanitize_snippet(tostring(raw.reason or ""), 220)
-				should_reset = is_reset and ps >= leg.plateau_threshold
-			else
-				rec.reason = "referee response had no JSON payload; defaulting to CONTINUE"
-			end
+		local raw = climb.extract_json_object(reply.text)
+		if type(raw) == "table" then
+			local ps = if is_finite(raw.plateau_score) then math.floor(math.clamp(raw.plateau_score, 0, 100) + 0.5) else 50
+			local is_reset = type(raw.decision) == "string" and trim(raw.decision):upper() == "RESET"
+			rec.plateau_score = ps
+			rec.decision = if is_reset then "RESET" else "CONTINUE"
+			rec.reason = sanitize_snippet(tostring(raw.reason or ""), 220)
+			should_reset = is_reset and ps >= leg.plateau_threshold
 		else
-			rec.reason = ("referee failed (%s); defaulting to CONTINUE"):format(tostring(problem))
+			rec.reason = "referee response had no JSON payload; defaulting to CONTINUE"
 		end
 	else
-		rec.reason = sanitize_snippet("referee error: " .. text, 220)
+		rec.reason = sanitize_snippet("referee error: " .. reply.error, 220)
 	end
 
 	table.insert(leg.referee_checks, rec)
@@ -2902,9 +2909,9 @@ local function stop_leg_children(ctx: RunContext, leg: ActiveLeg)
 		if ctx.children[rid] then
 			ctx.children[rid] = nil
 			ctx.active_spawns -= 1
-			local _, r_usage = decode_stateless_reply(r_ok, r_txt)
-			if r_usage then
-				add_usage(leg.referee_usage, r_usage, ctx.rates)
+			local reply = decode_stateless_reply(r_ok, r_txt)
+			if reply.kind == "ok" and reply.usage then
+				add_usage(leg.referee_usage, reply.usage, ctx.rates)
 			end
 		end
 	end
