@@ -40,12 +40,16 @@ function responses.call(item: any, provider: string): any
 	assert(type(item.call_id) == "string" and item.call_id ~= "", provider .. ": missing call_id")
 	assert(type(item.name) == "string" and item.name ~= "", provider .. ": missing function name")
 	local raw = item.arguments
-	local args = if type(raw) == "string" and raw:match("^%s*{") then json.decode(raw) else nil
+	local args: any, args_err: string? = nil, nil
+	if type(raw) == "string" and raw:match("^%s*{") then
+		args, args_err = json.decode(raw)
+	end
 	return {
 		type = "function_call",
 		id = item.call_id,
 		name = item.name,
 		arguments = args,
+		arguments_error = args_err,
 	}
 end
 

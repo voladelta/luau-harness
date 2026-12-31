@@ -294,6 +294,8 @@ Ctrl-C raises `"interrupted"` again at every step until the outermost `host.try`
 plain `pcall` cannot swallow a stop. Inside `host.timed`, `post`, `sh` and `sleep` give up when the limit
 passes, and so do `read` and `write` waiting on a FIFO or a device.
 
+A primitive raises on an option it does not take.
+
 ## Changing hx itself
 
 In hx's repository, `README.md` and `docs/` are the reference: they describe every behaviour, and a change

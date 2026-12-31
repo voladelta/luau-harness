@@ -1,5 +1,8 @@
 --!strict
 
+local load_options: () -> any = assert(host.load(host.extensions._options, "=hx/ext/_options"))
+local check_options: typeof(require("./_options")) = load_options()
+
 type Identity = {
 	name: string,
 	run: number,
@@ -584,10 +587,25 @@ local function resolve_session_dir(raw: BindOpts, project_root: string, bind_seq
 	return session_dir, if is_beneath(session_dir, default_root) then default_root else nil
 end
 
+local BIND_OPTIONS = {
+	dir = "any", fresh = "any", messages_max = "any", message_bytes_max = "any", posts_per_agent_max = "any",
+	inject_bytes_max = "any", pin_bytes_max = "any", tasks_max = "any", claim_ttl_secs = "any", trusted_keys = "any",
+	persist_cursor = "any", nudge_after_calls = "any", nudge_every_calls = "any", auto_inject = "any",
+}
+local POST_OPTIONS = { topic = "any", reply_to = "any", to = "any" }
+local READ_OPTIONS = {
+	since = "any", topic = "any", author = "any", to = "any", limit = "any", unread_only = "any", mark_seen = "any",
+}
+local FORCE_OPTIONS = { force = "any" }
+local CLAIM_OPTIONS = { force = "any", ttl_secs = "any" }
+local PIN_OPTIONS = { expected_rev = "any", verified = "any" }
+local TASK_ADD_OPTIONS = { blocked_by = "any", topic = "any", note = "any", ttl_secs = "any" }
+
 local function parse_options(opts: BindOpts?, project_root: string, bind_seq: number): Config
 	if opts ~= nil and type(opts) ~= "table" then
 		error(("board.bind: options must be a table, not %s"):format(type(opts)), 0)
 	end
+	check_options("board.bind", opts, BIND_OPTIONS)
 	local raw: BindOpts = opts or {}
 	check("board.bind", raw.fresh, 1, "fresh", "boolean", true)
 	check("board.bind", raw.auto_inject, 1, "auto_inject", "boolean", true)
@@ -799,6 +817,7 @@ local function parse_post_opts(opts: PostOpts?, my_author: string): (string?, st
 		return nil, nil, nil
 	end
 	check("board.post", opts, 2, "options", "table", true)
+	check_options("board.post", opts, POST_OPTIONS)
 	local topic = if opts.topic ~= nil then validate_key(opts.topic, "topic") else nil
 	local reply_to = if opts.reply_to ~= nil then validate_reply_id(opts.reply_to) else nil
 	local target: string? = nil
@@ -847,6 +866,7 @@ local function parse_read_opts(cfg: Config, opts: ReadOpts?): (string?, string?,
 		return nil, nil, nil, nil, nil, false, true
 	end
 	check("board.read", opts, 1, "options", "table", true)
+	check_options("board.read", opts, READ_OPTIONS)
 	check("board.read", opts.author, 1, "author", "string", true)
 	check("board.read", opts.unread_only, 1, "unread_only", "boolean", true)
 	check("board.read", opts.mark_seen, 1, "mark_seen", "boolean", true)
@@ -913,11 +933,12 @@ local function board_subscribe(ctx: BoardContext, topics_raw: unknown): { string
 	return list
 end
 
-local function parse_force_opt(fname: string, opts: ForceOpts?, pos: number): boolean
+local function parse_force_opt(fname: string, opts: ForceOpts?, pos: number, kinds: { [string]: string }): boolean
 	if opts == nil then
 		return false
 	end
 	check(fname, opts, pos, "options", "table", true)
+	check_options(fname, opts, kinds)
 	check(fname, opts.force, pos, "force", "boolean", true)
 	return opts.force == true
 end
@@ -926,7 +947,7 @@ local function parse_claim_opts(fname: string, opts: ClaimOpts?, default_ttl: nu
 	if opts == nil then
 		return false, default_ttl
 	end
-	local force = parse_force_opt(fname, opts, 3)
+	local force = parse_force_opt(fname, opts, 3, CLAIM_OPTIONS)
 	local ttl = if opts.ttl_secs == nil
 		then default_ttl
 		else check_int_range(fname, opts.ttl_secs, "ttl_secs", 1, CLAIM_TTL_SECS_CAP)
@@ -985,7 +1006,7 @@ end
 local function board_release(ctx: BoardContext, key_raw: unknown, opts: ForceOpts?): ReleaseReceipt
 	local actor = require_actor(ctx)
 	local key = validate_key(key_raw, "key")
-	local force = parse_force_opt("board.release", opts, 2)
+	local force = parse_force_opt("board.release", opts, 2, FORCE_OPTIONS)
 	local path = ctx.cfg.claims_dir .. "/" .. key .. ".json"
 	for _ = 1, CAS_RETRIES_MAX do
 		local rec, rev = read_versioned_json("board.release", path)
@@ -1049,6 +1070,7 @@ local function parse_pin_opts(opts: PinOpts?): (string?, boolean?)
 		return nil, nil
 	end
 	check("board.pin", opts, 4, "options", "table", true)
+	check_options("board.pin", opts, PIN_OPTIONS)
 	check("board.pin", opts.expected_rev, 4, "expected_rev", "string", true)
 	check("board.pin", opts.verified, 4, "verified", "boolean", true)
 	return opts.expected_rev, opts.verified
@@ -1099,10 +1121,13 @@ local function write_pin(
 	if not wrote then
 		error(("board.pin: conflict on %q (%s)"):format(key, tostring(err)), 0)
 	end
-	local st = host.stat(path)
+	local st, st_err = host.stat(path)
+	if not st then
+		error(("board.pin: %q was written, but its revision could not be read: %s"):format(key, tostring(st_err)), 0)
+	end
 	return table.freeze({
 		key = key, author = author, bytes = bytes, provenance = provenance,
-		verified = verified, revision = if st then st.revision :: string else nil,
+		verified = verified, revision = st.revision :: string,
 	})
 end
 
@@ -1245,6 +1270,7 @@ local function board_task_add(ctx: BoardContext, id_raw: unknown, title_raw: unk
 	local ttl_secs: number? = ctx.cfg.claim_ttl_secs
 	if opts ~= nil then
 		check("board.task_add", opts, 3, "options", "table", true)
+		check_options("board.task_add", opts, TASK_ADD_OPTIONS)
 		blockers = validate_blockers(id, opts.blocked_by)
 		topic = if opts.topic ~= nil then validate_key(opts.topic, "topic") else nil
 		note = validate_note("board.task_add", opts.note, 3)
@@ -1312,7 +1338,7 @@ local function board_task_done(ctx: BoardContext, id_raw: unknown, result_raw: u
 	local actor = require_actor(ctx)
 	local id = validate_key(id_raw, "id")
 	local result = validate_note("board.task_done", result_raw, 2)
-	local force = parse_force_opt("board.task_done", opts, 3)
+	local force = parse_force_opt("board.task_done", opts, 3, FORCE_OPTIONS)
 	local path = ctx.cfg.tasks_dir .. "/" .. id .. ".json"
 	for _ = 1, CAS_RETRIES_MAX do
 		local rec, rev = read_versioned_json("board.task_done", path)

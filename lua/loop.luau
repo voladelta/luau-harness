@@ -7,6 +7,7 @@ type Step = {
 	id: string?,
 	name: string?,
 	arguments: any,
+	arguments_error: string?,
 	call_id: string?,
 	result: { Part }?,
 	is_error: boolean?,
@@ -275,12 +276,25 @@ local function clip(text: string): string
 	local worker = if host.file_permission then ((host.copies :: string):match("[^/]+$") or "") .. "-" else ""
 	local owner = if agent then ("%s-%d-"):format(agent.name, agent.run) else ""
 	local path = if tmpdir ~= "" then ("%s/hx-output-%s%s%d.txt"):format(tmpdir, worker, owner, live.spills) else nil
-	local where: string = if path and host.write(path, text) then "; the whole output is in " .. path else ""
+	local where = "; the rest is lost, since TMPDIR is not set"
+	if path then
+		local saved, err = host.write(path, text)
+		where = if saved then "; the whole output is in " .. path
+			else "; the rest is lost, since it could not be saved: " .. tostring(err)
+	end
 	return head .. (head:sub(-1) == "\n" and "" or "\n")
 		.. ("[... %d bytes omitted%s ...]\n"):format(#text - #head - #tail, where) .. tail
 end
 
 M.printable = host.printable :: (string) -> string
+
+local warned: { [string]: boolean } = {}
+local function warn_once(text: string)
+	if not warned[text] then
+		warned[text] = true
+		host.log("warning: " .. M.printable(text))
+	end
+end
 
 local function headline(text: string): string
 	return M.printable((text:sub(1, 100):gsub("\n", " ")))
@@ -315,7 +329,8 @@ local function builtin(name: string): any
 end
 
 local display: { show: (any) -> string, clip: (string, number) -> string } = builtin("_format")
-local files = builtin("_files")
+local files: typeof(require("./ext/_files")) = builtin("_files")
+local check_options: typeof(require("./ext/_options")) = builtin("_options")
 local context: typeof(require("./ext/_context")) = builtin("_context")
 
 local function capture_print(...: any)
@@ -387,6 +402,9 @@ local function load_extension(name: string, private: boolean): any
 	local own: string?, err: string? = nil, nil
 	if not private then
 		own, err = host.read(ext_dir .. name .. ".luau")
+		if not own and not files.is_not_found(err) then
+			error(("extension %s: %s"):format(name, tostring(err)), 0)
+		end
 	end
 	local built_in: string? = if own then nil else host.extensions[name]
 	local source = own or built_in
@@ -599,11 +617,12 @@ local function extension_index(): { string }
 			table.insert(lines, ("- %s%s: %s"):format(name, mark, source:match("^%-%-%s*([^\n]*)") or "(no description)"))
 		end
 	end
-	for _, file in host.list(ext_dir) or {} do
+	for _, file in files.optional(host.list(ext_dir)) or {} do
 		local name = file:match("^([%w_%-]+)%.luau$")
 		if name then
 			own[name] = true
-			add(name, host.read(ext_dir .. file) or "", "")
+			local source, err = host.read(ext_dir .. file)
+			add(name, source or "-- cannot be read: " .. M.printable(tostring(err)), "")
 		end
 	end
 	local names = {}
@@ -704,13 +723,20 @@ function M.skills(): { Skill }
 		end
 	end
 	for _, dir in live.skill_dirs or M.skill_dirs do
-		for _, entry in host.list(dir) or {} do
+		local entries, list_err = host.list(dir)
+		local outside_wall = dir:sub(1, 1) == "/" and tostring(list_err):find("Permission denied", 1, true) ~= nil
+		if not entries and not outside_wall and not files.is_not_found(list_err) then
+			warn_once("skills skipped: " .. tostring(list_err))
+		end
+		for _, entry in entries or {} do
 			local dir_name: string? = entry:match("^(.+)/$")
 			if dir_name then
 				local path = dir .. dir_name .. "/SKILL.md"
-				local text: string? = host.read(path)
+				local text: string?, read_err: string? = host.read(path)
 				if text then
 					add(text, dir_name, dir .. dir_name .. "/", path, nil)
+				elseif not files.is_not_found(read_err) then
+					warn_once("skill skipped: " .. tostring(read_err))
 				end
 			end
 		end
@@ -736,10 +762,15 @@ end
 M.skill_files_shown = 30
 
 local function skill_files(dir: string): { string }
-	local files = {}
+	local found = {}
 	local function walk(path: string, depth: number)
-		for _, entry in host.list(path) or {} do
-			if #files >= M.skill_files_shown then
+		local entries, err = host.list(path)
+		if not entries then
+			table.insert(found, ("%s (cannot be listed: %s)"):format(path, tostring(err)))
+			return
+		end
+		for _, entry in entries do
+			if #found >= M.skill_files_shown then
 				return
 			end
 			if entry:sub(-1) == "/" then
@@ -747,12 +778,12 @@ local function skill_files(dir: string): { string }
 					walk(path .. entry, depth + 1)
 				end
 			elseif path .. entry ~= dir .. "SKILL.md" then
-				table.insert(files, path .. entry)
+				table.insert(found, path .. entry)
 			end
 		end
 	end
 	walk(dir, 1)
-	return files
+	return found
 end
 
 local function listed_skills(): { Skill }
@@ -963,36 +994,6 @@ function M.tree(paths: { string }, limit: number): string
 	return table.concat(tree_render(root, open, limit), "\n")
 end
 
-local function git_files(): { string }?
-	local result = host.sh('git ls-files -z --cached --others --exclude-standard 2>/dev/null >"$TMPDIR/hx-files"',
-		{ timeout = 10 })
-	local text: string? = result.code == 0 and host.read((host.env("TMPDIR") or "") .. "/hx-files") or nil
-	local files: { string } = {}
-	for _, path in (text or ""):split("\0") do
-		if path ~= "" then
-			table.insert(files, path)
-		end
-	end
-	return #files > 0 and files or nil
-end
-
-function M.layout(): string?
-	if M.layout_lines < 1 then
-		return nil
-	end
-	local files = git_files()
-	if files then
-		return ("# Project layout\n\nThe project's files as this session starts, %d in all, as git lists them: tracked, or new and not "
-			.. "ignored. A directory with a count is not opened here.\n%s"):format(#files, M.tree(files, M.layout_lines))
-	end
-	local entries: { string }? = host.list(".")
-	if not entries or #entries == 0 then
-		return nil
-	end
-	return "# Project layout\n\nThe project directory as this session starts, its own entries only, since git lists no files here.\n"
-		.. M.tree(entries, M.layout_lines)
-end
-
 local function or_raise<T>(value: T?, err: string?): T
 	if not value then
 		error(err, 0)
@@ -1000,10 +1001,49 @@ local function or_raise<T>(value: T?, err: string?): T
 	return value
 end
 
+local function git_files(): { string }?
+	local result = host.sh('git ls-files -z --cached --others --exclude-standard >"$TMPDIR/hx-files"',
+		{ timeout = 10, split = true, env = { LC_ALL = "C" } })
+	if result.code ~= 0 then
+		local no_repository = result.code == 127
+			or (result.code == 128 and result.err:find("not a git repository", 1, true) ~= nil)
+		if not no_repository then
+			local why = if result.timed_out then "timed out" else trim(result.err)
+			warn_once("the project layout is only the top directory, since git ls-files failed: " .. why)
+		end
+		return nil
+	end
+	local text = or_raise(host.read((host.env("TMPDIR") or "") .. "/hx-files"))
+	local paths: { string } = {}
+	for _, path in text:split("\0") do
+		if path ~= "" then
+			table.insert(paths, path)
+		end
+	end
+	return #paths > 0 and paths or nil
+end
+
+function M.layout(): string?
+	if M.layout_lines < 1 then
+		return nil
+	end
+	local listed = git_files()
+	if listed then
+		return ("# Project layout\n\nThe project's files as this session starts, %d in all, as git lists them: tracked, or new and not "
+			.. "ignored. A directory with a count is not opened here.\n%s"):format(#listed, M.tree(listed, M.layout_lines))
+	end
+	local entries = or_raise(host.list("."))
+	if #entries == 0 then
+		return nil
+	end
+	return "# Project layout\n\nThe project directory as this session starts, its own entries only, since git lists no files here.\n"
+		.. M.tree(entries, M.layout_lines)
+end
+
 local function file_clock(): number
 	local marker = ("%s/hx-clock%s"):format(host.env("TMPDIR") :: string? or "/tmp", if live.agent then "-" .. live.agent.name else "")
-	local stat = host.write(marker, "") and host.stat(marker)
-	return if stat then stat.mtime else os.time() + 1
+	or_raise(host.write(marker, ""))
+	return or_raise(host.stat(marker)).mtime
 end
 
 local function wrote(path: string)
@@ -1562,7 +1602,8 @@ local function run_tool(call: Step): (string, boolean, { Part }?)
 	end
 	local args = call.arguments
 	if type(args) ~= "table" then
-		return "error: the tool input is not an object", true, nil
+		local detail = if call.arguments_error then "valid JSON: " .. call.arguments_error else "an object"
+		return "error: the tool input is not " .. detail, true, nil
 	end
 	if tool.name ~= "lua" then
 		progress("  " .. tool.name)
@@ -1972,7 +2013,7 @@ function M.system_prompt(): string
 	if layout then
 		table.insert(parts, layout)
 	end
-	local notes = host.read(".hx/prompt.md")
+	local notes = files.optional(host.read(".hx/prompt.md"))
 	if notes and notes ~= "" then
 		table.insert(parts, "# Notes from the project owner\n\n" .. notes)
 	end
@@ -2895,10 +2936,6 @@ end
 local started_at: number, started_ns: number = host.wall_time()
 local log_path = (".hx/log/%s-t%dn%09dx%s.json"):format(os.date("%Y%m%d-%H%M%S", started_at), started_at, started_ns,
 	(host.env("TMPDIR") :: string? or ""):match("([%w]+)/*$") or "0")
-local function is_not_found(err: string?): boolean
-	return type(err) == "string" and err:find("No such file or directory", 1, true) ~= nil
-end
-
 local function save(
 	system: string,
 	talk: Conversation,
@@ -2906,10 +2943,17 @@ local function save(
 	options: { steps: { Step }?, restart_replies: number? }?
 ): (boolean?, string?)
 	local restart = options and options.restart_replies
-	if not (live.agent and live.agent.isolated) and (restart or host.list(".hx")) then
+	if live.agent and live.agent.isolated then
+		return nil, nil
+	end
+	local hx_dir, hx_err = host.stat(".hx")
+	if not hx_dir and not files.is_not_found(hx_err) then
+		return nil, hx_err
+	end
+	if restart or hx_dir then
 		local gi_st, gi_err = host.stat(".hx/log/.gitignore")
 		if not gi_st then
-			if not is_not_found(gi_err) then
+			if not files.is_not_found(gi_err) then
 				return nil, gi_err
 			end
 			local ok_gi, err_gi = host.write(".hx/log/.gitignore", "*\n")
@@ -3068,7 +3112,7 @@ local function git_in(agent: Agent, args: { string }, input: string?): { out: st
 	local command = { "git", "-c", "core.autocrlf=false", "-c", "core.fileMode=true", "-c", "core.symlinks=true", "-c",
 		"core.checkStat=minimal", "-c", "core.trustctime=false", "-c", "core.compression=0" }
 	table.move(args, 1, #args, #command + 1, command)
-	return host.sh(command, {
+	local result = host.sh(command, {
 		cwd = dir,
 		input = input,
 		env = {
@@ -3080,6 +3124,11 @@ local function git_in(agent: Agent, args: { string }, input: string?): { out: st
 		timeout = 600,
 		split = true,
 	})
+	if result.timed_out or result.signal or result.omitted then
+		error(("git %s in copy: %s"):format(args[1],
+			if result.omitted then "output exceeded 16 MiB" else command_status(result)), 0)
+	end
+	return result
 end
 
 local function copy_git(agent: Agent, ...: string): string
@@ -3096,7 +3145,7 @@ local function copy_tree(agent: Agent): string
 	if run.forced then
 		local present = {}
 		for _, path in run.forced do
-			local st = host.stat(run.dir .. "/" .. path)
+			local st = files.optional(host.stat(run.dir .. "/" .. path))
 			if st and st.type ~= "dir" then
 				table.insert(present, path .. "\0")
 			end
@@ -3128,7 +3177,7 @@ end
 
 local function make_copy_forced(dir: string): { string }?
 	local listed = host.sh({ "git", "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" },
-		{ cwd = host.cwd, timeout = 60, split = true })
+		{ cwd = host.cwd, timeout = 60, split = true, env = { LC_ALL = "C" } })
 	if listed.timed_out or listed.signal or listed.omitted then
 		error("git ls-files: " .. command_status(listed), 0)
 	end
@@ -3140,7 +3189,7 @@ local function make_copy_forced(dir: string): { string }?
 	end
 	local forced = {}
 	for path in (listed.out :: string):gmatch("[^%z]+") do
-		if host.stat(dir .. "/" .. path) then
+		if files.optional(host.stat(dir .. "/" .. path)) then
 			table.insert(forced, path)
 		end
 	end
@@ -3154,7 +3203,7 @@ local function make_copy(agent: Agent)
 	local top = copy_entries(host.cwd, { [".git"] = true, [".hx"] = true })
 	local hx_dir = host.cwd .. "/.hx"
 	local hx_st, hx_err = host.stat(hx_dir)
-	if not hx_st and not is_not_found(hx_err) then
+	if not hx_st and not files.is_not_found(hx_err) then
 		error(("make_copy: cannot stat %s: %s"):format(hx_dir, tostring(hx_err)), 0)
 	end
 	local own = if hx_st then copy_entries(hx_dir, { log = true }) else nil
@@ -3175,7 +3224,7 @@ local function make_copy(agent: Agent)
 		if seeded.timed_out or seeded.signal or seeded.code ~= 0 then
 			error("cp seed index: " .. (trim(seeded.out) ~= "" and trim(seeded.out) or command_status(seeded)), 0)
 		end
-	elseif not is_not_found(seed_err) then
+	elseif not files.is_not_found(seed_err) then
 		error(("make_copy: cannot stat %s: %s"):format(seed, tostring(seed_err)), 0)
 	end
 	local stale = git_in(agent, { "ls-files", "-z", "--cached", "--ignored", "--exclude-standard" })
@@ -3248,20 +3297,20 @@ local function take_patch(agent: Agent): (string, string?, string?)
 	local dir = run.dir
 	local base = run.base :: string
 	local final = copy_tree(agent)
-	local files = {}
+	local changed = {}
 	for path in copy_git(agent, "diff", "--name-only", "--no-renames", "-z", base, final):gmatch("[^%z]+") do
-		table.insert(files, path)
+		table.insert(changed, path)
 	end
 	local lines = { "[it changed nothing in its copy that a patch carries]" }
 	local patch: string? = nil
-	if #files > 0 then
+	if #changed > 0 then
 		patch = dir .. ".patch"
 		copy_git(agent, "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv",
 			"--src-prefix=a/", "--dst-prefix=b/", "--output=" .. patch, base, final)
 		lines[1] = ("[its change, as a patch to %s: %s; git apply %s takes it into the project]"):format(
-			preview_list(files, M.agent_wrote_listed), patch, patch)
+			preview_list(changed, M.agent_wrote_listed), patch, patch)
 	end
-	local left = left_out(agent, files)
+	local left = left_out(agent, changed)
 	if #left > 0 then
 		table.insert(lines, ("[left out of the patch, since git ignores them or they are hx's own: %s]"):format(
 			preview_list(left, M.agent_wrote_listed)))
@@ -3662,6 +3711,14 @@ type AgentOptions = {
 	copy: boolean?, model: string?, effort: string?, fresh: boolean?, fork: boolean?,
 	workspace: { files: { string } }?, artifacts: { string }?, allowance: Allowance?,
 }
+local AGENT_OPTIONS = {
+	copy = "any", fork = "any", fresh = "any", model = "any", effort = "any",
+	workspace = "any", artifacts = "any", allowance = "any",
+}
+local TASK_OPTIONS = table.clone(AGENT_OPTIONS) :: { [string]: string }
+TASK_OPTIONS.name, TASK_OPTIONS.task, TASK_OPTIONS.stop = "string", "string", "boolean"
+local WORKSPACE_OPTIONS = { files = "any" }
+
 local function validate_agent(name: string, options: AgentOptions)
 	local agent = fleet.agents[name]
 	assert(options.copy == nil or type(options.copy) == "boolean", "copy must be a boolean")
@@ -3683,6 +3740,7 @@ local function validate_agent(name: string, options: AgentOptions)
 	if options.workspace ~= nil then
 		assert(type(options.workspace) == "table" and options.copy == nil and options.fresh ~= false,
 			"workspace requires fresh execution and cannot be combined with copy")
+		check_options("agent workspace", options.workspace, WORKSPACE_OPTIONS)
 		assert(not agent or agent.mode == "workspace", "agent workspace already set")
 		workspace.validate(options.workspace.files, if agent then agent.files else nil)
 	end
@@ -3761,6 +3819,7 @@ function M.agent(name: string, options: AgentOptions?): Worker
 	lead_only()
 	assert(is_valid_agent_name(name), "invalid agent name")
 	assert(options == nil or type(options) == "table", "expected agent options")
+	check_options("agent", options, AGENT_OPTIONS)
 	local config: AgentOptions = options or {}
 	validate_agent(name, config)
 	return named_agent(name, config)
@@ -3819,6 +3878,7 @@ local function checked_tasks(tasks: any): { Task }
 			error(("agents: %s is given two tasks in one call; an agent takes one at a time"):format(name), 0)
 		end
 		seen[name] = true
+		check_options("agents", item, TASK_OPTIONS)
 		validate_agent(name, item)
 		local busy = scheduler.current(name)
 		if busy and not stop then
@@ -3941,7 +4001,7 @@ local function initialize(skill: Skill)
 	if skill.builtin then
 		source = host.initializers[skill.builtin]
 		path = "hx/skills/" .. skill.builtin .. "/init.luau"
-	elseif host.stat(path) then
+	elseif files.optional(host.stat(path)) then
 		local text, err = host.read(path)
 		source = assert(text, err)
 	end
@@ -3995,14 +4055,14 @@ function M.resume_log(named: string): string
 	end
 	local newest: string? = nil
 	local newest_seconds, newest_nanos = -math.huge, 0
-	for _, name in host.list(".hx/log") or {} do
+	for _, name in files.optional(host.list(".hx/log")) or {} do
 		if name:match("%.json$") and not name:match("%-sub%-%d+%.json$") then
 			local epoch: string?, fraction: string? = name:match("^%d+%-%d+%-t(%d+)n(%d+)x%w+%.json$")
 			local seconds: number, nanos: number
 			if epoch and fraction then
 				seconds, nanos = tonumber(epoch) :: number, tonumber(fraction) :: number
 			else
-				local stat = host.stat(".hx/log/" .. name)
+				local stat = files.optional(host.stat(".hx/log/" .. name))
 				if not stat then
 					continue
 				end

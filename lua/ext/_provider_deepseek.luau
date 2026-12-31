@@ -119,6 +119,10 @@ function deepseek.parse(answer: any): any
 			for _, part in item.content do
 				if part.type == "output_text" then
 					table.insert(content, { type = "text", text = part.text })
+				elseif part.type == "refusal" then
+					error("DeepSeek refused: " .. tostring(part.refusal), 0)
+				else
+					error("DeepSeek: unsupported message part " .. tostring(part.type), 0)
 				end
 			end
 			table.insert(steps, { type = "model_output", content = content })
@@ -130,6 +134,8 @@ function deepseek.parse(answer: any): any
 			call.raw_arguments = item.arguments
 			table.insert(steps, call)
 			status = "requires_action"
+		else
+			error("DeepSeek: unsupported output item " .. tostring(item.type), 0)
 		end
 	end
 	return { status = status, steps = steps, usage = responses.usage(answer) }

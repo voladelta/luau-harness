@@ -250,6 +250,7 @@ int read_file_lua(lua_State* L, double deadline) {
     std::size_t limit = kMaxFile;
     if (!lua_isnoneornil(L, 2)) {
         luaL_checktype(L, 2, LUA_TTABLE);
+        check_options(L, 2, "host.read", {"beneath", "max_bytes"});
         lua_getfield(L, 2, "beneath");
         luaL_checktype(L, -1, LUA_TBOOLEAN);
         beneath = lua_toboolean(L, -1) != 0;
@@ -357,6 +358,7 @@ WriteCondition parse_write_condition(lua_State* L, int index) {
         return condition;
     }
     luaL_checktype(L, index, LUA_TTABLE);
+    check_options(L, index, "host.write", {"create_only", "expected_revision"});
     lua_getfield(L, index, "create_only");
     if (!lua_isnil(L, -1)) {
         luaL_checktype(L, -1, LUA_TBOOLEAN);
@@ -544,6 +546,7 @@ WalkOptions parse_walk_options(lua_State* L) {
     HX_ASSERT(L != nullptr);
     WalkOptions options;
     options.root = check_cstring(L, 1);
+    check_options(L, 2, "host.walk", {"glob", "depth"});
     options.depth = option(L, 2, "depth", kLongest);
     if (!std::isfinite(options.depth) || options.depth < 1 ||
         std::floor(options.depth) != options.depth) {
@@ -581,11 +584,11 @@ int walk_descend(lua_State* L, const char* root, const char* name, std::vector<W
     const int sub_fd =
         openat(stack.back().fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (sub_fd < 0) {
-        if (errno == EACCES || errno == EPERM || errno == ENOENT || errno == ENOTDIR ||
-            errno == ELOOP) {
+        const int error = errno;
+        if (error == ENOENT || error == ENOTDIR || error == ELOOP) {
             return 0;
         }
-        return fail(L, std::format("{}: {}", root, error_text()));
+        return fail(L, std::format("{}/{}{}: {}", root, rel, name, error_text(error)));
     }
     UniqueDir sub_dir(fdopendir(sub_fd));
     if (!sub_dir) {

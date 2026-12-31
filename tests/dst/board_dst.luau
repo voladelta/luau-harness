@@ -160,7 +160,7 @@ local function scenario_concurrent_peers(engine: any, sources: any, seed: number
 		sources = sources,
 		on_sh = function()
 			sh_calls += 1
-			return { out = "", code = 0, latency_ticks = 0 }
+			return { out = "", err = "fatal: not a git repository", code = 128, latency_ticks = 0 }
 		end,
 		on_post = make_peer_post_handler(engine, worker_results, fault_counter),
 	})

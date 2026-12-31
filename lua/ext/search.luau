@@ -19,6 +19,8 @@ type Options = {
 }
 
 local check = ext("_check")
+local check_options = ext("_options")
+local GREP_OPTIONS = { dir = "any", glob = "any", fixed = "any", ignore_case = "any", limit = "any" }
 local detected_ripgrep: boolean? = nil
 
 local function prefix_of(dir: string?): string
@@ -62,7 +64,7 @@ local function is_not_git_repo(result: { code: number, err: string }): boolean
 end
 
 local function listed(args: { string }, dir: string?, allow_not_repo: boolean): { string }?
-	local result = host.sh(args, { split = true, cwd = dir, timeout = M.seconds })
+	local result = host.sh(args, { split = true, cwd = dir, timeout = M.seconds, env = { LC_ALL = "C" } })
 	if result.timed_out then
 		error(("search.files: git ls-files timed out after %d s"):format(M.seconds), 0)
 	end
@@ -81,6 +83,10 @@ local function listed(args: { string }, dir: string?, allow_not_repo: boolean): 
 			detail = "exit " .. tostring(result.code)
 		end
 		error("search.files: git ls-files failed: " .. detail, 0)
+	end
+	local unopened = result.err:match("could not open directory [^\n]+")
+	if unopened then
+		error("search.files: git " .. unopened, 0)
 	end
 	local paths = {}
 	for _, path in result.out:split("\0") do
@@ -393,6 +399,7 @@ end
 function M.grep(pattern: string, options: Options?): { Match }
 	check("search.grep", pattern, 1, "pattern", "string")
 	check("search.grep", options, 2, "options", "table", true)
+	check_options("search.grep", options, GREP_OPTIONS)
 	local chosen: Options = options or {}
 	check("search.grep", chosen.dir, 2, "options.dir", "string", true)
 	check("search.grep", chosen.glob, 2, "options.glob", "string", true)

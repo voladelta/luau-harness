@@ -14,7 +14,7 @@ Everything Luau can do to the machine:
 | `host.cpus(list?)` | with no list, the CPUs this process may run on, as numbers. With a list of some of them, it pins the process, its threads and everything it starts to those for good: a later call raises, and a program it runs that asks for other CPUs (`sched_setaffinity`, as `taskset` and thread pinning do) is told yes and stays where it is |
 | `host.write(path, data)` | `true`, or `nil, error`; creates parent directories. A regular file is replaced by renaming a new one over it, so a failed write leaves the old content (a killed one can leave the new file beside it); the mode stays and a link stays a link, but owner, extended attributes and ACLs are not carried over. A device, a FIFO, a file with other hard links, a dangling link, or a file in a directory that refuses a new file is written in place; waiting for a FIFO's reader, or for room, ends as `host.read`'s waits do |
 | `host.list(dir)` | sorted names, directories ending in `/`, or `nil, error` |
-| `host.walk(dir, {glob=, depth=})` | every entry under `dir`, as sorted paths relative to it, directories ending in `/`, or `nil, error`. A `.git` directory is left out, links are not followed, and `.gitignore` is not read (`rg --files` honours it). `depth` 1 is `dir`'s own entries. A `glob` with a `/` is matched against the whole path, where `*` and `?` stay inside a directory and `**` is any number of them, more than none at the end; one without a `/` is matched against the name, at any depth. More than 100,000 entries is an error |
+| `host.walk(dir, {glob=, depth=})` | every entry under `dir`, as sorted paths relative to it, directories ending in `/`, or `nil, error`. A `.git` directory is left out, links are not followed, and `.gitignore` is not read (`rg --files` honours it). `depth` 1 is `dir`'s own entries. A `glob` with a `/` is matched against the whole path, where `*` and `?` stay inside a directory and `**` is any number of them, more than none at the end; one without a `/` is matched against the name, at any depth. A directory below `dir` that cannot be read is an error that names it, and so is more than 100,000 entries |
 | `host.stat(path)` | `{type, size, mtime, mode, target, revision}`, or `nil, error`: `type` is `"file"`, `"dir"`, `"link"`, `"fifo"`, `"socket"` or `"device"`, of the path itself, as a link is not followed; `mtime` is in seconds since the epoch; `mode` is the permission bits as octal text, `"644"`; `target` is where a link points; `revision` is an opaque string identifying the file and its current size, modification and change timestamps |
 | `host.clip(text, limit)` | `text` when it is at most `limit` bytes; otherwise `head, tail`, at most `limit // 2` bytes from each end. Each is cut at a line when that keeps more than half of it, and otherwise never inside a UTF-8 character; `host.sh` cuts a long output the same way |
 | `host.load(source, name, env)` | a function, or `nil, error` |
@@ -51,6 +51,9 @@ Two rules hold across all of them:
 - **A time limit reaches blocking calls.** Inside `host.timed`, `post`, `sh` and `sleep` give up when the limit
   passes, and so do `read` and `write` waiting on a FIFO or a device; limits nest. `wait` returns two
   seconds before the deadline.
+
+An options table is checked by name: a primitive raises on an option it does not take, so a misspelled one is not
+ignored.
 
 `json.encode` writes object keys in sorted order, so equal values always produce the same bytes. With `indent`,
 from 1 to 16 spaces, it writes one member per line, as Python's `json.dumps(value, indent=N, sort_keys=True)` does.

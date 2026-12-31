@@ -5,6 +5,7 @@
 #include <sys/types.h>
 
 #include <csignal>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,6 +38,8 @@ int fail(lua_State* L, std::string_view message);
 int fail_errno(lua_State* L, std::string_view path);
 const char* check_cstring(lua_State* L, int idx);
 double option(lua_State* L, int idx, const char* name, double fallback);
+void check_options(lua_State* L, int idx, const char* function,
+                   std::initializer_list<std::string_view> names);
 double duration(double seconds);
 double within_limit(double deadline, double seconds);
 const char* stop_error(int sig);

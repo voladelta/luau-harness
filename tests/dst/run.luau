@@ -117,6 +117,7 @@ local board = load_mod("tests/dst/board_dst.luau")
 local climb = load_mod("tests/dst/climb_dst.luau")
 local providers = load_mod("tests/dst/providers_dst.luau")
 local workspace = load_mod("tests/dst/workspace_dst.luau")
+local fail_loud = load_mod("tests/dst/fail_loud_dst.luau")
 
 local seeds: { number } = {}
 if opts.single_seed then
@@ -165,6 +166,11 @@ if not opts.suite or opts.suite == "workspace" then
 	local r = workspace.run(engine, sources, seeds)
 	print(("dst: workspace ok (%d seeds, %d ops, %d faults, %.1fs virtual)"):format(
 		r.passed, r.total_ops, r.total_faults, r.total_virtual_secs))
+end
+
+if not opts.suite or opts.suite == "fail_loud" then
+	local checks = fail_loud.run(engine, sources, seeds[1])
+	print(("dst: fail_loud ok (%d checks)"):format(checks))
 end
 
 print(("dst: all passed in %.2fs real"):format(os.clock() - started))

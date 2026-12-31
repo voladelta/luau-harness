@@ -7,6 +7,7 @@ type Step = {
 	id: string?,
 	name: string?,
 	arguments: any,
+	arguments_error: string?,
 	call_id: string?,
 	result: { Part }?,
 	is_error: boolean?,

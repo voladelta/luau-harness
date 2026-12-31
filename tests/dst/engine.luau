@@ -284,6 +284,19 @@ local function glob_to_pattern(glob: string): string
 	return table.concat(out)
 end
 
+local function reject_unknown_options(fname: string, opts: { [string]: any }?, names: { string })
+	assert(opts == nil or type(opts) == "table", fname .. ": table expected")
+	for name in opts or {} do
+		if not table.find(names, name) then
+			error(("%s: unknown option %q; it takes %s"):format(fname, tostring(name), table.concat(names, ", ")), 0)
+		end
+	end
+end
+
+local SH_OPTIONS = {
+	"timeout", "input", "cwd", "env", "read", "write", "inert", "hangup", "split", "network",
+}
+
 function M.new(config: SimConfig)
 	local rng = new_rng(config.seed)
 	local tick_secs = 0.01
@@ -901,11 +914,13 @@ function M.new(config: SimConfig)
 	end
 
 	sim_host.read = function(path: string, opts: { [string]: any }?): (string?, string?)
+		reject_unknown_options("host.read", opts, { "beneath", "max_bytes" })
 		check_proc_interrupts(current_proc)
 		return vfs_read(path, opts)
 	end
 
 	sim_host.write = function(path: string, data: string, opts: { [string]: any }?): (boolean?, string?)
+		reject_unknown_options("host.write", opts, { "create_only", "expected_revision" })
 		check_proc_interrupts(current_proc)
 		if opts ~= nil then
 			local norm = resolve_path(path)
@@ -936,6 +951,7 @@ function M.new(config: SimConfig)
 	end
 
 	sim_host.walk = function(dir: string, opts: { [string]: any }?): ({ string }?, string?)
+		reject_unknown_options("host.walk", opts, { "glob", "depth" })
 		return vfs_walk(dir, opts)
 	end
 
@@ -953,6 +969,7 @@ function M.new(config: SimConfig)
 	end
 
 	sim_host.post = function(endpoint: string, body: string, opts: { [string]: any }?): (any, any, any)
+		reject_unknown_options("host.post", opts, { "timeout", "model", "boundary" })
 		local proc = current_proc
 		check_proc_interrupts(proc)
 		local reply: PostReply = if config.on_post
@@ -985,6 +1002,7 @@ function M.new(config: SimConfig)
 	end
 
 	sim_host.sh = function(command: any, opts: { [string]: any }?): { [string]: any }
+		reject_unknown_options("host.sh", opts, SH_OPTIONS)
 		local proc = current_proc
 		check_proc_interrupts(proc)
 		local reply: ShReply? = nil
@@ -1100,6 +1118,7 @@ function M.new(config: SimConfig)
 		local child_cwd = parent.cwd
 		local child_tmp = parent.tmpdir
 		if opts then
+			reject_unknown_options("host.spawn", opts, { "cwd", "inherit_grants" })
 			if opts.inherit_grants == false and not sandboxed then
 				error("host.spawn: dropping grants requires the sandbox", 0)
 			end

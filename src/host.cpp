@@ -75,6 +75,34 @@ double option(lua_State* L, int idx, const char* name, double fallback) {
     return value;
 }
 
+void check_options(lua_State* L, int idx, const char* function,
+                   std::initializer_list<std::string_view> names) {
+    HX_ASSERT(idx > 0);
+    HX_ASSERT(names.size() > 0);
+    if (lua_isnoneornil(L, idx)) {
+        return;
+    }
+    luaL_checktype(L, idx, LUA_TTABLE);
+    lua_pushnil(L);
+    while (lua_next(L, idx) != 0) {
+        lua_pop(L, 1);
+        const bool text = lua_type(L, -1) == LUA_TSTRING;
+        const std::string_view name = text ? lua_tostring(L, -1) : luaL_typename(L, -1);
+        if (text && std::ranges::contains(names, name)) {
+            continue;
+        }
+        std::string known;
+        for (const std::string_view each : names) {
+            known += known.empty() ? "" : ", ";
+            known += each;
+        }
+        const std::string message =
+            std::format("{}: unknown option {}; it takes {}", function, name, known);
+        lua_pushlstring(L, message.data(), message.size());
+        lua_error(L);
+    }
+}
+
 double duration(double seconds) {
     return seconds > 0 ? std::min(seconds, kLongest) : 0.0;
 }
@@ -684,6 +712,7 @@ int Host::l_post(lua_State* L) {
     const std::string_view name = check_cstring(L, 1);
     const Endpoint& endpoint = find_post_endpoint(L, host.config_, name);
     luaL_checktype(L, 2, LUA_TSTRING);
+    check_options(L, 3, "host.post", {"timeout", "model", "boundary"});
     double timeout_secs = within_limit(host.deadline_, option(L, 3, "timeout", 600));
     raise_if_signaled(L);
     if (endpoint.key.empty() && !endpoint.key_env.empty()) {
@@ -910,6 +939,7 @@ SpawnOptions parse_spawn_options(lua_State* L, const HostConfig& config, bool sa
     if (!lua_istable(L, 1)) {
         return opts;
     }
+    check_options(L, 1, "host.spawn", {"cwd", "inherit_grants"});
     lua_getfield(L, 1, "inherit_grants");
     if (!lua_isnil(L, -1)) {
         luaL_checktype(L, -1, LUA_TBOOLEAN);

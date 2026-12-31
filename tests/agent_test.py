@@ -3333,6 +3333,43 @@ end
         self.assertEqual(read(target), "old")
         self.assertEqual(sorted(os.listdir(self.project)), ["ro.txt", "s.luau"])
 
+    def test_a_walk_names_the_directory_it_cannot_read(self):
+        become = self.as_ordinary_user()
+        locked = os.path.join(self.project, "sub", "locked")
+        os.makedirs(locked)
+        os.chmod(locked, 0o700 if os.geteuid() == 0 else 0)
+        with open(os.path.join(self.project, "s.luau"), "w") as f:
+            f.write("print(host.walk('.'))\nprint(#host.walk('.', {depth = 1}))\n")
+        try:
+            done = subprocess.run([*become, HX, "--run", "s.luau"], cwd=self.project, env=self.env(TMPDIR=self.home),
+                                  capture_output=True, text=True, timeout=60)
+        finally:
+            os.chmod(locked, 0o700)
+        self.assertEqual((done.returncode, done.stdout), (0, "nil\t./sub/locked: Permission denied\n2\n"), done.stderr)
+
+    def test_a_primitive_rejects_an_option_it_does_not_take(self):
+        script = ("print(pcall(host.sh, 'true', {timeout_secs = 1}))\n"
+                  "print(pcall(host.read, 'a', {max = 1}))\n"
+                  "print(pcall(host.write, 'a', 'b', {create = true}))\n"
+                  "print(pcall(host.walk, '.', {'*.py'}))\n"
+                  "print(pcall(host.post, 'exa', '{}', {timeouts = 1}))\n"
+                  "print(pcall(host.spawn, {dir = '.'}, print))\n"
+                  "print(pcall(json.encode, {}, {indents = 2}))\n"
+                  "print(host.stat('a'))\n"
+                  "print(pcall(host.walk, '.', '*.py'))\n"
+                  "print(pcall(host.sh, 'true', 5))\n"
+                  "print(pcall(host.post, 'exa', '{}', 5))\n")
+        done = self.run_hx("--run", "-", stdin=script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertEqual(len(lines), 11, done.stdout)
+        for line, name in zip(lines, ("host.sh", "host.read", "host.write", "host.walk", "host.post", "host.spawn",
+                                      "json.encode")):
+            self.assertRegex(line, rf"^false\t.*{name}: unknown option")
+        self.assertTrue(lines[7].startswith("nil\t"), lines[7])
+        for line in lines[8:]:
+            self.assertRegex(line, r"^false\t.*table expected")
+
     def test_a_trust_root_out_of_reach_does_not_stop_hx(self):
         become = self.as_ordinary_user()
         locked = os.path.join(self.root, "locked")

@@ -37,6 +37,7 @@ local Results = {
 function M.search(query: string, options: SearchOptions?)
 	check("web.search", query, 1, "query", "string")
 	check("web.search", options, 2, "options", "table", true)
+	http.options("web.search", options, { count = "any", content = "boolean" })
 	local given: SearchOptions = options or {}
 	if query:match("^%s*$") or #query > 2000 then
 		error("web.search: the query must be 1 to 2000 bytes and not all spaces", 0)
@@ -75,7 +76,10 @@ function M.fetch(url: string): string
 		error(("web.fetch: Exa could not read %s: %s"):format(url, text_of(failure.tag) or "it gave no reason"), 0)
 	end
 	local title = text_of(page.title) or ""
-	local content = text_of(page.text) or ""
+	if type(page.text) ~= "string" then
+		error(("web.fetch: Exa returned no text for %s"):format(url), 0)
+	end
+	local content: string = page.text
 	if title ~= "" and not content:sub(1, 500):find(title, 1, true) then
 		content = "# " .. title .. "\n\n" .. content
 	end

@@ -597,6 +597,9 @@ struct ShOptions {
 ShOptions parse_sh_options(lua_State* L, double deadline, const std::vector<Rule>& system_rules) {
     HX_ASSERT(L != nullptr);
     ShOptions opts;
+    check_options(
+        L, 2, "host.sh",
+        {"timeout", "input", "cwd", "env", "read", "write", "inert", "hangup", "split", "network"});
     opts.command = command_of(L);
     opts.timeout_secs = within_limit(deadline, option(L, 2, "timeout", 120));
     opts.wall = narrower_wall(L, 2, system_rules);

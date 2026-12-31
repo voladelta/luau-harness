@@ -29,6 +29,28 @@ local function make_extractor(fname: string, key: any, optional: boolean?): (any
 	error(("data.%s: argument 2 (key) must be a string or function, not %s"):format(fname, type(key)), 0)
 end
 
+local function require_key(fname: string, rows: { any }, key: any)
+	if key == nil or type(key) == "function" or #rows == 0 then
+		return
+	end
+	for _, row in rows do
+		if type(row) == "table" and row[key] ~= nil then
+			return
+		end
+	end
+	local first = rows[1]
+	if type(first) ~= "table" then
+		error(("data.%s: rows must be tables to have the key %q; row 1 is a %s"):format(fname, tostring(key), type(first)), 0)
+	end
+	local names: { string } = {}
+	for name in first do
+		table.insert(names, tostring(name))
+	end
+	table.sort(names)
+	error(("data.%s: no row has the key %q; row 1 has %s"):format(fname, tostring(key),
+		if #names > 0 then table.concat(names, ", ", 1, math.min(#names, 20)) else "none"), 0)
+end
+
 local function is_missing(value: any): boolean
 	return value == nil or value == json_null or value ~= value
 end
@@ -184,6 +206,11 @@ function M.filter(rows: { any }, pred: any): { any }
 	if ptype ~= "function" and ptype ~= "table" then
 		error(("data.filter: argument 2 (pred) must be a function or table, not %s"):format(ptype), 0)
 	end
+	if ptype == "table" then
+		for key in pred do
+			require_key("filter", rows, key)
+		end
+	end
 	local out: { any } = {}
 	local out_count = 0
 	if ptype == "function" then
@@ -220,6 +247,9 @@ function M.map(rows: { any }, fn: any): { any }
 	local ftype = type(fn)
 	if ftype ~= "function" and ftype ~= "string" and ftype ~= "number" and ftype ~= "table" then
 		error(("data.map: argument 2 (fn) must be a function, string, number or table, not %s"):format(ftype), 0)
+	end
+	for _, key in if ftype == "table" then fn else { fn } do
+		require_key("map", rows, key)
 	end
 	local row_count = #rows
 	local out: { any } = table.create(row_count)
@@ -264,6 +294,7 @@ local map_mt = table.freeze({ __map = true })
 function M.group_by(rows: { any }, key: any): { [any]: { any } }
 	check("data.group_by", rows, 1, "rows", "table")
 	local extract = make_extractor("group_by", key, false)
+	require_key("group_by", rows, key)
 	local groups: { [any]: { any } } = {}
 	local row_count = #rows
 	local key_type = val_type(key)
@@ -302,6 +333,7 @@ end
 function M.count_by(rows: { any }, key: any?): { [any]: number }
 	check("data.count_by", rows, 1, "rows", "table")
 	local extract = make_extractor("count_by", key, true)
+	require_key("count_by", rows, key)
 	local counts: { [any]: number } = {}
 	for i = 1, #rows do
 		local k = extract(rows[i], i)
@@ -330,6 +362,7 @@ type SortEntry = { row: any, key: any, index: number }
 
 local function decorate_sort_rows(rows: { any }, key: any?): { SortEntry }
 	local extract = make_extractor("sort_by", key, true)
+	require_key("sort_by", rows, key)
 	local row_count = #rows
 	local decorated: { SortEntry } = tbl_create(row_count) :: { SortEntry }
 	local key_type = val_type(key)
@@ -414,6 +447,7 @@ end
 function M.unique(rows: { any }, key: any?): { any }
 	check("data.unique", rows, 1, "rows", "table")
 	local extract = make_extractor("unique", key, true)
+	require_key("unique", rows, key)
 	local seen: { [any]: boolean } = {}
 	local seen_nil = false
 	local out: { any } = {}
@@ -439,17 +473,19 @@ end
 function M.stats(rows: { any }, key: any?): { count: number, sum: number, min: number?, max: number?, mean: number? }
 	check("data.stats", rows, 1, "rows", "table")
 	local extract = make_extractor("stats", key, true)
+	require_key("stats", rows, key)
 	local count, sum = 0, 0
 	local min_v: number?, max_v: number? = nil, nil
 	for i = 1, #rows do
 		local v = extract(rows[i], i)
-		local n: number? = nil
-		if type(v) == "number" then
-			n = v
-		elseif type(v) == "string" and v ~= "" and not string.find(v, "[xX]") then
-			n = tonumber(v)
-		end
-		if n ~= nil and n == n and n ~= math.huge and n ~= -math.huge then
+		if not is_missing(v) and v ~= "" then
+			local n = if type(v) == "number" then v
+				elseif type(v) == "string" and not string.find(v, "[xX]") then tonumber(v)
+				else nil
+			if n == nil or n ~= n or n == math.huge or n == -math.huge then
+				error(("data.stats: row %d holds %s, not a finite number; filter it out or give a key function")
+					:format(i, if type(v) == "string" then ("%q"):format(v) else format_value(v)), 0)
+			end
 			count += 1
 			sum += n
 			if min_v == nil or n < min_v then

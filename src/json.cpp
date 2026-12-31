@@ -18,6 +18,7 @@
 
 #include <yyjson.h>
 
+#include "host_internal.h"
 #include "lua.h"
 #include "lualib.h"
 #include "sys.h"
@@ -622,6 +623,7 @@ double indent_option(lua_State* L, int idx) {
         return 0;
     }
     luaL_checktype(L, idx, LUA_TTABLE);
+    check_options(L, idx, "json.encode", {"indent"});
     lua_getfield(L, idx, "indent");
     const double value = lua_isnil(L, -1) ? 0 : luaL_checknumber(L, -1);
     lua_pop(L, 1);

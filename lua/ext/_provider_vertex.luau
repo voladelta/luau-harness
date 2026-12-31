@@ -145,9 +145,11 @@ function vertex.reply(text: string): any
 			end
 		end
 	end
-	if reason == "MAX_TOKENS" then
+	if not reason then
+		error("Vertex AI: the stream ended without a finish reason", 0)
+	elseif reason == "MAX_TOKENS" then
 		status = "incomplete"
-	elseif reason and reason ~= "STOP" then
+	elseif reason ~= "STOP" then
 		error("Vertex AI stopped generation: " .. reason, 0)
 	end
 	return {

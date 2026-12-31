@@ -86,7 +86,7 @@ function chatsub.reply(text: string, request: any?): any
 				"Unexpected ChatGPT tool")
 			assert(not seen[step.id], "Duplicate ChatGPT call")
 			assert(step.arguments and (step.name ~= "lua" or type(step.arguments.code) == "string"),
-				"Invalid ChatGPT function arguments")
+				"Invalid ChatGPT function arguments" .. (if step.arguments_error then ": " .. step.arguments_error else ""))
 			seen[step.id] = true
 			status = "requires_action"
 		elseif item.type == "message" then

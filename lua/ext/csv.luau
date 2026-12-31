@@ -8,6 +8,8 @@ local tbl_create, tbl_concat, tbl_sort, tbl_insert = table.create, table.concat,
 local val_type, to_number, to_string, math_huge = type, tonumber, tostring, math.huge
 
 local check = ext("_check")
+local check_options = ext("_options")
+local json_null = json.null
 
 local function check_delimiter(fname: string, value: unknown): string
 	if value == nil then
@@ -44,6 +46,7 @@ type Options = { headers: boolean?, delimiter: string?, numbers: boolean? }
 
 local function parse_options(fn: string, opts: Options?): (string, boolean, boolean)
 	check("csv." .. fn, opts, 2, "opts", "table", true)
+	check_options("csv." .. fn, opts, { headers = "any", delimiter = "any", numbers = "any" })
 	local options: Options = opts or {}
 	if options.headers ~= nil and val_type(options.headers) ~= "boolean" then
 		error(("csv.%s: headers must be a boolean, not %s"):format(fn, val_type(options.headers)), 0)
@@ -253,7 +256,7 @@ local function is_sequence(t: { [any]: any }): boolean
 end
 
 local function format_cell(value: any, quote_pattern: string, plain_scalar_safe: boolean): string
-	if value == nil then
+	if value == nil or value == json_null then
 		return ""
 	end
 	local kind = val_type(value)
@@ -263,14 +266,21 @@ local function format_cell(value: any, quote_pattern: string, plain_scalar_safe:
 		end
 		return value
 	end
+	if kind ~= "number" and kind ~= "boolean" then
+		error(("csv.encode: a %s cannot be a cell; turn it into text first"):format(kind), 0)
+	end
 	local s = to_string(value)
-	if plain_scalar_safe and (kind == "number" or kind == "boolean") then
+	if plain_scalar_safe then
 		return s
 	end
 	if str_find(s, quote_pattern) then
 		return '"' .. (str_gsub(s, '"', '""')) .. '"'
 	end
 	return s
+end
+
+local function is_blank(value: any): boolean
+	return value == nil or value == json_null or value == ""
 end
 
 local function encode_row(
@@ -281,7 +291,7 @@ local function encode_row(
 	plain_scalar_safe: boolean,
 	scratch: { string }
 ): string
-	if count == 1 and (cells[1] == nil or to_string(cells[1]) == "") then
+	if count == 1 and is_blank(cells[1]) then
 		return '""'
 	end
 	for i = 1, count do
@@ -293,9 +303,6 @@ end
 type EncodeOptions = { headers: (boolean | { string })?, delimiter: string? }
 
 local function encode_record_columns(rows: { any }, row_count: number, headers_opt: (boolean | { string })?): { string }
-	if val_type(headers_opt) == "table" then
-		return headers_opt :: { string }
-	end
 	local seen: { [string]: boolean } = {}
 	local cols: { string } = {}
 	for i = 1, row_count do
@@ -304,11 +311,22 @@ local function encode_record_columns(rows: { any }, row_count: number, headers_o
 			error(("csv.encode: row %d must be a table, not %s"):format(i, val_type(row)), 0)
 		end
 		for k in row do
-			if val_type(k) == "string" and not seen[k] then
+			if val_type(k) ~= "string" then
+				error(("csv.encode: row %d has the key %s; the keys of a record are column names"):format(i, to_string(k)), 0)
+			end
+			if not seen[k] then
 				seen[k] = true
 				tbl_insert(cols, k)
 			end
 		end
+	end
+	if val_type(headers_opt) == "table" then
+		for _, name in headers_opt :: { string } do
+			if not seen[name] then
+				error(("csv.encode: no row has the column %q"):format(to_string(name)), 0)
+			end
+		end
+		return headers_opt :: { string }
 	end
 	tbl_sort(cols)
 	return cols
@@ -335,12 +353,9 @@ local function encode_records(
 		local col1 = cols[1]
 		for i = 1, row_count do
 			local row = rows[i]
-			if val_type(row) ~= "table" then
-				error(("csv.encode: row %d must be a table, not %s"):format(i, val_type(row)), 0)
-			end
 			local v = row[col1]
 			line_count += 1
-			if v == nil or to_string(v) == "" then
+			if is_blank(v) then
 				lines[line_count] = '""'
 			else
 				lines[line_count] = format_cell(v, quote_pattern, plain_scalar_safe)
@@ -349,9 +364,6 @@ local function encode_records(
 	else
 		for i = 1, row_count do
 			local row = rows[i]
-			if val_type(row) ~= "table" then
-				error(("csv.encode: row %d must be a table, not %s"):format(i, val_type(row)), 0)
-			end
 			for j = 1, col_count do
 				scratch[j] = format_cell(row[cols[j]], quote_pattern, plain_scalar_safe)
 			end
@@ -365,6 +377,7 @@ end
 function M.encode(rows: { any }, opts: EncodeOptions?): string
 	check("csv.encode", rows, 1, "rows", "table")
 	check("csv.encode", opts, 2, "opts", "table", true)
+	check_options("csv.encode", opts, { headers = "any", delimiter = "any" })
 	local options: EncodeOptions = opts or {}
 	local delimiter = check_delimiter("encode", options.delimiter)
 	local headers_opt = options.headers
@@ -398,6 +411,9 @@ function M.encode(rows: { any }, opts: EncodeOptions?): string
 			local row = rows[i]
 			if val_type(row) ~= "table" then
 				error(("csv.encode: row %d must be a table, not %s"):format(i, val_type(row)), 0)
+			end
+			if not is_sequence(row) then
+				error(("csv.encode: row %d must be a list without gaps, as row 1 is"):format(i), 0)
 			end
 			line_count += 1
 			lines[line_count] = encode_row(row, #row, delimiter, quote_pattern, plain_scalar_safe, scratch)

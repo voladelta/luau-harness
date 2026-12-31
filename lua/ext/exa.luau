@@ -47,6 +47,7 @@ local function parse_deep_options(query: string, objective: string, options: Dee
 	http.check("exa.deep", query, 1, "query", "string")
 	http.check("exa.deep", objective, 2, "objective", "string")
 	http.check("exa.deep", options, 3, "options", "table", true)
+	http.options("exa.deep", options, { queries = "any", schema = "any", count = "any" })
 	local given: DeepOptions = options or {}
 	if query:match("^%s*$") then
 		error("exa.deep: the query is empty", 0)

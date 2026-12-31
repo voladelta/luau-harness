@@ -166,7 +166,8 @@ Some habits of the model are handled in the loop rather than left to the prompt:
 retried like a busy server; a function called by its name as if it were a tool gets an error that says it is a
 function and how code sent to `lua` calls it; a task that runs out of replies gets one more, to report where it
 stands; and a model that answers while its agents are still at work is told once that its answer would end them half
-way. For notes to the model that need no code, write `.hx/prompt.md`.
+way. For notes to the model that need no code, write `.hx/prompt.md`. When that file, or a project extension, exists but
+cannot be read, hx raises rather than going on without it.
 
 ## The request
 

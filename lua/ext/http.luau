@@ -3,6 +3,9 @@
 
 local M = {}
 
+local check_options = ext("_options")
+local OPTIONS = { method = "any", headers = "any", body = "any", json = "any", timeout = "any" }
+
 local largest_body = 64 * 1024 * 1024
 local too_large = "larger than 64 MiB"
 local seq = 0
@@ -73,6 +76,7 @@ end
 
 local function parse_request_options(options: Options?): (number, string?, string?, { [string]: string })
 	check(options, "options", "table")
+	check_options("http.request", options, OPTIONS)
 	local opts: Options = options or {}
 	check(opts.method, "method", "string")
 	check(opts.headers, "headers", "table")
@@ -185,6 +189,9 @@ function M.request(url: string, options: Options?): { status: number, headers: {
 	local rm_ok, rm_result = pcall(host.sh, rm_cmd)
 	if rm_ok and type(rm_result) == "table" and rm_result.code == 0 then
 		stale = {}
+	else
+		host.log("  http: could not remove temporary files: "
+			.. (if type(rm_result) == "table" then tostring(rm_result.out) else tostring(rm_result)))
 	end
 	if not ok then
 		error(if display == url then result else "http.request " .. display .. ": request failed", 0)

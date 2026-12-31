@@ -53,6 +53,8 @@ number.
 
 ### `climb.run(options?)`
 
+`climb.init` and `climb.run` raise on an option they do not take.
+
 Runs single-agent relays (`workers = 1`) or asynchronous parallel swarms (`workers > 1`).
 
 | Field | Default | Description |

@@ -2,6 +2,17 @@
 
 local M = {}
 
+function M.is_not_found(err: string?): boolean
+	return type(err) == "string" and err:find("No such file or directory", 1, true) ~= nil
+end
+
+function M.optional<T>(value: T?, err: string?): T?
+	if value == nil and not M.is_not_found(err) then
+		error(tostring(err), 0)
+	end
+	return value
+end
+
 function M.resolve(absolute: string, limit: number?): (string, { type: string, mtime: number, revision: string, target: string? }?)
 	local pending = absolute:split("/")
 	local resolved, hops, index = "", 0, 1

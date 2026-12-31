@@ -57,6 +57,8 @@ which writes `provenance = "host"` pins (`verified = true` by default) and is no
 Keys and topics must be 1–64 bytes containing only `[A-Za-z0-9._-]` with no `.`, `..` or `..`
 substring. `reply_to` and `since` accept up to 128 bytes with the same character rules.
 
+Every options table raises on a name it does not take.
+
 ## Options and limits
 
 Pass an optional table to `board.bind(M, options?)`:

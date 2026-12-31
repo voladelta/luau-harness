@@ -573,6 +573,26 @@ local function run_crash_resume_scenario(engine: any, sources: any, seed: number
 			("seed=%d: resumed best eval mismatch"):format(seed))
 		assert(sim.stats().active_children == 0, ("seed=%d: leaked children after resumed run"):format(seed))
 
+		local wait = sim.host.wait
+		local garbled = 0
+		sim.host.wait = function(...: any): (any, any, any)
+			local id, returned, text = wait(...)
+			local payload: any = if returned == true and type(text) == "string" then real_json.decode(text) else nil
+			if type(payload) == "table" and payload.turns ~= nil then
+				garbled += 1
+				return id, returned, "not json"
+			end
+			return id, returned, text
+		end
+		climb2.run({ workers = 1, swarm_mode = "isolated", max_legs = 1, referee = false, apply = false })
+		sim.host.wait = wait
+		assert(garbled == 1, ("seed=%d: expected one garbled worker result, got %d"):format(seed, garbled))
+		assert(table.concat(sim.logs, "\n"):find("the worker's result is not JSON", 1, true) ~= nil,
+			("seed=%d: a garbled worker result was not reported"):format(seed))
+		local ok_opt, err_opt = pcall(climb2.run, { worker = 1 })
+		assert(not ok_opt and tostring(err_opt):find('climb.run: unknown option "worker"', 1, true) ~= nil,
+			("seed=%d: climb.run took an unknown option: %s"):format(seed, tostring(err_opt)))
+
 		local saved_state = assert(sim.vfs.read("/sim/project/.hx/climb/state.json"))
 		assert(sim.vfs.write("/sim/project/.hx/climb/state.json", '{"corrupt_state":', true))
 		local ok_st, err_st = pcall(climb2.status)

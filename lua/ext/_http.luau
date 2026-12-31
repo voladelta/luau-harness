@@ -24,6 +24,7 @@ function M.message(text: string?): string
 end
 
 M.check = ext("_check")
+M.options = ext("_options")
 M.clip = ext("_format").clip
 
 function M.text_of(value: unknown, keep_empty: boolean?): string?
@@ -53,6 +54,9 @@ function M.sources(rows: unknown, web: boolean): { Source }
 	local sources: { Source } = {}
 	if type(rows) == "table" then
 		for _, row in rows :: { { [string]: unknown } } do
+			if type(row) ~= "table" then
+				error("search results hold a " .. type(row) .. " where a source belongs", 0)
+			end
 			table.insert(sources, {
 				title = M.text_of(row.title) or "",
 				url = M.text_of(row.url) or "",

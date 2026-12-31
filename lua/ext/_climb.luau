@@ -1,5 +1,8 @@
 --!strict
 
+local load_options: () -> any = assert(host.load(host.extensions._options, "=hx/ext/_options"))
+local check_options: typeof(require("./_options")) = load_options()
+
 export type Direction = "minimize" | "maximize"
 export type SwarmMode = "greedy" | "isolated"
 export type HintTier = "tight" | "medium" | "bold"
@@ -1492,16 +1495,16 @@ local function text_from_reply(reply: any): string
 	return table.concat(parts, "\n")
 end
 
-local function decode_stateless_reply(ok: boolean, raw: string): (string?, UsageCounts?)
+local function decode_stateless_reply(ok: boolean, raw: string): (string?, UsageCounts?, string?)
 	if not ok then
-		return nil, nil
+		return nil, nil, raw
 	end
 	local payload = decode_table(raw)
 	if not payload then
-		return nil, nil
+		return nil, nil, "its result is not JSON"
 	end
 	local usage: UsageCounts? = if type(payload.usage) == "table" then (payload.usage :: any) else nil
-	return tostring(payload.text or ""), usage
+	return tostring(payload.text or ""), usage, nil
 end
 
 function climb.is_code_write_lua(code: string): boolean
@@ -1910,8 +1913,26 @@ local function build_init_plan(opts: { [string]: any }, keep: { string }, direct
 	return plan
 end
 
+local INIT_OPTIONS = {
+	keep = "any", eval = "any", direction = "any", goal = "string", unit = "string", hint_first_leg = "boolean",
+	targets = "table", min_score = "number", max_score = "number", eval_timeout_secs = "any", eval_network = "any",
+	eval_env = "any", state_dir = "any", rates = "table",
+	max_requests = "number", max_output_tokens = "number", max_seconds = "number", budget_usd = "number",
+	leg_max_requests = "number", leg_max_output_tokens = "number", leg_max_seconds = "number", leg_budget_usd = "number",
+}
+local RUN_OPTIONS = {
+	workers = "number", swarm_mode = "string", models = "any", effort = "string", referee_model = "string",
+	referee_effort = "string", referee = "boolean", plateau_threshold = "number", referee_wall_secs = "number",
+	min_calls_before_referee = "number", context_window = "number", seed_dirs = "table", eval_network = "any",
+	eval_env = "any", max_concurrent_evals = "any", apply = "boolean", state_dir = "any", rates = "table",
+	max_legs = "number", max_requests = "number", max_output_tokens = "number", max_seconds = "number",
+	budget_usd = "number", leg_max_requests = "number", leg_max_output_tokens = "number", leg_max_seconds = "number",
+	leg_budget_usd = "number",
+}
+
 local function climb_init(M: any, opts: { [string]: any })
 	assert(type(opts) == "table", "climb.init expects an options table")
+	check_options("climb.init", opts, INIT_OPTIONS)
 	local state_dir = normalize_state_dir(opts.state_dir)
 	local keep = parse_init_keep(opts.keep)
 	assert(type(opts.eval) == "string" and trim(opts.eval) ~= "", "climb.init: eval command is required")
@@ -2037,9 +2058,8 @@ local function parse_run_models(M: any, raw_models: any): { string }
 		table.insert(models, raw_models)
 	elseif type(raw_models) == "table" then
 		for _, m in raw_models do
-			if type(m) == "string" and m ~= "" then
-				table.insert(models, m)
-			end
+			assert(type(m) == "string" and m ~= "", "climb.run: models must be model IDs")
+			table.insert(models, m)
 		end
 	end
 	if #models == 0 then
@@ -2516,14 +2536,18 @@ local function poll_eval_requests(ctx: RunContext, leg: ActiveLeg, ipc: string, 
 		if not req_id or leg.claimed_reqs[req_id] then
 			continue
 		end
-		local raw_req = host.read(ipc .. "/" .. name)
-		if not raw_req then
+		local raw_req, read_err = host.read(ipc .. "/" .. name)
+		if not raw_req and is_not_found(read_err) then
 			continue
 		end
 		leg.claimed_reqs[req_id] = true
 		claimed_any = true
-		local req = decode_table(raw_req)
+		local req = if raw_req then decode_table(raw_req) else nil
 		if not req then
+			write_json_atomic(ipc .. "/resp-" .. req_id .. ".json", {
+				ok = false,
+				error = if raw_req then "the evaluation request is not JSON" else tostring(read_err),
+			})
 			continue
 		end
 		local ok_stage, cand_dir = pcall(function(): string
@@ -2590,9 +2614,13 @@ local function poll_leg_telemetry(
 		return false
 	end
 	ipc_state.last_tel_rev = tel_rev
-	local tel_raw = host.read(tel_path)
+	local tel_raw, tel_err = host.read(tel_path)
 	local tel = if tel_raw then decode_table(tel_raw) else nil
 	if not tel then
+		if not is_not_found(tel_err) then
+			host.log(("climb: warning: leg %02d telemetry is unreadable, so its usage is out of date: %s"):format(
+				leg.leg_number, tel_err or "not JSON"))
+		end
 		return false
 	end
 	if type(tel.live_context_tokens) == "number" then
@@ -2638,7 +2666,10 @@ local function maybe_poll_leg_ipc(ctx: RunContext, leg: ActiveLeg): boolean
 	local activity = false
 	if leg.ipc.phase == "connecting" then
 		local ptr = leg.work_dir .. "/.climb-ipc-ptr"
-		local raw = host.read(ptr)
+		local raw, ptr_err = host.read(ptr)
+		if not raw and not is_not_found(ptr_err) then
+			error(("climb: leg %02d: %s"):format(leg.leg_number, tostring(ptr_err)), 0)
+		end
 		if not raw or trim(raw) == "" then
 			if leg.lifecycle.phase == "running" and leg_budget_exceeded(ctx, leg) then
 				local reason: StopReason = if (os.clock() - leg.started_at) >= ctx.leg_max_seconds then "timed_out" else "budget_reached"
@@ -2679,8 +2710,11 @@ local function maybe_poll_leg_ipc(ctx: RunContext, leg: ActiveLeg): boolean
 		return true
 	end
 	if ipc_changed then
-		local entries = host.list(ipc) or {}
-		local has_finish, claimed_any, has_tmp = poll_eval_requests(ctx, leg, ipc, entries)
+		local entries, list_err = host.list(ipc)
+		if not entries and not is_not_found(list_err) then
+			error(("climb: leg %02d: %s"):format(leg.leg_number, tostring(list_err)), 0)
+		end
+		local has_finish, claimed_any, has_tmp = poll_eval_requests(ctx, leg, ipc, entries or {})
 		ipc_state.has_tmp = has_tmp
 		poll_finish_request(ctx, leg, ipc, has_finish)
 		if has_finish or claimed_any then
@@ -2699,7 +2733,7 @@ local function handle_hint_done(ctx: RunContext, entry: HintChild, ok: boolean, 
 		ctx.plan.min_score, ctx.plan.max_score)
 	local target: number? = if climb.is_better(ctx.plan.direction, fallback, entry.assignment.starting_score) then fallback else nil
 	local hint_usage = zero_usage()
-	local reply_text, usage = decode_stateless_reply(ok, text)
+	local reply_text, usage, problem = decode_stateless_reply(ok, text)
 	if usage then
 		hint_usage = usage
 	end
@@ -2710,7 +2744,13 @@ local function handle_hint_done(ctx: RunContext, entry: HintChild, ok: boolean, 
 			if climb.is_better(ctx.plan.direction, clamped, entry.assignment.starting_score) then
 				target = clamped
 			end
+		else
+			problem = "its reply has no numeric target"
 		end
+	end
+	if problem then
+		host.log(("climb: warning: slot %02d uses the fallback target, since the target call failed: %s"):format(
+			entry.slot_idx, sanitize_snippet(problem, 220)))
 	end
 	if slot_budget_exceeded(ctx, entry.slot_idx) then
 		add_usage(ctx.state.total_usage, hint_usage, ctx.rates)
@@ -2807,7 +2847,7 @@ local function handle_referee_done(ctx: RunContext, entry: RefereeChild, ok: boo
 	}
 	local should_reset = false
 	if ok then
-		local reply_text, usage = decode_stateless_reply(true, text)
+		local reply_text, usage, problem = decode_stateless_reply(true, text)
 		if usage then
 			rec.usage = usage
 			add_usage(leg.referee_usage, usage, ctx.rates)
@@ -2824,6 +2864,8 @@ local function handle_referee_done(ctx: RunContext, entry: RefereeChild, ok: boo
 			else
 				rec.reason = "referee response had no JSON payload; defaulting to CONTINUE"
 			end
+		else
+			rec.reason = ("referee failed (%s); defaulting to CONTINUE"):format(tostring(problem))
 		end
 	else
 		rec.reason = sanitize_snippet("referee error: " .. text, 220)
@@ -2880,6 +2922,7 @@ local function stop_leg_children(ctx: RunContext, leg: ActiveLeg)
 	while next(leg.eval_children) ~= nil do
 		local eid, eok, etxt = host.wait(ctx.plan.eval_timeout_secs + 10, leg.eval_children)
 		if not eid then
+			host.log(("climb: warning: leg %02d ends while an evaluation still runs past its time limit"):format(leg.leg_number))
 			break
 		end
 		local eentry = ctx.children[eid]
@@ -2895,7 +2938,7 @@ local function parse_worker_exit(leg: ActiveLeg, worker_ok: boolean, worker_text
 	if worker_ok then
 		local payload = decode_table(worker_text)
 		if not payload then
-			return nil
+			return "the worker's result is not JSON"
 		end
 		if type(payload.usage) == "table" then
 			leg.worker_usage = payload.usage
@@ -2937,6 +2980,7 @@ local function wait_eval_slot(ctx: RunContext)
 		end
 		local eid, eok, etxt = host.wait(ctx.plan.eval_timeout_secs + 10, eval_set)
 		if not eid then
+			host.log("climb: warning: an evaluation still runs past its time limit, so max_concurrent_evals is exceeded")
 			break
 		end
 		local eentry = ctx.children[eid]
@@ -2946,6 +2990,11 @@ local function wait_eval_slot(ctx: RunContext)
 			handle_eval_done(ctx, eid, eentry, eok, etxt, false)
 		end
 	end
+end
+
+local function log_failed_eval(leg: ActiveLeg, what: string, outcome: EvalOutcome)
+	host.log(("climb: warning: leg %02d final evaluation of its %s failed: %s"):format(
+		leg.leg_number, what, sanitize_snippet(tostring(outcome.error), 220)))
 end
 
 local function evaluate_leg_candidates(ctx: RunContext, leg: ActiveLeg, cp_dir: string): (number?, string?, string?)
@@ -2970,13 +3019,17 @@ local function evaluate_leg_candidates(ctx: RunContext, leg: ActiveLeg, cp_dir: 
 			best_score = ev.score
 			best_source = cp_dir
 			best_hash = climb.hash_keep_files(cp_dir, ctx.plan.keep)
+		else
+			log_failed_eval(leg, "best candidate", ev)
 		end
 	end
 	if need_work_eval and work_hash ~= best_hash then
 		local ev = climb.evaluate_clean(
 			ctx.base_dir, leg.work_dir, ctx.plan.keep, ctx.plan.eval_command, host.copies, ctx.plan.eval_timeout_secs,
 			ctx.plan.min_score, ctx.plan.max_score, ctx.run_eval_opts)
-		if ev.ok and ev.score ~= nil and (best_score == nil or climb.is_better(ctx.plan.direction, ev.score, best_score)) then
+		if not ev.ok or ev.score == nil then
+			log_failed_eval(leg, "work directory", ev)
+		elseif best_score == nil or climb.is_better(ctx.plan.direction, ev.score, best_score) then
 			best_score = ev.score
 			best_source = leg.work_dir
 			best_hash = work_hash
@@ -3099,6 +3152,9 @@ local function finalize_leg(ctx: RunContext, slot_idx: number, leg: ActiveLeg, w
 		return
 	end
 
+	if worker_error ~= nil and leg.lifecycle.phase ~= "stopping" then
+		host.log(("climb: warning: leg %02d worker failed: %s"):format(leg.leg_number, sanitize_snippet(worker_error, 220)))
+	end
 	record_leg_outcome(ctx, slot_idx, leg, total_leg_usage, best_score, best_source, best_hash, worker_error)
 	cleanup_leg_dirs(leg)
 	remove_tree(cp_dir)
@@ -3114,8 +3170,9 @@ local function cleanup_all(ctx: RunContext)
 		host.stop(id)
 	end
 	while next(ctx.children) ~= nil do
-		local id = host.wait(5, ctx.children)
+		local id, left = host.wait(5, ctx.children)
 		if not id then
+			host.log(("climb: warning: %s child process(es) did not stop within 5 s"):format(tostring(left)))
 			break
 		end
 		ctx.children[id] = nil
@@ -3205,6 +3262,7 @@ local function run_event_loop(ctx: RunContext)
 end
 
 local function climb_run(M: any, opts_raw: { [string]: any }?)
+	check_options("climb.run", opts_raw, RUN_OPTIONS)
 	local ctx = new_run_context(M, opts_raw or {})
 	local ok_loop, loop_err = host.try(run_event_loop, ctx)
 	cleanup_all(ctx)
