@@ -1139,16 +1139,30 @@ function M.new(config: SimConfig)
 			if opts.inherit_grants == false and not sandboxed then
 				error("host.spawn: dropping grants requires the sandbox", 0)
 			end
-			local has_cwd = opts.cwd ~= nil
-			local read_only = false
+			local wall: "inherit" | "cwd" | "read_only" | "scoped" = "inherit"
+			local function set_wall(next_wall: "cwd" | "read_only" | "scoped")
+				assert(wall == "inherit", "host.spawn: cwd, read_only and write are mutually exclusive")
+				wall = next_wall
+			end
 			if opts.read_only ~= nil then
 				assert(type(opts.read_only) == "boolean", "host.spawn: read_only must be a boolean")
-				read_only = opts.read_only
+				if opts.read_only then
+					set_wall("read_only")
+				end
 			end
-			local has_write = opts.write ~= nil
-			local modes = (if has_cwd then 1 else 0) + (if read_only then 1 else 0) + (if has_write then 1 else 0)
-			assert(modes <= 1, "host.spawn: cwd, read_only and write are mutually exclusive")
-			if has_cwd then
+			if opts.cwd ~= nil then
+				set_wall("cwd")
+			end
+			if opts.write ~= nil then
+				set_wall("scoped")
+			end
+			if wall ~= "inherit" then
+				child_tmp = tmpdir .. "/spawn-" .. tostring(next_proc_id + 1)
+				ensure_dir(child_tmp)
+			elseif opts.inherit_grants == false then
+				error("host.spawn: inherit_grants = false requires cwd, read_only or write", 0)
+			end
+			if wall == "cwd" then
 				assert(type(opts.cwd) == "string", "host.spawn: cwd must be a directory path")
 				local norm_cwd = resolve_path(opts.cwd)
 				local st = nodes[norm_cwd]
@@ -1156,14 +1170,10 @@ function M.new(config: SimConfig)
 				assert(not is_beneath(norm_cwd, project) and not is_beneath(project, norm_cwd),
 					"host.spawn: cwd must be outside the project")
 				child_cwd = norm_cwd
-				child_tmp = tmpdir .. "/spawn-" .. tostring(next_proc_id + 1)
-				ensure_dir(child_tmp)
-			elseif read_only then
+			elseif wall == "read_only" then
 				assert(sandboxed, "host.spawn: read_only requires the sandbox")
-				child_tmp = tmpdir .. "/spawn-" .. tostring(next_proc_id + 1)
-				ensure_dir(child_tmp)
 				child_write_roots = { child_tmp }
-			elseif has_write then
+			elseif wall == "scoped" then
 				assert(sandboxed, "host.spawn: write requires the sandbox")
 				assert(type(opts.write) == "table", "host.spawn: write must be a list of paths")
 				local n = #opts.write
@@ -1173,8 +1183,6 @@ function M.new(config: SimConfig)
 					count += 1
 				end
 				assert(count == n, "host.spawn: write must be a dense list of paths")
-				child_tmp = tmpdir .. "/spawn-" .. tostring(next_proc_id + 1)
-				ensure_dir(child_tmp)
 				local roots: { string } = { child_tmp }
 				for i = 1, n do
 					local raw = opts.write[i]
@@ -1189,8 +1197,6 @@ function M.new(config: SimConfig)
 					table.insert(roots, resolved)
 				end
 				child_write_roots = roots
-			elseif opts.inherit_grants == false then
-				error("host.spawn: inherit_grants = false requires cwd, read_only or write", 0)
 			end
 		end
 		next_proc_id += 1

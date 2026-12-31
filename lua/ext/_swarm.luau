@@ -6,7 +6,6 @@ local check_options: typeof(require("./_options")) = load_options()
 export type WritePolicy = "none" | "project" | "copy" | { string }
 export type RoleState = "dormant" | "idle" | "running" | "exhausted" | "failed"
 export type SwarmStopReason = "quiescent" | "pool_budget_reached" | "timed_out" | "interrupted" | "deadlocked" | "failed"
-export type MailKind = "task" | "message" | "receipt" | "steer"
 
 export type PolicySpec = {
 	send: { string }?,
@@ -75,7 +74,25 @@ export type UsageCounts = {
 	output: number,
 }
 
-export type MailItem = {
+export type RunResult = {
+	run_id: string,
+	run_dir: string,
+	stop_reason: SwarmStopReason,
+	elapsed_secs: number,
+	usage: UsageCounts,
+	roles: { [string]: { state: RoleState, turns: number, usage: UsageCounts, last_words: string, error: string? } },
+	output: string,
+	patches: { string },
+}
+
+type WriteMode = "none" | "project" | "copy" | "scoped"
+type MailKind = "task" | "message" | "receipt" | "steer"
+type BudgetLimitKind = "requests" | "output_tokens" | "unknown_usage"
+type TurnOutcome = "completed" | "budget_exhausted" | "failed"
+type WrapNoticeState = "watching" | "pending" | "sent"
+type CliMode = "run" | "validate" | "status" | "resume"
+
+type MailItem = {
 	id: number?,
 	kind: MailKind,
 	from: string,
@@ -86,13 +103,9 @@ export type MailItem = {
 	wake: boolean,
 }
 
-export type OpenRequest = {
-	id: number,
-	from: string,
-	to: string,
-}
+type OpenRequest = { id: number, from: string, to: string }
 
-export type OutboxEnvelope = {
+type OutboxEnvelope = {
 	to: string,
 	text: string,
 	expect_reply: boolean,
@@ -100,7 +113,7 @@ export type OutboxEnvelope = {
 	wake: boolean,
 }
 
-export type RoleRuntime = {
+type RoleRuntime = {
 	id: string,
 	state: RoleState,
 	turns: number,
@@ -116,7 +129,7 @@ export type RoleRuntime = {
 	prompt_cache_key: string?,
 }
 
-export type SwarmState = {
+type SwarmState = {
 	run_id: string,
 	name: string,
 	task: string,
@@ -129,17 +142,6 @@ export type SwarmState = {
 	open_requests: { [string]: OpenRequest },
 	roles: { [string]: RoleRuntime },
 	role_order: { string },
-	patches: { string },
-}
-
-export type RunResult = {
-	run_id: string,
-	run_dir: string,
-	stop_reason: SwarmStopReason,
-	elapsed_secs: number,
-	usage: UsageCounts,
-	roles: { [string]: { state: RoleState, turns: number, usage: UsageCounts, last_words: string, error: string? } },
-	output: string,
 	patches: { string },
 }
 
@@ -159,23 +161,43 @@ type WorkerSnapshot = {
 	may_reply: { [string]: string },
 	waiting_on: { string },
 	peer_states: { [string]: RoleState },
-	write_mode: string,
+	write_mode: WriteMode,
 	write_paths: { string }?,
 	shell_network: boolean?,
 	board: boolean,
 	multi_role: boolean,
 }
 
+type WorkerTurnJob = {
+	snap: WorkerSnapshot,
+	system: string,
+	saved_steps: { any },
+	prompt_cache_key: string?,
+	wake_prompt: string,
+	model: string,
+	effort: string?,
+	req_cap: number?,
+	out_cap: number?,
+	turn_seconds: number,
+	turn_num: number,
+	board_dir: string?,
+}
+
 type WorkerTurnResult = {
-	ok: boolean,
+	outcome: TurnOutcome,
+	limit_kind: BudgetLimitKind?,
 	error: string?,
-	reason: string?,
 	words: string,
 	steps: { any },
 	usage: UsageCounts,
-	complete: boolean,
 	outbox: { OutboxEnvelope },
 	prompt_cache_key: string?,
+}
+
+type WorkerMeter = {
+	usage: UsageCounts,
+	known_output: number,
+	limit_kind: BudgetLimitKind?,
 }
 
 type PostOfficeContext = {
@@ -184,7 +206,6 @@ type PostOfficeContext = {
 	run_dir: string,
 	state: SwarmState,
 	role_specs: { [string]: RoleSpec },
-	policies: { [string]: PolicySpec },
 	send_grants: { [string]: { string } },
 	send_sets: { [string]: { [string]: boolean } },
 	role_systems: { [string]: string },
@@ -194,9 +215,20 @@ type PostOfficeContext = {
 	started_clock: number,
 	dispatches: number,
 	running: { [number]: ActiveChild },
-	running_by_role: { [string]: ActiveChild },
 	running_count: number,
 	event_lines: { string },
+}
+
+type CliArgs = {
+	mode: CliMode,
+	targets: { string },
+	words: { string },
+	resume_id: string?,
+	status_id: string?,
+	add_requests: number?,
+	add_output_tokens: number?,
+	add_turns: number?,
+	add_seconds: number?,
 }
 
 local MAX_MESSAGE_BYTES = 8192
@@ -209,79 +241,58 @@ local DEFAULT_SETTLE_SECS = 0.25
 local DEFAULT_STATE_DIR = ".hx/swarm"
 local DEFAULT_WAIT_SLICE_SECS = 30
 local NAME_PATTERN = "^[a-z0-9][a-z0-9%-]*$"
+
 local EFFORTS: { [string]: boolean } = {
-	minimal = true,
-	low = true,
-	medium = true,
-	high = true,
-	xhigh = true,
-	max = true,
-	ultra = true,
+	minimal = true, low = true, medium = true, high = true, xhigh = true, max = true, ultra = true,
 }
 
-local SPEC_KEYS = {
-	"name",
-	"start",
-	"policies",
-	"roles",
-	"pool",
-	"concurrency_max",
-	"settle_secs",
-	"state_dir",
-	"output_from",
-	"allow_shared_writes",
-	"allow_unsandboxed",
+local ROLE_TRANSITIONS: { [RoleState]: { [RoleState]: boolean } } = {
+	dormant = { running = true, exhausted = true },
+	idle = { running = true, exhausted = true },
+	running = { idle = true, exhausted = true, failed = true },
+	exhausted = { idle = true },
+	failed = {},
 }
-local POLICY_KEYS = { "send", "write", "shell_network", "board" }
-local ROLE_KEYS = { "id", "prompt", "policy", "model", "effort", "allowance", "fresh" }
-local ALLOWANCE_KEYS = { "requests", "output_tokens", "seconds", "turns" }
-local POOL_KEYS = { "requests", "output_tokens", "seconds" }
+
+local SPEC_KEYS: { [string]: boolean } = {
+	name = true, start = true, policies = true, roles = true, pool = true,
+	concurrency_max = true, settle_secs = true, state_dir = true,
+	output_from = true, allow_shared_writes = true, allow_unsandboxed = true,
+}
+local POLICY_KEYS: { [string]: boolean } = { send = true, write = true, shell_network = true, board = true }
+local ROLE_KEYS: { [string]: boolean } = {
+	id = true, prompt = true, policy = true, model = true, effort = true, allowance = true, fresh = true,
+}
+local ALLOWANCE_KEYS: { [string]: boolean } = { requests = true, output_tokens = true, seconds = true, turns = true }
+local POOL_KEYS: { [string]: boolean } = { requests = true, output_tokens = true, seconds = true }
+
 local SINGLE_KEYS: { [string]: string } = {
-	name = "string",
-	id = "string",
-	prompt = "string",
-	write = "any",
-	shell_network = "boolean",
-	board = "boolean",
-	model = "string",
-	effort = "string",
-	allowance = "table",
-	fresh = "boolean",
-	pool = "table",
-	state_dir = "string",
-	allow_unsandboxed = "boolean",
+	name = "string", id = "string", prompt = "string", write = "any",
+	shell_network = "boolean", board = "boolean", model = "string", effort = "string",
+	allowance = "table", fresh = "boolean", pool = "table", state_dir = "string", allow_unsandboxed = "boolean",
 }
 local RUN_OPTS_KEYS: { [string]: string } = { M = "table", state_dir = "string" }
 local RESUME_OPTS_KEYS: { [string]: string } = {
-	M = "table",
-	state_dir = "string",
-	add_requests = "number",
-	add_output_tokens = "number",
-	add_turns = "number",
-	add_seconds = "number",
+	M = "table", state_dir = "string",
+	add_requests = "number", add_output_tokens = "number", add_turns = "number", add_seconds = "number",
 }
-local SEND_OPTS_KEYS: { [string]: string } = {
-	expect_reply = "boolean",
-	in_reply_to = "number",
-	wake = "boolean",
+local SEND_OPTS_KEYS: { [string]: string } = { expect_reply = "boolean", in_reply_to = "number", wake = "boolean" }
+local CLI_TOPUP_FLAGS: { [string]: string } = {
+	["--add-requests"] = "add_requests",
+	["--add-output-tokens"] = "add_output_tokens",
+	["--add-turns"] = "add_turns",
+	["--add-seconds"] = "add_seconds",
+}
+local CHILD_LOOP_FIELDS = {
+	"provider", "xhigh", "model", "effort", "shell_network", "request_seconds",
+	"max_output_tokens", "output_limit", "context_mode", "compact_at", "budget_wrap_up",
 }
 
 local run_seq = 0
 
-local function zero_usage(): UsageCounts
-	return { requests = 0, input = 0, cached = 0, output = 0 }
-end
-
-local function add_usage(dst: UsageCounts, src: UsageCounts)
-	dst.requests += src.requests
-	dst.input += src.input
-	dst.cached += src.cached
-	dst.output += src.output
-end
-
-local function clone_usage(src: UsageCounts?): UsageCounts
+local function make_usage(src: UsageCounts?): UsageCounts
 	if not src then
-		return zero_usage()
+		return { requests = 0, input = 0, cached = 0, output = 0 }
 	end
 	return {
 		requests = src.requests or 0,
@@ -291,11 +302,47 @@ local function clone_usage(src: UsageCounts?): UsageCounts
 	}
 end
 
-local function is_valid_id(value: any): boolean
-	if type(value) ~= "string" then
-		return false
+local function add_usage(dst: UsageCounts, src: UsageCounts)
+	dst.requests += src.requests
+	dst.input += src.input
+	dst.cached += src.cached
+	dst.output += src.output
+end
+
+local function to_set(items: { string }): { [string]: boolean }
+	local set: { [string]: boolean } = {}
+	for _, id in items do
+		set[id] = true
 	end
-	return #value >= 1 and #value <= 40 and string.match(value, NAME_PATTERN) ~= nil
+	return set
+end
+
+local function is_role_terminal(state: RoleState): boolean
+	return state == "exhausted" or state == "failed"
+end
+
+local function is_role_runnable(state: RoleState): boolean
+	return state == "dormant" or state == "idle"
+end
+
+local function transition_role(role: RoleRuntime, next_state: RoleState)
+	local allowed = ROLE_TRANSITIONS[role.state]
+	assert(allowed and allowed[next_state], ("swarm: invalid role transition %s -> %s for %s"):format(
+		tostring(role.state), tostring(next_state), role.id))
+	role.state = next_state
+end
+
+local function decode_write_policy(write_val: WritePolicy?): (WriteMode, { string }?)
+	if write_val == nil or write_val == "none" then
+		return "none", nil
+	elseif write_val == "project" or write_val == "copy" then
+		return write_val, nil
+	end
+	return "scoped", write_val :: { string }
+end
+
+local function is_valid_id(value: any): boolean
+	return type(value) == "string" and #value >= 1 and #value <= 40 and string.match(value, NAME_PATTERN) ~= nil
 end
 
 local function is_pos_int(value: any): boolean
@@ -321,16 +368,39 @@ local function is_dense_string_list(value: any): (boolean, number)
 	return count == n, n
 end
 
-local function collect_unknown_keys(tbl: { [any]: any }, allowed: { string }, prefix: string, errors: { string })
-	local ok_set: { [string]: boolean } = {}
-	for _, key in allowed do
-		ok_set[key] = true
-	end
+local function collect_unknown_keys(tbl: { [any]: any }, allowed: { [string]: boolean }, prefix: string, errors: { string })
 	for key in pairs(tbl) do
-		if type(key) ~= "string" or not ok_set[key] then
+		if type(key) ~= "string" or not allowed[key] then
 			table.insert(errors, ("%s: unknown field %q"):format(prefix, tostring(key)))
 		end
 	end
+end
+
+local function expand_send_targets(role_id: string, pol: PolicySpec?, order: { string }): ({ string }, { [string]: boolean }, boolean)
+	local list: { string } = {}
+	local set: { [string]: boolean } = {}
+	local raw = if pol and type(pol.send) == "table" then pol.send else nil
+	local only_self = raw ~= nil and #raw > 0
+	if raw then
+		for _, t in raw do
+			if t == "*" then
+				only_self = false
+				for _, other in order do
+					if other ~= role_id and not set[other] then
+						set[other] = true
+						table.insert(list, other)
+					end
+				end
+			elseif t ~= role_id then
+				only_self = false
+				if not set[t] then
+					set[t] = true
+					table.insert(list, t)
+				end
+			end
+		end
+	end
+	return list, set, only_self
 end
 
 local function normalize_rel_path(path: string): (string?, string?)
@@ -350,18 +420,10 @@ local function normalize_rel_path(path: string): (string?, string?)
 end
 
 local function paths_overlap(a: string, b: string): boolean
-	if a == b then
-		return true
-	end
-	return a:sub(1, #b + 1) == b .. "/" or b:sub(1, #a + 1) == a .. "/"
+	return a == b or a:sub(1, #b + 1) == b .. "/" or b:sub(1, #a + 1) == a .. "/"
 end
 
-local function validate_write_policy(
-	policy_name: string,
-	write_val: any,
-	allow_unsandboxed: boolean,
-	errors: { string }
-)
+local function validate_write_policy(policy_name: string, write_val: any, allow_unsandboxed: boolean, errors: { string })
 	if write_val == nil or write_val == "none" then
 		if not host.sandboxed and not allow_unsandboxed then
 			table.insert(errors, ("policy %q: write = \"none\" requires the sandbox"):format(policy_name))
@@ -384,60 +446,53 @@ local function validate_write_policy(
 		local norm, why = normalize_rel_path(raw)
 		if not norm then
 			table.insert(errors, ("policy %q: write[%d] %q %s"):format(policy_name, i, raw, tostring(why)))
-		else
-			local cur = ""
-			for _, seg in norm:split("/") do
-				cur = if cur == "" then seg else cur .. "/" .. seg
-				local st = host.stat(cur)
-				if not st then
-					table.insert(errors, ("policy %q: write[%d] %q does not exist"):format(policy_name, i, norm))
-					break
-				end
-				if st.type == "link" then
-					table.insert(errors, ("policy %q: write[%d] %q traverses a symlink"):format(policy_name, i, norm))
-					break
-				end
+			continue
+		end
+		local cur = ""
+		for _, seg in norm:split("/") do
+			cur = if cur == "" then seg else cur .. "/" .. seg
+			local st = host.stat(cur)
+			if not st then
+				table.insert(errors, ("policy %q: write[%d] %q does not exist"):format(policy_name, i, norm))
+				break
+			end
+			if st.type == "link" then
+				table.insert(errors, ("policy %q: write[%d] %q traverses a symlink"):format(policy_name, i, norm))
+				break
 			end
 		end
 	end
 end
 
-local function validate_allowance(prefix: string, allowance: any, pool: PoolBudget?, errors: { string })
-	if allowance == nil then
-		return
+local function validate_budget(prefix: string, raw: any, keys: { [string]: boolean }, pool: PoolBudget?, allow_turns: boolean, errors: { string }): any
+	if raw == nil then
+		return nil
 	end
-	if type(allowance) ~= "table" then
-		table.insert(errors, prefix .. ": allowance must be a table")
-		return
+	if type(raw) ~= "table" then
+		table.insert(errors, prefix .. " must be a table")
+		return nil
 	end
-	collect_unknown_keys(allowance, ALLOWANCE_KEYS, prefix .. ".allowance", errors)
-	if allowance.requests ~= nil and not is_pos_int(allowance.requests) then
-		table.insert(errors, prefix .. ".allowance.requests must be a positive integer")
-	elseif pool and pool.requests and allowance.requests and allowance.requests > pool.requests then
-		table.insert(errors, prefix .. ".allowance.requests exceeds pool.requests")
+	collect_unknown_keys(raw, keys, prefix, errors)
+	if raw.requests ~= nil and not is_pos_int(raw.requests) then
+		table.insert(errors, prefix .. ".requests must be a positive integer")
+	elseif pool and pool.requests and raw.requests and raw.requests > pool.requests then
+		table.insert(errors, prefix .. ".requests exceeds pool.requests")
 	end
-	if allowance.output_tokens ~= nil and not is_pos_int(allowance.output_tokens) then
-		table.insert(errors, prefix .. ".allowance.output_tokens must be a positive integer")
-	elseif pool and pool.output_tokens and allowance.output_tokens and allowance.output_tokens > pool.output_tokens then
-		table.insert(errors, prefix .. ".allowance.output_tokens exceeds pool.output_tokens")
+	if raw.output_tokens ~= nil and not is_pos_int(raw.output_tokens) then
+		table.insert(errors, prefix .. ".output_tokens must be a positive integer")
+	elseif pool and pool.output_tokens and raw.output_tokens and raw.output_tokens > pool.output_tokens then
+		table.insert(errors, prefix .. ".output_tokens exceeds pool.output_tokens")
 	end
-	if allowance.seconds ~= nil and not is_pos_num(allowance.seconds) then
-		table.insert(errors, prefix .. ".allowance.seconds must be a positive number")
+	if raw.seconds ~= nil and not is_pos_num(raw.seconds) then
+		table.insert(errors, prefix .. ".seconds must be a positive number")
 	end
-	if allowance.turns ~= nil then
-		if not is_pos_int(allowance.turns) or allowance.turns > MAX_TURNS_LIMIT then
-			table.insert(errors, ("%s.allowance.turns must be an integer in 1..%d"):format(prefix, MAX_TURNS_LIMIT))
-		end
+	if allow_turns and raw.turns ~= nil and (not is_pos_int(raw.turns) or raw.turns > MAX_TURNS_LIMIT) then
+		table.insert(errors, ("%s.turns must be an integer in 1..%d"):format(prefix, MAX_TURNS_LIMIT))
 	end
+	return raw
 end
 
-local function validate_policies(
-	policies: any,
-	role_ids: { [string]: boolean },
-	role_count: number,
-	allow_unsandboxed: boolean,
-	errors: { string }
-)
+local function validate_policies(policies: any, role_ids: { [string]: boolean }, role_count: number, allow_unsandboxed: boolean, errors: { string })
 	if type(policies) ~= "table" then
 		table.insert(errors, "policies must be a table")
 		return
@@ -445,47 +500,42 @@ local function validate_policies(
 	for raw_name, raw_pol in pairs(policies) do
 		if not is_valid_id(raw_name) then
 			table.insert(errors, ("policy name %q must match ^[a-z0-9][a-z0-9-]*$ (1..40 chars)"):format(tostring(raw_name)))
-		elseif type(raw_pol) ~= "table" then
-			local name: string = raw_name :: any
+			continue
+		end
+		local name: string = raw_name :: any
+		if type(raw_pol) ~= "table" then
 			table.insert(errors, ("policy %q must be a table"):format(name))
-		else
-			local name: string = raw_name :: any
-			local pol: { [string]: any } = raw_pol :: any
-			collect_unknown_keys(pol, POLICY_KEYS, "policy " .. name, errors)
-			if pol.send ~= nil then
-				local dense, n = is_dense_string_list(pol.send)
-				if not dense then
-					table.insert(errors, ("policy %q: send must be a list of role ids"):format(name))
-				else
-					if role_count == 1 and n > 0 then
-						table.insert(errors, ("policy %q: single-role workflow cannot have send targets"):format(name))
-					end
-					local send_list: { string } = pol.send
-					for i = 1, n do
-						local target: string = send_list[i]
-						if target ~= "*" and not role_ids[target] then
-							table.insert(errors, ("policy %q: send target %q is not a known role"):format(name, target))
-						end
+			continue
+		end
+		local pol: { [string]: any } = raw_pol :: any
+		collect_unknown_keys(pol, POLICY_KEYS, "policy " .. name, errors)
+		if pol.send ~= nil then
+			local dense, n = is_dense_string_list(pol.send)
+			if not dense then
+				table.insert(errors, ("policy %q: send must be a list of role ids"):format(name))
+			else
+				if role_count == 1 and n > 0 then
+					table.insert(errors, ("policy %q: single-role workflow cannot have send targets"):format(name))
+				end
+				for i = 1, n do
+					local target: string = (pol.send :: { string })[i]
+					if target ~= "*" and not role_ids[target] then
+						table.insert(errors, ("policy %q: send target %q is not a known role"):format(name, target))
 					end
 				end
 			end
-			if pol.shell_network ~= nil and type(pol.shell_network) ~= "boolean" then
-				table.insert(errors, ("policy %q: shell_network must be a boolean"):format(name))
-			end
-			if pol.board ~= nil and type(pol.board) ~= "boolean" then
-				table.insert(errors, ("policy %q: board must be a boolean"):format(name))
-			end
-			validate_write_policy(name, pol.write, allow_unsandboxed, errors)
 		end
+		if pol.shell_network ~= nil and type(pol.shell_network) ~= "boolean" then
+			table.insert(errors, ("policy %q: shell_network must be a boolean"):format(name))
+		end
+		if pol.board ~= nil and type(pol.board) ~= "boolean" then
+			table.insert(errors, ("policy %q: board must be a boolean"):format(name))
+		end
+		validate_write_policy(name, pol.write, allow_unsandboxed, errors)
 	end
 end
 
-local function validate_roles(
-	roles: any,
-	policies: any,
-	pool: PoolBudget?,
-	errors: { string }
-): ({ [string]: RoleSpec }, { string })
+local function validate_roles(roles: any, policies: any, pool: PoolBudget?, errors: { string }): ({ [string]: RoleSpec }, { string })
 	local by_id: { [string]: RoleSpec } = {}
 	local order: { string } = {}
 	if type(roles) ~= "table" or #roles < 1 then
@@ -508,14 +558,11 @@ local function validate_roles(
 		collect_unknown_keys(role, ROLE_KEYS, prefix, errors)
 		if not is_valid_id(role.id) then
 			table.insert(errors, prefix .. ".id must match ^[a-z0-9][a-z0-9-]*$ (1..40 chars)")
+		elseif by_id[role.id] then
+			table.insert(errors, ("duplicate role id %q"):format(role.id))
 		else
-			local rid: string = role.id
-			if by_id[rid] then
-				table.insert(errors, ("duplicate role id %q"):format(rid))
-			else
-				by_id[rid] = role :: any
-				table.insert(order, rid)
-			end
+			by_id[role.id] = role :: any
+			table.insert(order, role.id)
 		end
 		if type(role.prompt) ~= "string" or not string.find(role.prompt, "%S") then
 			table.insert(errors, prefix .. ".prompt must be a nonempty string")
@@ -532,7 +579,7 @@ local function validate_roles(
 		if role.fresh ~= nil and type(role.fresh) ~= "boolean" then
 			table.insert(errors, prefix .. ".fresh must be a boolean")
 		end
-		validate_allowance(prefix, role.allowance, pool, errors)
+		validate_budget(prefix .. ".allowance", role.allowance, ALLOWANCE_KEYS, pool, true, errors)
 	end
 	if count ~= #roles then
 		table.insert(errors, "roles must be a dense list")
@@ -540,39 +587,16 @@ local function validate_roles(
 	return by_id, order
 end
 
-local function validate_reachability(
-	spec: SwarmSpec,
-	by_id: { [string]: RoleSpec },
-	order: { string },
-	errors: { string }
-)
+local function validate_reachability(spec: SwarmSpec, by_id: { [string]: RoleSpec }, order: { string }, errors: { string })
 	local send_map: { [string]: { string } } = {}
 	for _, id in order do
 		local role = by_id[id]
-		local pol = spec.policies[role.policy]
-		local targets: { string } = {}
-		if pol and type(pol.send) == "table" then
-			local only_self = #pol.send > 0
-			for _, t in pol.send do
-				if t == "*" then
-					only_self = false
-					for _, other in order do
-						if other ~= id then
-							table.insert(targets, other)
-						end
-					end
-				elseif t ~= id then
-					only_self = false
-					table.insert(targets, t)
-				end
-			end
-			if only_self then
-				table.insert(errors, ("role %q: policy %q only allows sending to itself"):format(id, role.policy))
-			end
+		local targets, _, only_self = expand_send_targets(id, spec.policies[role.policy], order)
+		if only_self then
+			table.insert(errors, ("role %q: policy %q only allows sending to itself"):format(id, role.policy))
 		end
 		send_map[id] = targets
 	end
-
 	local reached: { [string]: boolean } = {}
 	local queue: { string } = {}
 	for _, sid in spec.start do
@@ -599,12 +623,7 @@ local function validate_reachability(
 	end
 end
 
-local function validate_write_overlaps(
-	spec: SwarmSpec,
-	by_id: { [string]: RoleSpec },
-	order: { string },
-	errors: { string }
-)
+local function validate_write_overlaps(spec: SwarmSpec, by_id: { [string]: RoleSpec }, order: { string }, errors: { string })
 	if spec.allow_shared_writes == true then
 		return
 	end
@@ -612,10 +631,11 @@ local function validate_write_overlaps(
 	local scoped_writers: { { id: string, paths: { string } } } = {}
 	for _, id in order do
 		local pol = spec.policies[by_id[id].policy]
-		if pol and pol.write == "project" then
+		local mode, paths = decode_write_policy(if pol then pol.write else nil)
+		if mode == "project" then
 			table.insert(project_writers, id)
-		elseif pol and type(pol.write) == "table" then
-			table.insert(scoped_writers, { id = id, paths = pol.write :: { string } })
+		elseif mode == "scoped" and paths then
+			table.insert(scoped_writers, { id = id, paths = paths })
 		end
 	end
 	if #project_writers > 1 then
@@ -639,60 +659,26 @@ local function validate_write_overlaps(
 	end
 end
 
-local function validate_pool(pool_raw: any, errors: { string }): PoolBudget?
-	if pool_raw == nil then
-		return nil
+local function validate_role_ref_list(raw: any, field: string, role_ids: { [string]: boolean }, unique: boolean, errors: { string }): { string }
+	local ok, n = is_dense_string_list(raw)
+	local out: { string } = {}
+	if not ok or n < 1 then
+		table.insert(errors, field .. " must be a nonempty list of role ids")
+		return out
 	end
-	if type(pool_raw) ~= "table" then
-		table.insert(errors, "spec.pool must be a table")
-		return nil
-	end
-	collect_unknown_keys(pool_raw, POOL_KEYS, "spec.pool", errors)
-	if pool_raw.requests ~= nil and not is_pos_int(pool_raw.requests) then
-		table.insert(errors, "spec.pool.requests must be a positive integer")
-	end
-	if pool_raw.output_tokens ~= nil and not is_pos_int(pool_raw.output_tokens) then
-		table.insert(errors, "spec.pool.output_tokens must be a positive integer")
-	end
-	if pool_raw.seconds ~= nil and not is_pos_num(pool_raw.seconds) then
-		table.insert(errors, "spec.pool.seconds must be a positive number")
-	end
-	return pool_raw
-end
-
-local function validate_start_and_output(spec: any, role_id_set: { [string]: boolean }, errors: { string }): { string }
-	local start_ok, start_n = is_dense_string_list(spec.start)
-	local start_list: { string } = {}
-	if not start_ok or start_n < 1 then
-		table.insert(errors, "spec.start must be a nonempty list of role ids")
-	else
-		local seen_start: { [string]: boolean } = {}
-		for i = 1, start_n do
-			local sid: string = spec.start[i]
-			if not role_id_set[sid] then
-				table.insert(errors, ("spec.start[%d]: unknown role %q"):format(i, sid))
-			elseif seen_start[sid] then
-				table.insert(errors, ("spec.start: duplicate role %q"):format(sid))
-			else
-				seen_start[sid] = true
-				table.insert(start_list, sid)
-			end
-		end
-	end
-	if spec.output_from ~= nil then
-		local out_ok, out_n = is_dense_string_list(spec.output_from)
-		if not out_ok or out_n < 1 then
-			table.insert(errors, "spec.output_from must be a nonempty list of role ids")
+	local seen: { [string]: boolean } = {}
+	for i = 1, n do
+		local id: string = raw[i]
+		if not role_ids[id] then
+			table.insert(errors, ("%s[%d]: unknown role %q"):format(field, i, id))
+		elseif unique and seen[id] then
+			table.insert(errors, ("%s: duplicate role %q"):format(field, id))
 		else
-			for i = 1, out_n do
-				local oid: string = spec.output_from[i]
-				if not role_id_set[oid] then
-					table.insert(errors, ("spec.output_from[%d]: unknown role %q"):format(i, oid))
-				end
-			end
+			seen[id] = true
+			table.insert(out, id)
 		end
 	end
-	return start_list
+	return out
 end
 
 local function validate_spec(spec: any): { ok: boolean, errors: { string }, summary: { roles: number, start: { string } } }
@@ -719,14 +705,14 @@ local function validate_spec(spec: any): { ok: boolean, errors: { string }, summ
 	if spec.state_dir ~= nil and (type(spec.state_dir) ~= "string" or spec.state_dir == "") then
 		table.insert(errors, "spec.state_dir must be a nonempty string")
 	end
-	local pool = validate_pool(spec.pool, errors)
+	local pool: PoolBudget? = validate_budget("spec.pool", spec.pool, POOL_KEYS, nil, false, errors)
 	local by_id, order = validate_roles(spec.roles, spec.policies, pool, errors)
-	local role_id_set: { [string]: boolean } = {}
-	for _, id in order do
-		role_id_set[id] = true
-	end
+	local role_id_set = to_set(order)
 	validate_policies(spec.policies, role_id_set, #order, spec.allow_unsandboxed == true, errors)
-	local start_list = validate_start_and_output(spec, role_id_set, errors)
+	local start_list = validate_role_ref_list(spec.start, "spec.start", role_id_set, true, errors)
+	if spec.output_from ~= nil then
+		validate_role_ref_list(spec.output_from, "spec.output_from", role_id_set, false, errors)
+	end
 	if #errors == 0 then
 		validate_reachability(spec :: SwarmSpec, by_id, order, errors)
 		validate_write_overlaps(spec :: SwarmSpec, by_id, order, errors)
@@ -743,12 +729,7 @@ local function make_single_spec(opts: SingleOpts): SwarmSpec
 		name = opts.name,
 		start = { role_id },
 		policies = {
-			[role_id] = {
-				send = {},
-				write = write_policy,
-				shell_network = opts.shell_network,
-				board = opts.board,
-			},
+			[role_id] = { send = {}, write = write_policy, shell_network = opts.shell_network, board = opts.board },
 		},
 		roles = {
 			{
@@ -771,19 +752,6 @@ end
 local function load_default_loop(): any
 	local chunk: () -> any = assert(host.load(host.default_loop, "=loop"))
 	return chunk()
-end
-
-local function ensure_gitignore(base_dir: string)
-	local path = base_dir .. "/.gitignore"
-	if not host.stat(path) then
-		host.write(path, "*\n")
-	end
-end
-
-local function new_run_id(name: string): string
-	run_seq += 1
-	local sec, nsec = host.wall_time()
-	return ("%s-%012d-%09d-%d"):format(name, sec, nsec, run_seq)
 end
 
 local function write_json(path: string, data: any)
@@ -850,85 +818,69 @@ local function emit_event(ctx: PostOfficeContext, kind: string, fields: { [strin
 	local entry = table.clone(fields)
 	entry.type = kind
 	entry.ts = sec + nsec / 1e9
-	local encoded: string = json.encode(entry)
-	table.insert(ctx.event_lines, encoded)
-end
-
-local function flush_events(ctx: PostOfficeContext)
-	if #ctx.event_lines == 0 then
-		return
-	end
-	local path = ctx.run_dir .. "/events.jsonl"
-	local existing = host.read(path) or ""
-	local payload = existing .. table.concat(ctx.event_lines, "\n") .. "\n"
-	table.clear(ctx.event_lines)
-	local ok, err = host.write(path, payload)
-	if not ok then
-		error(("swarm: cannot write %s: %s"):format(path, tostring(err)), 0)
-	end
-end
-
-local function persist_role_conversation(ctx: PostOfficeContext, role: RoleRuntime)
-	write_json(ctx.run_dir .. "/" .. role.conversation_file, {
-		role = role.id,
-		prompt_cache_key = role.prompt_cache_key,
-		steps = role.steps,
-	})
+	table.insert(ctx.event_lines, json.encode(entry) :: string)
 end
 
 local function persist_state(ctx: PostOfficeContext)
 	local roles_out: { [string]: any } = {}
 	for _, id in ctx.state.role_order do
-		local r = ctx.state.roles[id]
-		roles_out[id] = {
-			id = r.id,
-			state = r.state,
-			turns = r.turns,
-			usage = r.usage,
-			allowance = r.allowance,
-			may_reply = r.may_reply,
-			inbox = r.inbox,
-			last_words = r.last_words,
-			last_error = r.last_error,
-			patches = r.patches,
-			conversation_file = r.conversation_file,
-			prompt_cache_key = r.prompt_cache_key,
-		}
+		local snap: { [string]: any } = table.clone(ctx.state.roles[id]) :: any
+		snap.steps = nil
+		roles_out[id] = snap
 	end
-	write_json(ctx.run_dir .. "/state.json", {
-		run_id = ctx.state.run_id,
-		name = ctx.state.name,
-		task = ctx.state.task,
-		next_msg_id = ctx.state.next_msg_id,
-		started_at = ctx.state.started_at,
-		finished_at = ctx.state.finished_at,
-		stop_reason = ctx.state.stop_reason,
-		pool = ctx.state.pool,
-		pool_usage = ctx.state.pool_usage,
-		open_requests = ctx.state.open_requests,
-		role_order = ctx.state.role_order,
-		roles = roles_out,
-		patches = ctx.state.patches,
+	local state_out: { [string]: any } = table.clone(ctx.state) :: any
+	state_out.roles = roles_out
+	write_json(ctx.run_dir .. "/state.json", state_out)
+	if #ctx.event_lines > 0 then
+		local path = ctx.run_dir .. "/events.jsonl"
+		local payload = (host.read(path) or "") .. table.concat(ctx.event_lines, "\n") .. "\n"
+		table.clear(ctx.event_lines)
+		local ok, err = host.write(path, payload)
+		if not ok then
+			error(("swarm: cannot write %s: %s"):format(path, tostring(err)), 0)
+		end
+	end
+end
+
+local function enqueue_mail(
+	role: RoleRuntime,
+	kind: MailKind,
+	from: string,
+	text: string,
+	id: number?,
+	expect_reply: boolean?,
+	in_reply_to: number?,
+	wake: boolean?
+)
+	table.insert(role.inbox, {
+		id = id,
+		kind = kind,
+		from = from,
+		to = role.id,
+		text = text,
+		expect_reply = expect_reply == true,
+		in_reply_to = in_reply_to,
+		wake = if wake == nil then true else wake,
 	})
-	flush_events(ctx)
 end
 
 local function write_policy_summary(write_val: WritePolicy?): string
-	if write_val == nil or write_val == "none" then
+	local mode, paths = decode_write_policy(write_val)
+	if mode == "none" then
 		return "read-only (project files cannot be modified; temporary files belong in $TMPDIR)"
-	elseif write_val == "project" then
+	elseif mode == "project" then
 		return "project working tree (do not commit, push, or alter git branches)"
-	elseif write_val == "copy" then
+	elseif mode == "copy" then
 		return "isolated project copy (changes return as a patch)"
 	end
-	return "scoped paths only: " .. table.concat(write_val :: { string }, ", ")
+	return "scoped paths only: " .. table.concat(paths or {}, ", ")
 end
 
 local function build_role_system(base_system: string, spec: SwarmSpec, role: RoleSpec, pol: PolicySpec, send_list: { string }): string
-	local parts = { base_system, "", "# Role: " .. role.id, "", role.prompt }
-	table.insert(parts, "")
-	table.insert(parts, "# Access policy")
-	table.insert(parts, "- Write access: " .. write_policy_summary(pol.write))
+	local parts = {
+		base_system, "", "# Role: " .. role.id, "", role.prompt, "",
+		"# Access policy", "- Write access: " .. write_policy_summary(pol.write),
+	}
 	if pol.shell_network == false then
 		table.insert(parts, "- Shell network: disabled")
 	end
@@ -983,8 +935,7 @@ local function child_loop(parent_M: any, prefix: string): any
 		end
 	end
 	if coroutine.running() == nil then
-		local globals: any = _G
-		globals.print = printer
+		(_G :: any).print = printer
 		return parent_M
 	end
 	local env: { [any]: any } = setmetatable({}, { __index = _G }) :: any
@@ -992,26 +943,13 @@ local function child_loop(parent_M: any, prefix: string): any
 	env._G = env
 	local chunk: () -> any = assert(host.load(host.default_loop, "=loop", env))
 	local child_M = chunk()
-	child_M.provider = parent_M.provider
-	child_M.xhigh = parent_M.xhigh
-	child_M.model = parent_M.model
-	child_M.effort = parent_M.effort
-	child_M.shell_network = parent_M.shell_network
-	child_M.request_seconds = parent_M.request_seconds
-	child_M.max_output_tokens = parent_M.max_output_tokens
-	child_M.output_limit = parent_M.output_limit
-	child_M.context_mode = parent_M.context_mode
-	child_M.compact_at = parent_M.compact_at
-	child_M.budget_wrap_up = parent_M.budget_wrap_up
+	for _, field in CHILD_LOOP_FIELDS do
+		child_M[field] = parent_M[field]
+	end
 	return child_M
 end
 
-local function resolve_reply_grant(
-	pending_replies: { [string]: string },
-	send_allowed: boolean,
-	to: string,
-	in_reply_to: number?
-): (number?, string?)
+local function resolve_reply_grant(pending_replies: { [string]: string }, send_allowed: boolean, to: string, in_reply_to: number?): (number?, string?)
 	local reply_key = if in_reply_to then tostring(in_reply_to) else nil
 	if reply_key and pending_replies[reply_key] == to then
 		return in_reply_to, reply_key
@@ -1031,19 +969,10 @@ local function resolve_reply_grant(
 end
 
 local function make_send_message_fn(snap: WorkerSnapshot, outbox: { OutboxEnvelope })
-	local team_set: { [string]: boolean } = {}
-	for _, id in snap.team do
-		team_set[id] = true
-	end
-	local send_set: { [string]: boolean } = {}
-	for _, id in snap.may_send do
-		send_set[id] = true
-	end
-	local waiting_set: { [string]: boolean } = {}
-	for _, id in snap.waiting_on do
-		waiting_set[id] = true
-	end
-	local pending_replies: { [string]: string } = table.clone(snap.may_reply)
+	local team_set = to_set(snap.team)
+	local send_set = to_set(snap.may_send)
+	local waiting_set = to_set(snap.waiting_on)
+	local pending_replies = table.clone(snap.may_reply)
 	return function(to: any, text: any, opts: any): string
 		assert(type(to) == "string" and to ~= "", "send_message: recipient id must be a nonempty string")
 		assert(type(text) == "string" and string.find(text, "%S"), "send_message: text must be a nonempty string")
@@ -1055,13 +984,12 @@ local function make_send_message_fn(snap: WorkerSnapshot, outbox: { OutboxEnvelo
 			error(("send_message: unknown teammate %q"):format(to), 0)
 		end
 		if #text > MAX_MESSAGE_BYTES then
-			error(("send_message: message exceeds %d bytes (%d); write to a file and send its path"):format(
-				MAX_MESSAGE_BYTES, #text), 0)
+			error(("send_message: message exceeds %d bytes (%d); write to a file and send its path"):format(MAX_MESSAGE_BYTES, #text), 0)
 		end
 		if #outbox >= MAX_SENDS_PER_TURN then
 			error(("send_message: at most %d messages per turn"):format(MAX_SENDS_PER_TURN), 0)
 		end
-		local expect_reply = if opts and opts.expect_reply ~= nil then opts.expect_reply == true else false
+		local expect_reply = opts ~= nil and opts.expect_reply == true
 		local wake = if opts and opts.wake ~= nil then opts.wake ~= false else true
 		local in_reply_to: number? = nil
 		if opts and opts.in_reply_to ~= nil then
@@ -1078,20 +1006,12 @@ local function make_send_message_fn(snap: WorkerSnapshot, outbox: { OutboxEnvelo
 		if expect_reply and resolved_reply == nil then
 			waiting_set[to] = true
 		end
-		table.insert(outbox, {
-			to = to,
-			text = text,
-			expect_reply = expect_reply,
-			in_reply_to = resolved_reply,
-			wake = wake,
-		})
-		local note = ""
+		table.insert(outbox, { to = to, text = text, expect_reply = expect_reply, in_reply_to = resolved_reply, wake = wake })
 		local pstate = snap.peer_states[to]
-		if pstate == "exhausted" or pstate == "failed" then
-			note = (" (%s is %s and will not wake)"):format(to, pstate)
-		elseif expect_reply then
-			note = " End your turn to wait for the reply."
-		end
+		local note = if is_role_terminal(pstate)
+			then (" (%s is %s and will not wake)"):format(to, pstate)
+			elseif expect_reply then " End your turn to wait for the reply."
+			else ""
 		return ("Queued message to %s.%s"):format(to, note)
 	end
 end
@@ -1143,26 +1063,32 @@ local function configure_worker_functions(M: any, snap: WorkerSnapshot, outbox: 
 	end
 end
 
-type WorkerMeter = {
-	usage: UsageCounts,
-	known_output: number,
-	limit_reason: string?,
-}
+local function record_reply_usage(meter: WorkerMeter, reply: any)
+	meter.usage.requests += 1
+	local u = reply.usage
+	if type(u) == "table" then
+		meter.usage.input += u.total_input_tokens or 0
+		meter.usage.cached += u.total_cached_tokens or 0
+		if u.total_output_tokens ~= nil or u.total_thought_tokens ~= nil then
+			meter.known_output += 1
+			meter.usage.output += (u.total_output_tokens or 0) + (u.total_thought_tokens or 0)
+		end
+	end
+end
 
 local function install_budget_meter(M: any, req_cap: number?, out_cap: number?): WorkerMeter
-	local meter: WorkerMeter = { usage = zero_usage(), known_output = 0, limit_reason = nil }
-	local wrap_sent = false
-	local pending_wrap_notice = false
+	local meter: WorkerMeter = { usage = make_usage(), known_output = 0, limit_kind = nil }
+	local wrap_state: WrapNoticeState = "watching"
 	local wrap_ratio = if type(M.budget_wrap_up) == "number" then M.budget_wrap_up else 0.85
 
 	for _, tool in M.tools do
 		local orig_run = tool.run
 		tool.run = function(args: { [string]: any })
 			local out, is_err, extra = orig_run(args)
-			if pending_wrap_notice then
-				pending_wrap_notice = false
-				local suffix = "\n[budget notice: nearing allowance cap; wrap up and send any required reply now]"
-				out = (if type(out) == "string" then out else tostring(out or "")) .. suffix
+			if wrap_state == "pending" then
+				wrap_state = "sent"
+				out = (if type(out) == "string" then out else tostring(out or ""))
+					.. "\n[budget notice: nearing allowance cap; wrap up and send any required reply now]"
 			end
 			return out, is_err, extra
 		end
@@ -1171,11 +1097,11 @@ local function install_budget_meter(M: any, req_cap: number?, out_cap: number?):
 	local orig_request = M.request
 	M.request = function(sys: string, req_steps: { any }, req_model: string?, req_effort: string?, cache_key: string?)
 		if req_cap ~= nil and meter.usage.requests >= req_cap then
-			meter.limit_reason = "requests"
+			meter.limit_kind = "requests"
 			error("request budget reached", 0)
 		end
 		if out_cap ~= nil and meter.usage.output >= out_cap then
-			meter.limit_reason = "output_tokens"
+			meter.limit_kind = "output_tokens"
 			error("output token budget reached", 0)
 		end
 		local saved_max = M.max_output_tokens
@@ -1188,30 +1114,20 @@ local function install_budget_meter(M: any, req_cap: number?, out_cap: number?):
 		if not ok_req then
 			error(reply, 0)
 		end
-		meter.usage.requests += 1
-		local u = reply.usage
-		if type(u) == "table" then
-			meter.usage.input += u.total_input_tokens or 0
-			meter.usage.cached += u.total_cached_tokens or 0
-			if u.total_output_tokens ~= nil or u.total_thought_tokens ~= nil then
-				meter.known_output += 1
-				meter.usage.output += (u.total_output_tokens or 0) + (u.total_thought_tokens or 0)
-			end
-		end
+		record_reply_usage(meter, reply)
 		if out_cap ~= nil and meter.known_output < meter.usage.requests then
-			meter.limit_reason = "unknown_usage"
+			meter.limit_kind = "unknown_usage"
 			error("output usage unknown under output token budget", 0)
 		end
 		if out_cap ~= nil and meter.usage.output > out_cap then
-			meter.limit_reason = "output_tokens"
+			meter.limit_kind = "output_tokens"
 			error("output token budget reached", 0)
 		end
-		if not wrap_sent and reply.status == "requires_action" then
+		if wrap_state == "watching" and reply.status == "requires_action" then
 			local near_req = req_cap ~= nil and meter.usage.requests >= math.ceil(req_cap * wrap_ratio)
 			local near_out = out_cap ~= nil and meter.usage.output >= math.ceil(out_cap * wrap_ratio)
 			if near_req or near_out then
-				wrap_sent = true
-				pending_wrap_notice = true
+				wrap_state = "pending"
 			end
 		end
 		return reply
@@ -1219,25 +1135,12 @@ local function install_budget_meter(M: any, req_cap: number?, out_cap: number?):
 	return meter
 end
 
-local function run_worker_turn(
-	parent_M: any,
-	snap: WorkerSnapshot,
-	system: string,
-	saved_steps: { any },
-	prompt_cache_key: string?,
-	wake_prompt: string,
-	model: string,
-	effort: string?,
-	req_cap: number?,
-	out_cap: number?,
-	turn_seconds: number,
-	turn_num: number,
-	board_dir: string?
-): string
+local function run_worker_turn(parent_M: any, job: WorkerTurnJob): string
+	local snap = job.snap
 	local M = child_loop(parent_M, ("[%s] "):format(snap.me))
-	M.model = model
-	if effort then
-		M.effort = effort
+	M.model = job.model
+	if job.effort then
+		M.effort = job.effort
 	end
 	if snap.shell_network ~= nil then
 		M.shell_network = snap.shell_network
@@ -1246,38 +1149,36 @@ local function run_worker_turn(
 	M.before_finish = nil
 	M.agent_before_finish = nil
 	M.agent_identity = function()
-		return { name = snap.me, run = turn_num, isolated = snap.write_mode ~= "project" }
+		return { name = snap.me, run = job.turn_num, isolated = snap.write_mode ~= "project" }
 	end
 
 	local outbox: { OutboxEnvelope } = {}
-	configure_worker_functions(M, snap, outbox, board_dir)
-	local meter = install_budget_meter(M, req_cap, out_cap)
+	configure_worker_functions(M, snap, outbox, job.board_dir)
+	local meter = install_budget_meter(M, job.req_cap, job.out_cap)
 
-	local talk = M.Conversation.new(model)
-	if prompt_cache_key then
-		talk.prompt_cache_key = prompt_cache_key
+	local talk = M.Conversation.new(job.model)
+	if job.prompt_cache_key then
+		talk.prompt_cache_key = job.prompt_cache_key
 	end
-	talk.steps = table.clone(saved_steps)
-	talk:say(wake_prompt)
+	talk.steps = table.clone(job.saved_steps)
+	talk:say(job.wake_prompt)
 
-	local ok, err = host.timed(turn_seconds, function()
-		M.turn(system, talk)
+	local ok, err = host.timed(job.turn_seconds, function()
+		M.turn(job.system, talk)
 	end)
+	local outcome: TurnOutcome = "completed"
 	if not ok then
 		talk:abandon("the turn ended: " .. tostring(err))
-		if err == "timeout" then
-			meter.limit_reason = "timeout"
-		end
+		outcome = if meter.limit_kind ~= nil then "budget_exhausted" else "failed"
 	end
 
 	local result: WorkerTurnResult = {
-		ok = ok,
+		outcome = outcome,
+		limit_kind = meter.limit_kind,
 		error = if ok then nil else tostring(err),
-		reason = meter.limit_reason,
 		words = extract_last_words(talk.steps),
 		steps = talk.steps,
 		usage = meter.usage,
-		complete = meter.known_output == meter.usage.requests,
 		outbox = outbox,
 		prompt_cache_key = talk.prompt_cache_key,
 	}
@@ -1286,9 +1187,8 @@ end
 
 local function copy_project_to(dest: string)
 	local skip: { [string]: boolean } = { [".git"] = true, [".hx"] = true }
-	local entries = host.list(".") or {}
 	local paths = {}
-	for _, entry in entries do
+	for _, entry in host.list(".") or {} do
 		local name = entry:gsub("/$", "")
 		if not skip[name] then
 			table.insert(paths, name)
@@ -1301,10 +1201,8 @@ local function copy_project_to(dest: string)
 			table.insert(cmd, p)
 		end
 		table.insert(cmd, dest)
-		local res = host.sh(cmd)
-		if res.code ~= 0 then
-			local walked = host.walk(".") or {}
-			for _, rel in walked do
+		if host.sh(cmd).code ~= 0 then
+			for _, rel in host.walk(".") or {} do
 				if rel:sub(-1) ~= "/" and rel:sub(1, 4) ~= ".hx/" then
 					local data = host.read(rel)
 					if data ~= nil then
@@ -1339,7 +1237,7 @@ local function pool_remaining(ctx: PostOfficeContext): (number?, number?, number
 	return req_left, out_left, sec_left
 end
 
-local function role_remaining(ctx: PostOfficeContext, role: RoleRuntime): (number?, number?, number?)
+local function role_remaining(ctx: PostOfficeContext, role: RoleRuntime): (number?, number?, number)
 	local a = role.allowance
 	local req_left = if a.requests then math.max(0, a.requests - role.usage.requests) else nil
 	local out_left = if a.output_tokens then math.max(0, a.output_tokens - role.usage.output) else nil
@@ -1350,7 +1248,8 @@ local function role_remaining(ctx: PostOfficeContext, role: RoleRuntime): (numbe
 	if pout ~= nil then
 		out_left = if out_left ~= nil then math.min(out_left, pout) else pout
 	end
-	local turn_sec = math.min(a.seconds or ctx.M.agent_seconds or 1800, ctx.M.agent_seconds or 1800)
+	local default_sec: number = ctx.M.agent_seconds or 1800
+	local turn_sec = math.min(a.seconds or default_sec, default_sec)
 	if psec ~= nil then
 		turn_sec = math.min(turn_sec, math.max(0.1, psec))
 	end
@@ -1359,17 +1258,9 @@ end
 
 local function role_is_exhausted(role: RoleRuntime): boolean
 	local a = role.allowance
-	local max_turns = a.turns or MAX_TURNS_DEFAULT
-	if role.turns >= max_turns then
-		return true
-	end
-	if a.requests and role.usage.requests >= a.requests then
-		return true
-	end
-	if a.output_tokens and role.usage.output >= a.output_tokens then
-		return true
-	end
-	return false
+	return role.turns >= (a.turns or MAX_TURNS_DEFAULT)
+		or (a.requests ~= nil and role.usage.requests >= a.requests)
+		or (a.output_tokens ~= nil and role.usage.output >= a.output_tokens)
 end
 
 local function waiting_on_list(ctx: PostOfficeContext, role_id: string): { string }
@@ -1385,6 +1276,17 @@ local function waiting_on_list(ctx: PostOfficeContext, role_id: string): { strin
 	return out
 end
 
+local function open_request_keys_for(ctx: PostOfficeContext, role_id: string): { string }
+	local keys: { string } = {}
+	for k, req in pairs(ctx.state.open_requests) do
+		if req.to == role_id then
+			table.insert(keys, k)
+		end
+	end
+	table.sort(keys)
+	return keys
+end
+
 local function settle_request_with_receipt(ctx: PostOfficeContext, req_key: string, why: string)
 	local req = ctx.state.open_requests[req_key]
 	if not req then
@@ -1397,29 +1299,13 @@ local function settle_request_with_receipt(ctx: PostOfficeContext, req_key: stri
 	end
 	local asker = ctx.state.roles[req.from]
 	emit_event(ctx, "receipt", { request = req.id, from = req.to, to = req.from, reason = why })
-	if asker and asker.state ~= "exhausted" and asker.state ~= "failed" then
-		table.insert(asker.inbox, {
-			id = nil,
-			kind = "receipt" :: MailKind,
-			from = req.to,
-			to = req.from,
-			text = why,
-			expect_reply = false,
-			in_reply_to = req.id,
-			wake = true,
-		})
+	if asker and not is_role_terminal(asker.state) then
+		enqueue_mail(asker, "receipt", req.to, why, nil, false, req.id, true)
 	end
 end
 
 local function fail_open_requests_for(ctx: PostOfficeContext, role_id: string, why: string)
-	local keys = {}
-	for k, req in pairs(ctx.state.open_requests) do
-		if req.to == role_id then
-			table.insert(keys, k)
-		end
-	end
-	table.sort(keys)
-	for _, k in keys do
+	for _, k in open_request_keys_for(ctx, role_id) do
 		settle_request_with_receipt(ctx, k, why)
 	end
 end
@@ -1446,7 +1332,7 @@ local function route_outbox(ctx: PostOfficeContext, sender: RoleRuntime, envelop
 			continue
 		end
 		local reply_key = if env.in_reply_to then tostring(env.in_reply_to) else nil
-		local used_reply = if reply_key and sender.may_reply[reply_key] == env.to then true else false
+		local used_reply = reply_key ~= nil and sender.may_reply[reply_key] == env.to
 		if not allowed_sends[env.to] and not used_reply then
 			emit_event(ctx, "message_rejected", { from = sender.id, to = env.to, reason = "policy denied" })
 			continue
@@ -1463,49 +1349,31 @@ local function route_outbox(ctx: PostOfficeContext, sender: RoleRuntime, envelop
 		ctx.state.next_msg_id += 1
 		local wake = env.wake or (env.in_reply_to ~= nil)
 		emit_event(ctx, "message", {
-			id = msg_id,
-			from = sender.id,
-			to = env.to,
-			expect_reply = env.expect_reply,
-			in_reply_to = env.in_reply_to,
-			wake = wake,
-			bytes = #env.text,
+			id = msg_id, from = sender.id, to = env.to,
+			expect_reply = env.expect_reply, in_reply_to = env.in_reply_to, wake = wake, bytes = #env.text,
 		})
 		log_progress(("  [%s -> %s #%d] %s"):format(sender.id, env.to, msg_id, env.text:gsub("%s+", " "):sub(1, 100)))
 
-		if recipient.state == "exhausted" or recipient.state == "failed" then
+		if env.expect_reply then
+			ctx.state.open_requests[tostring(msg_id)] = { id = msg_id, from = sender.id, to = env.to }
+		end
+		if is_role_terminal(recipient.state) then
 			if env.expect_reply then
-				ctx.state.open_requests[tostring(msg_id)] = { id = msg_id, from = sender.id, to = env.to }
 				settle_request_with_receipt(ctx, tostring(msg_id), ("%s is %s and could not receive message #%d"):format(
 					env.to, recipient.state, msg_id))
 			end
 			continue
 		end
-		if env.expect_reply then
-			ctx.state.open_requests[tostring(msg_id)] = { id = msg_id, from = sender.id, to = env.to }
-		end
-		table.insert(recipient.inbox, {
-			id = msg_id,
-			kind = "message" :: MailKind,
-			from = sender.id,
-			to = env.to,
-			text = env.text,
-			expect_reply = env.expect_reply,
-			in_reply_to = env.in_reply_to,
-			wake = wake,
-		})
+		enqueue_mail(recipient, "message", sender.id, env.text, msg_id, env.expect_reply, env.in_reply_to, wake)
 	end
 end
 
-local function build_worker_snapshot(ctx: PostOfficeContext, role: RoleRuntime, pol: PolicySpec): (WorkerSnapshot, string)
+local function build_worker_snapshot(ctx: PostOfficeContext, role: RoleRuntime, pol: PolicySpec): WorkerSnapshot
 	local peer_states: { [string]: RoleState } = {}
 	for _, id in ctx.state.role_order do
 		peer_states[id] = ctx.state.roles[id].state
 	end
-	local write_mode = if pol.write == nil or pol.write == "none"
-		then "none"
-		elseif type(pol.write) == "string" then pol.write
-		else "scoped"
+	local write_mode, write_paths = decode_write_policy(pol.write)
 	return {
 		me = role.id,
 		team = ctx.state.role_order,
@@ -1514,19 +1382,33 @@ local function build_worker_snapshot(ctx: PostOfficeContext, role: RoleRuntime, 
 		waiting_on = waiting_on_list(ctx, role.id),
 		peer_states = peer_states,
 		write_mode = write_mode,
-		write_paths = if type(pol.write) == "table" then pol.write :: { string } else nil,
+		write_paths = write_paths,
 		shell_network = pol.shell_network,
 		board = pol.board == true,
 		multi_role = #ctx.spec.roles > 1,
-	}, write_mode
+	}
+end
+
+local function prepare_spawn_opts(snap: WorkerSnapshot, role_id: string, turn_num: number): ({ [string]: any }, string?)
+	local spawn_opts: { [string]: any } = {}
+	if snap.write_mode == "none" and host.sandboxed then
+		spawn_opts.read_only = true
+	elseif snap.write_mode == "scoped" and host.sandboxed then
+		spawn_opts.write = snap.write_paths
+	elseif snap.write_mode == "copy" then
+		local copy_dir = ("%s/swarm-%s-%d"):format(host.copies, role_id, turn_num)
+		copy_project_to(copy_dir)
+		spawn_opts.cwd = copy_dir
+		return spawn_opts, copy_dir
+	end
+	return spawn_opts, nil
 end
 
 local function spawn_role_turn(ctx: PostOfficeContext, role: RoleRuntime)
 	local rspec = ctx.role_specs[role.id]
-	local pol = ctx.policies[rspec.policy]
 	local req_cap, out_cap, turn_sec = role_remaining(ctx, role)
 	if (req_cap ~= nil and req_cap < 1) or (out_cap ~= nil and out_cap < 1) then
-		role.state = "exhausted"
+		transition_role(role, "exhausted")
 		fail_open_requests_for(ctx, role.id, role.id .. " exhausted its budget")
 		return
 	end
@@ -1548,46 +1430,32 @@ local function spawn_role_turn(ctx: PostOfficeContext, role: RoleRuntime)
 		role.prompt_cache_key = nil
 	end
 
-	local snap, write_mode = build_worker_snapshot(ctx, role, pol)
+	local snap = build_worker_snapshot(ctx, role, ctx.spec.policies[rspec.policy])
 	local model = rspec.model or ctx.M.agent_model or ctx.M.model
-	local effort = rspec.effort or ctx.M.effort
-	local wake_prompt = format_wake_prompt(batch)
 	local turn_num = role.turns + 1
-	local copy_dir: string? = nil
-	local spawn_opts: { [string]: any } = {}
-	if write_mode == "none" and host.sandboxed then
-		spawn_opts.read_only = true
-	elseif write_mode == "scoped" and host.sandboxed then
-		spawn_opts.write = pol.write
-	elseif write_mode == "copy" then
-		copy_dir = ("%s/swarm-%s-%d"):format(host.copies, role.id, turn_num)
-		copy_project_to(copy_dir)
-		spawn_opts.cwd = copy_dir
-	end
+	local spawn_opts, copy_dir = prepare_spawn_opts(snap, role.id, turn_num)
 
-	role.state = "running"
+	transition_role(role, "running")
 	ctx.dispatches += 1
 	emit_event(ctx, "turn_start", { role = role.id, turn = turn_num, messages = #batch, model = model })
 	log_progress(("swarm: waking %s (turn %d, %d msg)"):format(role.id, turn_num, #batch))
 
-	local child_id: number = host.spawn(
-		spawn_opts,
-		run_worker_turn,
-		ctx.M,
-		snap,
-		ctx.role_systems[role.id],
-		role.steps,
-		role.prompt_cache_key,
-		wake_prompt,
-		model,
-		effort,
-		req_cap,
-		out_cap,
-		turn_sec,
-		turn_num,
-		ctx.board_dir
-	)
-	local active: ActiveChild = {
+	local job: WorkerTurnJob = {
+		snap = snap,
+		system = ctx.role_systems[role.id],
+		saved_steps = role.steps,
+		prompt_cache_key = role.prompt_cache_key,
+		wake_prompt = format_wake_prompt(batch),
+		model = model,
+		effort = rspec.effort or ctx.M.effort,
+		req_cap = req_cap,
+		out_cap = out_cap,
+		turn_seconds = turn_sec,
+		turn_num = turn_num,
+		board_dir = ctx.board_dir,
+	}
+	local child_id: number = host.spawn(spawn_opts, run_worker_turn, ctx.M, job)
+	ctx.running[child_id] = {
 		child_id = child_id,
 		role_id = role.id,
 		started_at = os.clock(),
@@ -1595,49 +1463,36 @@ local function spawn_role_turn(ctx: PostOfficeContext, role: RoleRuntime)
 		copy_dir = copy_dir,
 		note_reply_ids = note_reply_ids,
 	}
-	ctx.running[child_id] = active
-	ctx.running_by_role[role.id] = active
 	ctx.running_count += 1
 end
 
 local function settle_role_after_turn(ctx: PostOfficeContext, role: RoleRuntime, parsed: WorkerTurnResult)
-	if not parsed.ok then
-		if parsed.reason == "requests" or parsed.reason == "output_tokens" or parsed.reason == "unknown_usage" then
-			role.state = "exhausted"
-			role.last_error = parsed.error
-			emit_event(ctx, "budget_exhausted", { role = role.id, reason = parsed.reason, usage = role.usage })
-			fail_open_requests_for(ctx, role.id, ("%s reached its %s budget"):format(role.id, tostring(parsed.reason)))
-		else
-			role.state = "failed"
-			role.last_error = parsed.error
-			fail_open_requests_for(ctx, role.id, ("%s failed: %s"):format(role.id, tostring(parsed.error)))
-		end
+	if parsed.outcome == "budget_exhausted" then
+		transition_role(role, "exhausted")
+		role.last_error = parsed.error
+		emit_event(ctx, "budget_exhausted", { role = role.id, reason = parsed.limit_kind, usage = role.usage })
+		fail_open_requests_for(ctx, role.id, ("%s reached its %s budget"):format(role.id, tostring(parsed.limit_kind)))
+		return
+	end
+	if parsed.outcome == "failed" then
+		transition_role(role, "failed")
+		role.last_error = parsed.error
+		fail_open_requests_for(ctx, role.id, ("%s failed: %s"):format(role.id, tostring(parsed.error)))
 		return
 	end
 	if role_is_exhausted(role) then
-		role.state = "exhausted"
+		transition_role(role, "exhausted")
 		emit_event(ctx, "budget_exhausted", { role = role.id, reason = "allowance", usage = role.usage })
 		fail_open_requests_for(ctx, role.id, role.id .. " reached its turn/allowance cap")
 		return
 	end
-	role.state = "idle"
+	transition_role(role, "idle")
 	if #waiting_on_list(ctx, role.id) > 0 then
 		return
 	end
-	local unanswered = {}
-	for k, req in pairs(ctx.state.open_requests) do
-		if req.to == role.id then
-			table.insert(unanswered, k)
-		end
-	end
-	table.sort(unanswered)
-	for _, k in unanswered do
-		local excerpt = if role.last_words ~= "" then role.last_words:sub(1, 600) else "(no final text)"
-		settle_request_with_receipt(
-			ctx,
-			k,
-			("%s ended its turn without replying. Last words:\n%s"):format(role.id, excerpt)
-		)
+	local excerpt = if role.last_words ~= "" then role.last_words:sub(1, 600) else "(no final text)"
+	for _, k in open_request_keys_for(ctx, role.id) do
+		settle_request_with_receipt(ctx, k, ("%s ended its turn without replying. Last words:\n%s"):format(role.id, excerpt))
 	end
 end
 
@@ -1648,25 +1503,19 @@ local function finish_role_turn(ctx: PostOfficeContext, active: ActiveChild, chi
 		role.may_reply[note_key] = nil
 	end
 	if active.copy_dir then
-		local patch_path = ("%s/patches/%s-%d.patch"):format(ctx.run_dir, role.id, active.turn_num)
-		local saved = collect_copy_patch(active.copy_dir, patch_path)
+		local saved = collect_copy_patch(active.copy_dir, ("%s/patches/%s-%d.patch"):format(ctx.run_dir, role.id, active.turn_num))
 		if saved then
 			table.insert(role.patches, saved)
 			table.insert(ctx.state.patches, saved)
 		end
 	end
 
-	local parsed: WorkerTurnResult? = nil
-	if child_ok and type(raw) == "string" and raw ~= "" then
-		local dec = json.decode(raw)
-		if type(dec) == "table" then
-			parsed = dec :: WorkerTurnResult
-		end
-	end
+	local dec = if child_ok and type(raw) == "string" and raw ~= "" then json.decode(raw) else nil
+	local parsed: WorkerTurnResult? = if type(dec) == "table" then dec :: WorkerTurnResult else nil
 	if not parsed then
-		role.state = "failed"
+		transition_role(role, "failed")
 		role.last_error = if child_ok then "malformed worker payload" else tostring(raw)
-		emit_event(ctx, "turn_end", { role = role.id, turn = role.turns, ok = false, error = role.last_error })
+		emit_event(ctx, "turn_end", { role = role.id, turn = role.turns, outcome = "failed", error = role.last_error })
 		fail_open_requests_for(ctx, role.id, ("%s failed: %s"):format(role.id, tostring(role.last_error)))
 		persist_state(ctx)
 		return
@@ -1679,40 +1528,40 @@ local function finish_role_turn(ctx: PostOfficeContext, active: ActiveChild, chi
 	if parsed.words ~= "" then
 		role.last_words = parsed.words
 	end
-	persist_role_conversation(ctx, role)
+	write_json(ctx.run_dir .. "/" .. role.conversation_file, {
+		role = role.id, prompt_cache_key = role.prompt_cache_key, steps = role.steps,
+	})
 	if #parsed.outbox > 0 then
 		route_outbox(ctx, role, parsed.outbox)
 	end
 	settle_role_after_turn(ctx, role, parsed)
 	emit_event(ctx, "turn_end", {
-		role = role.id,
-		turn = role.turns,
-		ok = parsed.ok,
-		state = role.state,
-		requests = parsed.usage.requests,
-		output = parsed.usage.output,
-		sends = #parsed.outbox,
+		role = role.id, turn = role.turns, outcome = parsed.outcome, state = role.state,
+		requests = parsed.usage.requests, output = parsed.usage.output, sends = #parsed.outbox,
 		elapsed_secs = os.clock() - active.started_at,
 	})
 	persist_state(ctx)
+end
+
+local function reap_child(ctx: PostOfficeContext, timeout_secs: number): boolean
+	local id, ok, raw = host.wait(timeout_secs, ctx.running)
+	if not id then
+		return false
+	end
+	local active = ctx.running[id]
+	if active then
+		ctx.running[id] = nil
+		ctx.running_count -= 1
+		finish_role_turn(ctx, active, ok, raw or "")
+	end
+	return true
 end
 
 local function stop_all_running(ctx: PostOfficeContext)
 	for child_id in pairs(ctx.running) do
 		host.stop(child_id)
 	end
-	while ctx.running_count > 0 do
-		local id, ok, raw = host.wait(5, ctx.running)
-		if not id then
-			break
-		end
-		local active = ctx.running[id]
-		if active then
-			ctx.running[id] = nil
-			ctx.running_by_role[active.role_id] = nil
-			ctx.running_count -= 1
-			finish_role_turn(ctx, active, ok, raw or "")
-		end
+	while ctx.running_count > 0 and reap_child(ctx, 5) do
 	end
 end
 
@@ -1721,10 +1570,7 @@ local function check_pool_stop(ctx: PostOfficeContext): SwarmStopReason?
 	if sec_left ~= nil and sec_left <= 0 then
 		return "timed_out"
 	end
-	if (req_left ~= nil and req_left <= 0) or (out_left ~= nil and out_left <= 0) then
-		return "pool_budget_reached"
-	end
-	if ctx.dispatches >= MAX_DISPATCHES then
+	if (req_left ~= nil and req_left <= 0) or (out_left ~= nil and out_left <= 0) or ctx.dispatches >= MAX_DISPATCHES then
 		return "pool_budget_reached"
 	end
 	return nil
@@ -1736,109 +1582,51 @@ local function dispatch_ready_roles(ctx: PostOfficeContext)
 			break
 		end
 		local role = ctx.state.roles[id]
-		if (role.state == "dormant" or role.state == "idle") and has_waking_mail(role) then
+		if is_role_runnable(role.state) and has_waking_mail(role) then
 			spawn_role_turn(ctx, role)
 		end
 	end
 end
 
-local function collect_one_or_settle(ctx: PostOfficeContext, slice: number): boolean
-	local id, ok, raw = host.wait(slice, ctx.running)
-	if not id then
-		return false
+local function collect_one_or_settle(ctx: PostOfficeContext, slice: number)
+	if not reap_child(ctx, slice) or ctx.settle_secs <= 0 then
+		return
 	end
-	local active = ctx.running[id]
-	if active then
-		ctx.running[id] = nil
-		ctx.running_by_role[active.role_id] = nil
-		ctx.running_count -= 1
-		finish_role_turn(ctx, active, ok, raw or "")
-	end
-	if ctx.settle_secs > 0 and ctx.running_count > 0 then
-		local until_clock = os.clock() + ctx.settle_secs
-		while ctx.running_count > 0 do
-			local left = until_clock - os.clock()
-			if left <= 0 then
-				break
-			end
-			local sid, sok, sraw = host.wait(left, ctx.running)
-			if not sid then
-				break
-			end
-			local sactive = ctx.running[sid]
-			if sactive then
-				ctx.running[sid] = nil
-				ctx.running_by_role[sactive.role_id] = nil
-				ctx.running_count -= 1
-				finish_role_turn(ctx, sactive, sok, sraw or "")
-			end
+	local until_clock = os.clock() + ctx.settle_secs
+	while ctx.running_count > 0 do
+		local left = until_clock - os.clock()
+		if left <= 0 or not reap_child(ctx, left) then
+			break
 		end
 	end
-	return true
-end
-
-local function has_open_requests(ctx: PostOfficeContext): boolean
-	return next(ctx.state.open_requests) ~= nil
 end
 
 local function build_context(M: any, spec: SwarmSpec, run_dir: string, state: SwarmState): PostOfficeContext
 	local role_specs: { [string]: RoleSpec } = {}
-	for _, r in spec.roles do
-		role_specs[r.id] = r
-	end
 	local send_grants: { [string]: { string } } = {}
 	local send_sets: { [string]: { [string]: boolean } } = {}
+	local role_systems: { [string]: string } = {}
+	local base_system = M.system_prompt()
 	local any_board = false
+
 	for _, r in spec.roles do
 		local pol = spec.policies[r.policy]
-		if pol.board then
-			any_board = true
-		end
-		local list: { string } = {}
-		local set: { [string]: boolean } = {}
-		for _, t in pol.send or {} do
-			if t == "*" then
-				for _, other in spec.roles do
-					if other.id ~= r.id and not set[other.id] then
-						set[other.id] = true
-						table.insert(list, other.id)
-					end
-				end
-			elseif t ~= r.id and not set[t] then
-				set[t] = true
-				table.insert(list, t)
-			end
-		end
+		role_specs[r.id] = r
+		any_board = any_board or (pol.board == true)
+		local list, set = expand_send_targets(r.id, pol, state.role_order)
 		send_grants[r.id] = list
 		send_sets[r.id] = set
-	end
-
-	local base_system = M.system_prompt()
-	local role_systems: { [string]: string } = {}
-	for _, r in spec.roles do
-		role_systems[r.id] = build_role_system(base_system, spec, r, spec.policies[r.policy], send_grants[r.id])
+		role_systems[r.id] = build_role_system(base_system, spec, r, pol, list)
 	end
 
 	local conc = spec.concurrency_max or math.min(#spec.roles, M.agent_limit or 8)
 	return {
-		M = M,
-		spec = spec,
-		run_dir = run_dir,
-		state = state,
-		role_specs = role_specs,
-		policies = spec.policies,
-		send_grants = send_grants,
-		send_sets = send_sets,
-		role_systems = role_systems,
+		M = M, spec = spec, run_dir = run_dir, state = state,
+		role_specs = role_specs, send_grants = send_grants, send_sets = send_sets, role_systems = role_systems,
 		board_dir = if any_board then run_dir .. "/board" else nil,
 		concurrency_max = math.max(1, math.min(MAX_CONCURRENCY, conc)),
 		settle_secs = if spec.settle_secs ~= nil then spec.settle_secs else DEFAULT_SETTLE_SECS,
-		started_clock = os.clock(),
-		dispatches = 0,
-		running = {},
-		running_by_role = {},
-		running_count = 0,
-		event_lines = {},
+		started_clock = os.clock(), dispatches = 0, running = {}, running_count = 0, event_lines = {},
 	}
 end
 
@@ -1859,7 +1647,7 @@ local function build_output(spec: SwarmSpec, state: SwarmState): string
 end
 
 local function quiescent_stop_reason(ctx: PostOfficeContext): SwarmStopReason
-	if has_open_requests(ctx) then
+	if next(ctx.state.open_requests) ~= nil then
 		return "deadlocked"
 	end
 	local any_failed = false
@@ -1875,67 +1663,67 @@ local function quiescent_stop_reason(ctx: PostOfficeContext): SwarmStopReason
 	return if any_failed and not any_completed then "failed" else "quiescent"
 end
 
-local function drive_post_office(ctx: PostOfficeContext): RunResult
-	local stop_reason: SwarmStopReason = "quiescent"
-	local ok, err = host.try(function()
-		while true do
-			local pool_stop = check_pool_stop(ctx)
-			if pool_stop then
-				stop_reason = pool_stop
-				stop_all_running(ctx)
-				break
-			end
-			dispatch_ready_roles(ctx)
-			if ctx.running_count == 0 then
-				stop_reason = quiescent_stop_reason(ctx)
-				break
-			end
-			local _, _, sec_left = pool_remaining(ctx)
-			local slice = if sec_left then math.min(DEFAULT_WAIT_SLICE_SECS, math.max(0.05, sec_left)) else DEFAULT_WAIT_SLICE_SECS
-			collect_one_or_settle(ctx, slice)
+local function run_post_office_loop(ctx: PostOfficeContext): SwarmStopReason
+	while true do
+		local pool_stop = check_pool_stop(ctx)
+		if pool_stop then
+			stop_all_running(ctx)
+			return pool_stop
 		end
-	end)
+		dispatch_ready_roles(ctx)
+		if ctx.running_count == 0 then
+			return quiescent_stop_reason(ctx)
+		end
+		local _, _, sec_left = pool_remaining(ctx)
+		local slice = if sec_left then math.min(DEFAULT_WAIT_SLICE_SECS, math.max(0.05, sec_left)) else DEFAULT_WAIT_SLICE_SECS
+		collect_one_or_settle(ctx, slice)
+	end
+end
 
-	if not ok then
+local function drive_post_office(ctx: PostOfficeContext): RunResult
+	local ok, outcome = host.try(function()
+		return run_post_office_loop(ctx)
+	end)
+	local stop_reason: SwarmStopReason
+	if ok then
+		stop_reason = outcome :: SwarmStopReason
+	else
 		stop_all_running(ctx)
-		if err == "interrupted" or err == "terminated" then
+		if outcome == "interrupted" or outcome == "terminated" then
 			stop_reason = "interrupted"
 		else
 			stop_reason = "failed"
-			emit_event(ctx, "run_error", { error = tostring(err) })
+			emit_event(ctx, "run_error", { error = tostring(outcome) })
 		end
 	end
 
 	local sec, nsec = host.wall_time()
 	ctx.state.finished_at = sec + nsec / 1e9
 	ctx.state.stop_reason = stop_reason
-	emit_event(ctx, "run_end", {
-		stop_reason = stop_reason,
-		elapsed_secs = os.clock() - ctx.started_clock,
-		usage = ctx.state.pool_usage,
-	})
+	local elapsed_secs = os.clock() - ctx.started_clock
+	emit_event(ctx, "run_end", { stop_reason = stop_reason, elapsed_secs = elapsed_secs, usage = ctx.state.pool_usage })
 	persist_state(ctx)
 
 	local summary_roles: { [string]: { state: RoleState, turns: number, usage: UsageCounts, last_words: string, error: string? } } = {}
 	for _, id in ctx.state.role_order do
 		local r = ctx.state.roles[id]
 		summary_roles[id] = {
-			state = r.state,
-			turns = r.turns,
-			usage = clone_usage(r.usage),
-			last_words = r.last_words,
-			error = r.last_error,
+			state = r.state, turns = r.turns, usage = make_usage(r.usage), last_words = r.last_words, error = r.last_error,
 		}
 	end
 	return {
-		run_id = ctx.state.run_id,
-		run_dir = ctx.run_dir,
-		stop_reason = stop_reason,
-		elapsed_secs = os.clock() - ctx.started_clock,
-		usage = clone_usage(ctx.state.pool_usage),
-		roles = summary_roles,
-		output = build_output(ctx.spec, ctx.state),
-		patches = table.clone(ctx.state.patches),
+		run_id = ctx.state.run_id, run_dir = ctx.run_dir, stop_reason = stop_reason, elapsed_secs = elapsed_secs,
+		usage = make_usage(ctx.state.pool_usage), roles = summary_roles,
+		output = build_output(ctx.spec, ctx.state), patches = table.clone(ctx.state.patches),
+	}
+end
+
+local function new_role_runtime(id: string, allowance: RoleAllowance?): RoleRuntime
+	return {
+		id = id, state = "dormant", turns = 0, usage = make_usage(),
+		allowance = if allowance then table.clone(allowance) else {},
+		may_reply = {}, inbox = {}, last_words = "", last_error = nil, patches = {},
+		conversation_file = "conversations/" .. id .. ".json", steps = {}, prompt_cache_key = nil,
 	}
 end
 
@@ -1947,63 +1735,33 @@ local function run_swarm(spec: SwarmSpec, task: string, opts: { M: any?, state_d
 		error("swarm.validate failed:\n- " .. table.concat(v.errors, "\n- "), 0)
 	end
 
-	local M = if opts and opts.M then opts.M else load_default_loop()
 	local base_dir = (opts and opts.state_dir) or spec.state_dir or DEFAULT_STATE_DIR
-	ensure_gitignore(base_dir)
-	local run_id = new_run_id(spec.name)
+	if not host.stat(base_dir .. "/.gitignore") then
+		host.write(base_dir .. "/.gitignore", "*\n")
+	end
+	run_seq += 1
+	local sec, nsec = host.wall_time()
+	local run_id = ("%s-%012d-%09d-%d"):format(spec.name, sec, nsec, run_seq)
 	local run_dir = base_dir .. "/" .. run_id
 
-	local sec, nsec = host.wall_time()
 	local roles: { [string]: RoleRuntime } = {}
 	local order: { string } = {}
 	for _, r in spec.roles do
 		table.insert(order, r.id)
-		roles[r.id] = {
-			id = r.id,
-			state = "dormant",
-			turns = 0,
-			usage = zero_usage(),
-			allowance = if r.allowance then table.clone(r.allowance) else {},
-			may_reply = {},
-			inbox = {},
-			last_words = "",
-			last_error = nil,
-			patches = {},
-			conversation_file = "conversations/" .. r.id .. ".json",
-			steps = {},
-			prompt_cache_key = nil,
-		}
+		roles[r.id] = new_role_runtime(r.id, r.allowance)
 	end
 	for _, sid in spec.start do
-		table.insert(roles[sid].inbox, {
-			id = nil,
-			kind = "task" :: MailKind,
-			from = "user",
-			to = sid,
-			text = task,
-			expect_reply = false,
-			in_reply_to = nil,
-			wake = true,
-		})
+		enqueue_mail(roles[sid], "task", "user", task)
 	end
 
 	local state: SwarmState = {
-		run_id = run_id,
-		name = spec.name,
-		task = task,
-		next_msg_id = 1,
-		started_at = sec + nsec / 1e9,
-		finished_at = nil,
-		stop_reason = nil,
-		pool = if spec.pool then table.clone(spec.pool) else {},
-		pool_usage = zero_usage(),
-		open_requests = {},
-		roles = roles,
-		role_order = order,
-		patches = {},
+		run_id = run_id, name = spec.name, task = task, next_msg_id = 1,
+		started_at = sec + nsec / 1e9, finished_at = nil, stop_reason = nil,
+		pool = if spec.pool then table.clone(spec.pool) else {}, pool_usage = make_usage(),
+		open_requests = {}, roles = roles, role_order = order, patches = {},
 	}
-
 	write_json(run_dir .. "/spec.json", { spec = spec, task = task })
+	local M = if opts and opts.M then opts.M else load_default_loop()
 	local ctx = build_context(M, spec, run_dir, state)
 	emit_event(ctx, "run_start", { run_id = run_id, name = spec.name, roles = order, start = spec.start })
 	persist_state(ctx)
@@ -2013,17 +1771,27 @@ end
 local function normalize_steer_messages(messages: any): { { to: string, text: string } }
 	assert(type(messages) == "table", "swarm.resume: expected message table or list of messages")
 	if type(messages.to) == "string" and type(messages.text) == "string" then
-		return { { to = messages.to, text = messages.text } }
+		local single_text: string = messages.text
+		assert(single_text:find("%S"), "swarm.resume: message text must be nonempty")
+		return { { to = messages.to, text = single_text } }
 	end
 	local out: { { to: string, text: string } } = {}
 	assert(#messages >= 1, "swarm.resume: expected at least one message")
 	for i = 1, #messages do
 		local m = messages[i]
-		assert(type(m) == "table" and type(m.to) == "string" and type(m.text) == "string" and m.text:find("%S"),
+		assert(type(m) == "table" and type(m.to) == "string" and type(m.text) == "string",
 			("swarm.resume: invalid message at index %d"):format(i))
-		table.insert(out, { to = m.to, text = m.text })
+		local mtext: string = m.text
+		assert(mtext:find("%S"), ("swarm.resume: invalid message at index %d"):format(i))
+		table.insert(out, { to = m.to, text = mtext })
 	end
 	return out
+end
+
+local function bump_if_set(tbl: { [string]: any }, key: string, delta: number)
+	if delta > 0 and tbl[key] ~= nil then
+		tbl[key] += delta
+	end
 end
 
 local function apply_budget_topup(state: SwarmState, opts: { [string]: any }?)
@@ -2033,29 +1801,18 @@ local function apply_budget_topup(state: SwarmState, opts: { [string]: any }?)
 	local add_req: number = opts.add_requests or 0
 	local add_out: number = opts.add_output_tokens or 0
 	local add_turns: number = opts.add_turns or 0
-	local add_secs: number = opts.add_seconds or 0
-	if add_req > 0 and state.pool.requests then
-		state.pool.requests += add_req
-	end
-	if add_out > 0 and state.pool.output_tokens then
-		state.pool.output_tokens += add_out
-	end
-	if add_secs > 0 and state.pool.seconds then
-		state.pool.seconds += add_secs
-	end
+	bump_if_set(state.pool :: any, "requests", add_req)
+	bump_if_set(state.pool :: any, "output_tokens", add_out)
+	bump_if_set(state.pool :: any, "seconds", opts.add_seconds or 0)
 	for _, id in state.role_order do
 		local r = state.roles[id]
-		if add_req > 0 and r.allowance.requests then
-			r.allowance.requests += add_req
-		end
-		if add_out > 0 and r.allowance.output_tokens then
-			r.allowance.output_tokens += add_out
-		end
+		bump_if_set(r.allowance :: any, "requests", add_req)
+		bump_if_set(r.allowance :: any, "output_tokens", add_out)
 		if add_turns > 0 then
 			r.allowance.turns = math.min(MAX_TURNS_LIMIT, (r.allowance.turns or MAX_TURNS_DEFAULT) + add_turns)
 		end
 		if r.state == "exhausted" and not role_is_exhausted(r) then
-			r.state = "idle"
+			transition_role(r, "idle")
 			r.last_error = nil
 		end
 	end
@@ -2065,33 +1822,29 @@ local function load_saved_roles(run_dir: string, saved_state: any): { [string]: 
 	local roles: { [string]: RoleRuntime } = {}
 	for _, id in saved_state.role_order do
 		local rs = saved_state.roles[id]
-		local conv_path = run_dir .. "/" .. rs.conversation_file
-		local steps: { any } = {}
-		local cache_key: string? = rs.prompt_cache_key
+		assert(ROLE_TRANSITIONS[rs.state] ~= nil, ("swarm.resume: invalid saved state %q for role %s"):format(tostring(rs.state), id))
+		local role = new_role_runtime(id, rs.allowance)
+		role.state = if rs.state == "running" then "idle" else rs.state
+		role.turns = rs.turns or 0
+		role.usage = make_usage(rs.usage)
+		role.may_reply = rs.may_reply or {}
+		role.inbox = rs.inbox or {}
+		role.last_words = rs.last_words or ""
+		role.last_error = rs.last_error
+		role.patches = rs.patches or {}
+		role.conversation_file = rs.conversation_file
+		role.prompt_cache_key = rs.prompt_cache_key
+		local conv_path = run_dir .. "/" .. role.conversation_file
 		if host.stat(conv_path) then
 			local conv = read_json(conv_path)
 			if type(conv.steps) == "table" then
-				steps = conv.steps
+				role.steps = conv.steps
 			end
 			if type(conv.prompt_cache_key) == "string" then
-				cache_key = conv.prompt_cache_key
+				role.prompt_cache_key = conv.prompt_cache_key
 			end
 		end
-		roles[id] = {
-			id = id,
-			state = rs.state,
-			turns = rs.turns or 0,
-			usage = clone_usage(rs.usage),
-			allowance = rs.allowance or {},
-			may_reply = rs.may_reply or {},
-			inbox = rs.inbox or {},
-			last_words = rs.last_words or "",
-			last_error = rs.last_error,
-			patches = rs.patches or {},
-			conversation_file = rs.conversation_file,
-			steps = steps,
-			prompt_cache_key = cache_key,
-		}
+		roles[id] = role
 	end
 	return roles
 end
@@ -2099,28 +1852,20 @@ end
 local function resume_swarm(target: string, messages: any, opts: { [string]: any }?): RunResult
 	check_options("swarm.resume", opts, RESUME_OPTS_KEYS)
 	local run_dir = resolve_run_dir(target, if opts then opts.state_dir else nil)
-	local saved_spec = read_json(run_dir .. "/spec.json")
+	local spec: SwarmSpec = read_json(run_dir .. "/spec.json").spec
 	local saved_state = read_json(run_dir .. "/state.json")
-	local spec: SwarmSpec = saved_spec.spec
 	local v = validate_spec(spec)
 	if not v.ok then
 		error("swarm.resume: saved spec invalid:\n- " .. table.concat(v.errors, "\n- "), 0)
 	end
 
 	local state: SwarmState = {
-		run_id = saved_state.run_id,
-		name = saved_state.name,
-		task = saved_state.task,
-		next_msg_id = saved_state.next_msg_id or 1,
-		started_at = saved_state.started_at or 0,
-		finished_at = nil,
-		stop_reason = nil,
-		pool = saved_state.pool or {},
-		pool_usage = clone_usage(saved_state.pool_usage),
-		open_requests = saved_state.open_requests or {},
-		roles = load_saved_roles(run_dir, saved_state),
-		role_order = saved_state.role_order,
-		patches = saved_state.patches or {},
+		run_id = saved_state.run_id, name = saved_state.name, task = saved_state.task,
+		next_msg_id = saved_state.next_msg_id or 1, started_at = saved_state.started_at or 0,
+		finished_at = nil, stop_reason = nil,
+		pool = saved_state.pool or {}, pool_usage = make_usage(saved_state.pool_usage),
+		open_requests = saved_state.open_requests or {}, roles = load_saved_roles(run_dir, saved_state),
+		role_order = saved_state.role_order, patches = saved_state.patches or {},
 	}
 	apply_budget_topup(state, opts)
 
@@ -2130,19 +1875,10 @@ local function resume_swarm(target: string, messages: any, opts: { [string]: any
 		if not r then
 			error(("swarm.resume: unknown role %q"):format(m.to), 0)
 		end
-		if r.state == "exhausted" or r.state == "failed" then
+		if is_role_terminal(r.state) then
 			error(("swarm.resume: role %q is %s (add budget to resume an exhausted role)"):format(m.to, r.state), 0)
 		end
-		table.insert(r.inbox, {
-			id = nil,
-			kind = "steer" :: MailKind,
-			from = "user",
-			to = m.to,
-			text = m.text,
-			expect_reply = false,
-			in_reply_to = nil,
-			wake = true,
-		})
+		enqueue_mail(r, "steer", "user", m.text)
 	end
 
 	local M = if opts and opts.M then opts.M else load_default_loop()
@@ -2153,8 +1889,7 @@ local function resume_swarm(target: string, messages: any, opts: { [string]: any
 end
 
 local function swarm_status(target: string, state_dir: string?): any
-	local run_dir = resolve_run_dir(target, state_dir)
-	return read_json(run_dir .. "/state.json")
+	return read_json(resolve_run_dir(target, state_dir) .. "/state.json")
 end
 
 local function read_all_stdin(): string
@@ -2169,48 +1904,38 @@ local function read_all_stdin(): string
 	return table.concat(lines, "\n")
 end
 
-local function parse_cli_args(args: { string }): { [string]: any }
-	local parsed: { [string]: any } = {
-		mode = "run",
-		targets = {},
-		words = {},
-		add_requests = nil,
-		add_output_tokens = nil,
-		add_turns = nil,
-		add_seconds = nil,
-		resume_id = nil,
-		status_id = nil,
+local function parse_cli_args(args: { string }): CliArgs
+	local explicit_mode: CliMode? = nil
+	local function set_mode(next_mode: CliMode)
+		assert(explicit_mode == nil, ("swarm: conflicting CLI modes %q and %q"):format(tostring(explicit_mode), next_mode))
+		explicit_mode = next_mode
+	end
+	local parsed: CliArgs = {
+		mode = "run", targets = {}, words = {}, resume_id = nil, status_id = nil,
+		add_requests = nil, add_output_tokens = nil, add_turns = nil, add_seconds = nil,
 	}
 	local i = if args[1] == "--" then 2 else 1
 	while i <= #args do
 		local a = args[i]
+		local topup_key = CLI_TOPUP_FLAGS[a]
 		if a == "--validate" then
-			parsed.mode = "validate"
+			set_mode("validate")
 		elseif a == "--status" then
-			parsed.mode = "status"
+			set_mode("status")
 			i += 1
 			parsed.status_id = args[i] or "last"
 		elseif a == "--resume" then
-			parsed.mode = "resume"
+			set_mode("resume")
 			i += 1
-			assert(args[i], "--resume requires a run id or 'last'")
-			parsed.resume_id = args[i]
+			parsed.resume_id = assert(args[i], "--resume requires a run id or 'last'")
 		elseif a == "--to" then
 			i += 1
-			assert(args[i], "--to requires a role id")
-			table.insert(parsed.targets, args[i])
-		elseif a == "--add-requests" then
+			local target = assert(args[i], "--to requires a role id")
+			table.insert(parsed.targets, target)
+		elseif topup_key then
 			i += 1
-			parsed.add_requests = assert(tonumber(args[i]), "--add-requests requires a number")
-		elseif a == "--add-output-tokens" then
-			i += 1
-			parsed.add_output_tokens = assert(tonumber(args[i]), "--add-output-tokens requires a number")
-		elseif a == "--add-turns" then
-			i += 1
-			parsed.add_turns = assert(tonumber(args[i]), "--add-turns requires a number")
-		elseif a == "--add-seconds" then
-			i += 1
-			parsed.add_seconds = assert(tonumber(args[i]), "--add-seconds requires a number")
+			local dst: any = parsed
+			dst[topup_key] = assert(tonumber(args[i]), a .. " requires a number")
 		elseif a == "--" then
 			for j = i + 1, #args do
 				table.insert(parsed.words, args[j])
@@ -2221,6 +1946,7 @@ local function parse_cli_args(args: { string }): { [string]: any }
 		end
 		i += 1
 	end
+	parsed.mode = explicit_mode or "run"
 	return parsed
 end
 
@@ -2232,24 +1958,9 @@ local function print_result_summary(name: string, result: RunResult)
 		host.log("patches: " .. table.concat(result.patches, ", "))
 	end
 	host.log(("[swarm %s: %s in %.1fs, %d replies, %d tokens in (%d read from cache), %d out · run %s]"):format(
-		name,
-		result.stop_reason,
-		result.elapsed_secs,
-		result.usage.requests,
-		result.usage.input,
-		result.usage.cached,
-		result.usage.output,
-		result.run_id
+		name, result.stop_reason, result.elapsed_secs, result.usage.requests,
+		result.usage.input, result.usage.cached, result.usage.output, result.run_id
 	))
-end
-
-local function exit_code_for(reason: SwarmStopReason): number
-	if reason == "quiescent" then
-		return 0
-	elseif reason == "interrupted" then
-		return 130
-	end
-	return 1
 end
 
 local function swarm_main(spec: SwarmSpec, opts: { M: any?, state_dir: string? }?): number
@@ -2266,8 +1977,7 @@ local function swarm_main(spec: SwarmSpec, opts: { M: any?, state_dir: string? }
 		return 1
 	end
 	if cli.mode == "status" then
-		local st = swarm_status(cli.status_id, (opts and opts.state_dir) or spec.state_dir)
-		print(json.encode(st, { indent = 2 }))
+		print(json.encode(swarm_status(cli.status_id or "last", (opts and opts.state_dir) or spec.state_dir), { indent = 2 }))
 		return 0
 	end
 
@@ -2287,7 +1997,7 @@ local function swarm_main(spec: SwarmSpec, opts: { M: any?, state_dir: string? }
 		for _, to in targets do
 			table.insert(msgs, { to = to, text = text })
 		end
-		result = resume_swarm(cli.resume_id, msgs, {
+		result = resume_swarm(cli.resume_id or "last", msgs, {
 			M = if opts then opts.M else nil,
 			state_dir = (opts and opts.state_dir) or spec.state_dir,
 			add_requests = cli.add_requests,
@@ -2299,7 +2009,13 @@ local function swarm_main(spec: SwarmSpec, opts: { M: any?, state_dir: string? }
 		result = run_swarm(spec, text, opts)
 	end
 	print_result_summary(spec.name, result)
-	return exit_code_for(result.stop_reason)
+	return if result.stop_reason == "quiescent" then 0 elseif result.stop_reason == "interrupted" then 130 else 1
+end
+
+local function with_loop(M: any, opts: any): any
+	local merged: { [string]: any } = if opts then table.clone(opts) else {}
+	merged.M = M
+	return merged
 end
 
 local swarm = {
@@ -2316,16 +2032,14 @@ function swarm.bind(M: any)
 		single = make_single_spec,
 		validate = validate_spec,
 		run = function(spec: SwarmSpec, task: string, opts: { state_dir: string? }?): RunResult
-			return run_swarm(spec, task, { M = M, state_dir = if opts then opts.state_dir else nil })
+			return run_swarm(spec, task, with_loop(M, opts))
 		end,
 		resume = function(target: string, messages: any, opts: { [string]: any }?): RunResult
-			local merged: { [string]: any } = if opts then table.clone(opts) else {}
-			merged.M = M
-			return resume_swarm(target, messages, merged)
+			return resume_swarm(target, messages, with_loop(M, opts))
 		end,
 		status = swarm_status,
 		main = function(spec: SwarmSpec, opts: { state_dir: string? }?): number
-			return swarm_main(spec, { M = M, state_dir = if opts then opts.state_dir else nil })
+			return swarm_main(spec, with_loop(M, opts))
 		end,
 	}
 end

@@ -236,6 +236,14 @@ local function test_single_and_resume(engine: any, sources: any, seed: number): 
 		assert(r2.output == "FOLLOWUP_OK", "resume output: " .. r2.output)
 		assert(r2.roles["audit-ro"].turns == 2, "expected 2 turns after resume")
 		assert(sim.vfs.read("src/app.py") == "x = 1\n", "src/app.py was modified")
+
+		local st_path = r2.run_dir .. "/state.json"
+		local st_obj = real_json.decode(assert(sim.host.read(st_path)))
+		st_obj.roles["audit-ro"].state = "running"
+		assert(sim.host.write(st_path, real_json.encode(st_obj)))
+		local r3 = swarm.resume(r2.run_dir, { to = "audit-ro", text = "follow-up after crash" })
+		assert(r3.stop_reason == "quiescent", "crash-recovery resume stop_reason: " .. tostring(r3.stop_reason))
+		assert(r3.roles["audit-ro"].turns == 3, "expected 3 turns after crash-recovery resume")
 	end)
 	assert(ok, "single_and_resume failed: " .. tostring(err))
 	return turns_seen

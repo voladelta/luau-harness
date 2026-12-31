@@ -4321,6 +4321,10 @@ print(pcall(host.sh, "true", { inert = "box" }))
         self.assertIn("RESUMED_BUILDER", resumed.stdout)
         self.assertEqual(len(os.listdir(os.path.join(self.project, ".hx", "swarm"))) - 1, 1)
 
+        conflict = self.run_hx("--run", "wf.luau", "--", "--validate", "--resume", "last")
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("conflicting CLI modes", conflict.stderr)
+
         skill_dir = os.path.join(self.project, ".hx", "skills", "quick-audit")
         os.makedirs(skill_dir)
         with open(os.path.join(skill_dir, "SKILL.md"), "w") as f:

@@ -1020,6 +1020,15 @@ std::string parse_spawn_cwd(lua_State* L, int idx, const std::filesystem::path& 
     return dir.string();
 }
 
+void set_spawn_wall(lua_State* L, SpawnWall& current, SpawnWall next) {
+    HX_ASSERT(L != nullptr);
+    HX_ASSERT(next != SpawnWall::Inherit);
+    if (current != SpawnWall::Inherit) {
+        luaL_error(L, "host.spawn: cwd, read_only and write are mutually exclusive");
+    }
+    current = next;
+}
+
 SpawnOptions parse_spawn_options(lua_State* L, const HostConfig& config, bool sandboxed) {
     SpawnOptions opts;
     if (!lua_istable(L, 1)) {
@@ -1037,52 +1046,53 @@ SpawnOptions parse_spawn_options(lua_State* L, const HostConfig& config, bool sa
     lua_pop(L, 1);
 
     lua_getfield(L, 1, "read_only");
-    bool read_only = false;
     if (!lua_isnil(L, -1)) {
         luaL_checktype(L, -1, LUA_TBOOLEAN);
-        read_only = lua_toboolean(L, -1) != 0;
+        if (lua_toboolean(L, -1) != 0) {
+            set_spawn_wall(L, opts.wall, SpawnWall::ReadOnly);
+        }
     }
     lua_pop(L, 1);
 
     lua_getfield(L, 1, "cwd");
-    const bool has_cwd = !lua_isnil(L, -1);
-    if (has_cwd) {
+    if (!lua_isnil(L, -1)) {
         if (lua_type(L, -1) != LUA_TSTRING) {
             luaL_error(L, "host.spawn: cwd must be a directory path");
         }
+        set_spawn_wall(L, opts.wall, SpawnWall::ConfinedCwd);
         opts.cwd = parse_spawn_cwd(L, -1, config.project);
     }
     lua_pop(L, 1);
 
     lua_getfield(L, 1, "write");
-    const bool has_write = !lua_isnil(L, -1);
-    if (has_write) {
+    if (!lua_isnil(L, -1)) {
         if (!lua_istable(L, -1)) {
             luaL_error(L, "host.spawn: write must be a list of paths");
         }
+        set_spawn_wall(L, opts.wall, SpawnWall::ScopedWrite);
         opts.write_paths = parse_spawn_write_paths(L, -1, config.project);
     }
     lua_pop(L, 1);
 
-    const int modes = static_cast<int>(has_cwd) + static_cast<int>(read_only) +
-                      static_cast<int>(has_write);
-    if (modes > 1) {
-        luaL_error(L, "host.spawn: cwd, read_only and write are mutually exclusive");
-    }
-    if (has_cwd) {
-        opts.wall = SpawnWall::ConfinedCwd;
-    } else if (read_only) {
-        if (!sandboxed) {
-            luaL_error(L, "host.spawn: read_only requires the sandbox");
-        }
-        opts.wall = SpawnWall::ReadOnly;
-    } else if (has_write) {
-        if (!sandboxed) {
-            luaL_error(L, "host.spawn: write requires the sandbox");
-        }
-        opts.wall = SpawnWall::ScopedWrite;
-    } else if (!opts.inherit_grants) {
-        luaL_error(L, "host.spawn: inherit_grants = false requires cwd, read_only or write");
+    switch (opts.wall) {
+        case SpawnWall::ReadOnly:
+            if (!sandboxed) {
+                luaL_error(L, "host.spawn: read_only requires the sandbox");
+            }
+            break;
+        case SpawnWall::ScopedWrite:
+            if (!sandboxed) {
+                luaL_error(L, "host.spawn: write requires the sandbox");
+            }
+            break;
+        case SpawnWall::Inherit:
+            if (!opts.inherit_grants) {
+                luaL_error(L,
+                           "host.spawn: inherit_grants = false requires cwd, read_only or write");
+            }
+            break;
+        case SpawnWall::ConfinedCwd:
+            break;
     }
     lua_remove(L, 1);
     return opts;
@@ -1099,19 +1109,25 @@ std::optional<Wall> prepare_spawn_wall(lua_State* L, const HostConfig& config, b
         rules.append_range(config.confined_rules.grants);
     }
     rules.push_back({.path = tmp, .access = Access::Write, .required = true});
-    if (opts.wall == SpawnWall::ConfinedCwd) {
-        HX_ASSERT(!opts.cwd.empty());
-        rules.push_back({.path = opts.cwd, .access = Access::Write, .required = true});
-    } else if (opts.wall == SpawnWall::ReadOnly) {
-        rules.push_back(
-            {.path = config.project.string(), .access = Access::Read, .required = true});
-    } else {
-        HX_ASSERT(opts.wall == SpawnWall::ScopedWrite);
-        rules.push_back(
-            {.path = config.project.string(), .access = Access::Read, .required = true});
-        for (const std::string& path : opts.write_paths) {
-            rules.push_back({.path = path, .access = Access::Write, .required = true});
-        }
+    switch (opts.wall) {
+        case SpawnWall::ConfinedCwd:
+            HX_ASSERT(!opts.cwd.empty());
+            rules.push_back({.path = opts.cwd, .access = Access::Write, .required = true});
+            break;
+        case SpawnWall::ReadOnly:
+            rules.push_back(
+                {.path = config.project.string(), .access = Access::Read, .required = true});
+            break;
+        case SpawnWall::ScopedWrite:
+            rules.push_back(
+                {.path = config.project.string(), .access = Access::Read, .required = true});
+            for (const std::string& path : opts.write_paths) {
+                rules.push_back({.path = path, .access = Access::Write, .required = true});
+            }
+            break;
+        case SpawnWall::Inherit:
+            HX_ASSERT(false);
+            break;
     }
     try {
         return Wall::prepare(rules);
