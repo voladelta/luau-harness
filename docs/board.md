@@ -51,8 +51,13 @@ local board = assert(host.load(host.extensions._board, "=hx/ext/_board"))().bind
 | `board.status()` | `{dir, me, messages, unseen, my_posts, posts_per_agent_max, messages_max, authors, claims, pinned_keys, tasks}` |
 | `board.dir` | absolute path to the bound session directory |
 
-Host scripts that call `board.bind(M, opts?)` also receive `pin_host(key, value, note?, {expected_rev?, verified?})`,
-which writes `provenance = "host"` pins (`verified = true` by default) and is not exposed inside the model's `board` table.
+Host scripts that call `board.bind(M, opts?)` also receive two host-only helpers (not exposed
+inside the model's `board` table):
+
+- `pin_host(key, value, note?, {expected_rev?, verified?})`: writes `provenance = "host"` pins
+  (`verified = true` by default).
+- `usage()`: sums persisted per-actor request and token totals under `usage/` into
+  `{requests, lead_requests, input, cached, output, thought}`.
 
 Keys and topics must be 1–64 bytes containing only `[A-Za-z0-9._-]` with no `.`, `..` or `..`
 substring. `reply_to` and `since` accept up to 128 bytes with the same character rules.
@@ -79,6 +84,7 @@ Pass an optional table to `board.bind(M, options?)`:
 | `nudge_after_calls` | `6` | `1000` | Tool calls before reminding a silent worker to post (`0` disables) |
 | `nudge_every_calls` | `6` | `1000` | Repeat interval for silent-worker reminders until first post |
 | `auto_inject` | `true` | — | Append unseen peer messages after `lua` tool results |
+| `track_usage` | `true` | — | Wrap `M.request` to persist per-actor token/request totals under `usage/` for `handle.usage()` |
 
 When unseen peer messages exceed `inject_bytes_max`, auto-injection keeps the newest messages
 that fit and states how many older entries were omitted with a hint to call `board.read()`. If
@@ -88,7 +94,7 @@ worker's first post.
 
 ## Storage, identity and performance
 
-- Default sessions live under `.hx/board/s-<sec>-<nsec>-<seq>/{msgs,claims,pins,tasks,cursors}`. Directories
+- Default sessions live under `.hx/board/s-<sec>-<nsec>-<seq>/{msgs,claims,pins,tasks,cursors,usage}`. Directories
   are created lazily on the first write, along with `.hx/board/.gitignore` containing `*`.
 - Conditional writes (`host.write(path, data, {create_only?, expected_revision?})`) lock the parent
   directory fd with `flock` across forked processes, re-stat inside the lock, and replace atomically

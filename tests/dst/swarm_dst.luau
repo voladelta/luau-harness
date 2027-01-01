@@ -505,6 +505,129 @@ local function test_pool_cap(engine: any, sources: any, seed: number)
 	assert(ok, "pool_cap failed: " .. tostring(err))
 end
 
+local function assert_invalid_swarm(swarm: any, spec: any, needle: string)
+	local v = swarm.validate(spec)
+	assert(not v.ok, "expected invalid spec for " .. needle)
+	local joined = table.concat(v.errors, "\n")
+	assert(joined:find(needle, 1, true) ~= nil, "expected error containing " .. needle .. ", got: " .. joined)
+end
+
+local function test_hooks_functions_and_board_options(engine: any, sources: any, seed: number): number
+	local saw_alpha_in_a = false
+	local saw_beta_in_a = false
+	local saw_beta_in_b = false
+	local saw_alpha_in_b = false
+	local finish_checks = 0
+	local board_guard_ok = false
+	local sim = engine.new({
+		seed = seed,
+		sources = sources,
+		sandboxed = true,
+		on_post = function(_proc: any, _ep: string, body: string)
+			local req = real_json.decode(body)
+			local role = extract_role_id(tostring(req.system_instruction or ""))
+			local desc = tostring((req.tools and req.tools[1] and req.tools[1].description) or "")
+			local steps = req.input or {}
+			local user_txt = extract_last_user_text(steps)
+			local fn_count = count_fn_results(steps)
+			if role == "a" then
+				saw_alpha_in_a = saw_alpha_in_a or (desc:find("- alpha(", 1, true) ~= nil)
+				saw_beta_in_a = saw_beta_in_a or (desc:find("- beta(", 1, true) ~= nil)
+				if user_txt:find("MISSING_MARKER", 1, true) then
+					if fn_count == 1 then
+						return gemini_lua(engine, "a-fix", "return write('marker.txt', 'ok')")
+					end
+					return gemini_text(engine, "A_FIXED")
+				end
+				if user_txt:find("follow-up", 1, true) then
+					return gemini_text(engine, "A_RESUMED")
+				end
+				if fn_count == 0 then
+					return gemini_lua(engine, "a1", [==[
+						local a_val = alpha()
+						local ok_pin, pin_err = pcall(board.pin, "best", { s = 1 })
+						local ok_other = pcall(board.pin, "note", { s = 2 })
+						send_message("b", "check:" .. tostring(a_val), { expect_reply = true })
+						return { ok_pin = ok_pin, pin_err = tostring(pin_err), ok_other = ok_other }
+					]==])
+				end
+				local last_txt = last_fn_result_text(steps)
+				if last_txt:find('"ok_pin":false', 1, true) or last_txt:find('"ok_pin": false', 1, true) then
+					if last_txt:find('"ok_other":true', 1, true) or last_txt:find('"ok_other": true', 1, true) then
+						board_guard_ok = true
+					end
+				end
+				return gemini_text(engine, "A_TRY_FINISH")
+			end
+			saw_beta_in_b = saw_beta_in_b or (desc:find("- beta(", 1, true) ~= nil)
+			saw_alpha_in_b = saw_alpha_in_b or (desc:find("- alpha(", 1, true) ~= nil)
+			if fn_count == 0 then
+				return gemini_lua(engine, "b1", "return send_message('a', 'b:' .. tostring(beta()), { in_reply_to = 1 })")
+			end
+			return gemini_text(engine, "B_DONE")
+		end,
+	})
+	local ok, err = sim.run(function()
+		local loop = sim.load_loop()
+		table.insert(loop.functions, { name = "alpha", lead = false, usage = "alpha() -> string", run = function() return "A" end })
+		table.insert(loop.functions, { name = "beta", lead = false, usage = "beta() -> string", run = function() return "B" end })
+		local swarm = load_swarm(sim, sources).bind(loop)
+		assert_invalid_swarm(swarm, {
+			name = "bad-board-write", start = { "a" },
+			policies = { p = { write = "none", board = true } },
+			roles = { { id = "a", policy = "p", prompt = "a" } },
+		}, 'board = true requires write = "project"')
+		assert_invalid_swarm(swarm, {
+			name = "bad-board-opt", start = { "a" },
+			board_options = { dir = "/tmp/x" },
+			policies = { p = { write = "project", board = true } },
+			roles = { { id = "a", policy = "p", prompt = "a" } },
+		}, "dir is managed by swarm")
+		assert_invalid_swarm(swarm, {
+			name = "bad-board-unused", start = { "a" },
+			board_options = { trusted_keys = { "best" } },
+			policies = { p = { write = "project" } },
+			roles = { { id = "a", policy = "p", prompt = "a" } },
+		}, "requires at least one policy with board = true")
+		assert_invalid_swarm(swarm, {
+			name = "bad-fn", start = { "a" },
+			policies = { p = { write = "none", functions = { "agents" } } },
+			roles = { { id = "a", policy = "p", prompt = "a" } },
+		}, "not allowed")
+		local check_a = function(_reply: any, _text: string): string?
+			finish_checks += 1
+			if not sim.host.read("marker.txt") then
+				return "MISSING_MARKER: write marker.txt first"
+			end
+			return nil
+		end
+		local spec = {
+			name = "hooks-test",
+			start = { "a" },
+			board_options = { trusted_keys = { "best" }, nudge_after_calls = 0 },
+			policies = {
+				pa = { send = { "b" }, write = "project", board = true, functions = { "alpha", "write" } },
+				pb = { send = {}, write = "none", functions = { "beta" } },
+			},
+			roles = {
+				{ id = "a", policy = "pa", prompt = "role a", before_finish = check_a },
+				{ id = "b", policy = "pb", prompt = "role b" },
+			},
+		}
+		local res = swarm.run(spec, "start")
+		assert(res.stop_reason == "quiescent", "expected quiescent, got " .. tostring(res.stop_reason) .. " roles=" .. real_json.encode(res.roles))
+		assert(saw_alpha_in_a and not saw_beta_in_a, "role a function filter mismatch")
+		assert(saw_beta_in_b and not saw_alpha_in_b, "role b function filter mismatch")
+		assert(board_guard_ok, "board_options.trusted_keys was not enforced")
+		assert(finish_checks >= 2, "before_finish should reject then accept, got " .. tostring(finish_checks))
+		assert(sim.vfs.read("marker.txt") == "ok")
+		local resumed = swarm.resume(res.run_id, { to = "a", text = "follow-up" }, { before_finish = { a = check_a } })
+		assert(resumed.stop_reason == "quiescent" and finish_checks >= 3, "resume should reattach before_finish")
+	end)
+	assert(ok, "hooks_functions_and_board_options failed: " .. tostring(err))
+	return 3
+end
+
 function M.run(engine: any, sources: any, seeds: { number }): { passed: number, total_turns: number, total_virtual_secs: number }
 	local passed = 0
 	local total_turns = 0
@@ -515,6 +638,7 @@ function M.run(engine: any, sources: any, seeds: { number }): { passed: number, 
 		test_broken_promise_and_budget_resume(engine, sources, seed + 53)
 		test_deadlock_and_scoped_write(engine, sources, seed + 71)
 		test_pool_cap(engine, sources, seed + 97)
+		total_turns += test_hooks_functions_and_board_options(engine, sources, seed + 113)
 		passed += 1
 	end
 	return { passed = passed, total_turns = total_turns, total_virtual_secs = passed * 1.0 }

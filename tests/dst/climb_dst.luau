@@ -68,12 +68,12 @@ local function handle_climb_plumbing_sh(sim: any, cmd: string, mktemp_seq: { n: 
 	return nil
 end
 
-local function load_climb(sim: any, loop: any): any
+local function load_climb(sim: any, loop: any, bind_opts: { [string]: any }?): any
 	local chunk: (() -> any)?, err = sim.host.load(sim.host.extensions._climb, "=hx/ext/_climb", sim.env)
 	if not chunk then
 		error(tostring(err), 0)
 	end
-	return chunk().bind(loop)
+	return chunk().bind(loop, bind_opts)
 end
 
 local function is_not_worse(direction: string, a: number, b: number): boolean
@@ -1358,6 +1358,125 @@ local function run_referee_trigger_scenario(engine: any, sources: any, seed: num
 	return { hash = sim.hash(), info = result }
 end
 
+local function run_hooks_and_suffixes_scenario(engine: any, sources: any, seed: number): { hash: string, virtual_secs: number }
+	local mktemp_seq = { n = 0 }
+	local seen_purposes: { [string]: number } = {}
+	local saw_worker_suffix = false
+	local saw_referee_suffix = false
+	local sim_ref: any = nil
+
+	local sim = engine.new({
+		seed = seed + 4401,
+		sources = sources,
+		on_sh = function(_proc: any, command: any, opts: any): { [string]: any }?
+			if type(command) ~= "string" then
+				return nil
+			end
+			if command == "sim-eval" then
+				local vdir = tostring((opts and opts.cwd) or "")
+				local content = sim_ref.vfs.read(vdir .. "/solution.txt") or ""
+				local score = tonumber(content:match("(%d+)")) or 0
+				return { out = ("SCORE: %d\n"):format(score), err = "", code = 0, latency_ticks = 2 }
+			end
+			return handle_climb_plumbing_sh(sim_ref, command, mktemp_seq)
+		end,
+		on_post = function(proc: any, _ep: string, body: string)
+			local decoded: any = real_json.decode(body)
+			local steps = if type(decoded) == "table" and type(decoded.input) == "table" then decoded.input else {}
+			local first_text = extract_first_user_text(steps)
+			if first_text:find("Decide whether this autonomous problem-solving session should CONTINUE or RESET", 1, true) then
+				if first_text:find("CUSTOM_REFEREE_HINT", 1, true) then
+					saw_referee_suffix = true
+				end
+				return {
+					latency_ticks = 1,
+					status = 200,
+					text = engine.make_reply({
+						{ type = "model_output", content = { { type = "text", text = '{"decision":"RESET","plateau_score":95,"reason":"done"}' } } },
+					}, "completed", 100, 20),
+				}
+			end
+			if first_text:find("RUN_WORKER_HINT", 1, true) then
+				saw_worker_suffix = true
+			end
+			local done = count_function_results(steps)
+			if done == 0 then
+				return {
+					latency_ticks = 2,
+					status = 200,
+					text = engine.make_reply({
+						{
+							type = "function_call",
+							id = "hk-" .. tostring(proc.id),
+							name = "lua",
+							arguments = {
+								code = "local s = assert(read('solution.txt')) assert(not s:find('STRIP_ME', 1, true), 'seed not sanitized: ' .. s) write('solution.txt', '150\\nSTRIP_ME\\n') return climb_eval().score",
+							},
+						},
+					}, "requires_action", 500, 30),
+				}
+			end
+			return {
+				latency_ticks = 2,
+				status = 200,
+				text = engine.make_reply({
+					{ type = "model_output", content = { { type = "text", text = "finished" } } },
+				}, "completed", 500, 20),
+			}
+		end,
+	})
+	sim_ref = sim
+	sim.vfs.write("/sim/project/solution.txt", "100\nSTRIP_ME\n", true)
+
+	local ok, err = sim.run(function()
+		local loop = sim.load_loop()
+		local bad_ok = pcall(load_climb, sim, loop, { unknown_opt = true })
+		assert(not bad_ok, "climb.bind must reject unknown option")
+		local climb = load_climb(sim, loop, {
+			on_overlay = function(dest_root: string, keep: { string }, purpose: string)
+				seen_purposes[purpose] = (seen_purposes[purpose] or 0) + 1
+				if purpose == "seed" or purpose == "checkpoint" then
+					for _, rel in keep do
+						local p = dest_root .. "/" .. rel
+						local raw = sim.host.read(p)
+						if raw then
+							sim.host.write(p, (raw:gsub("STRIP_ME\n?", "")))
+						end
+					end
+				end
+			end,
+		})
+		climb.init({
+			goal = "Test hooks",
+			keep = { "solution.txt" },
+			eval = "sim-eval",
+			direction = "maximize",
+			worker_prompt_suffix = "INIT_WORKER_HINT",
+			referee_prompt_suffix = "CUSTOM_REFEREE_HINT",
+		})
+		local best_after_init = assert(sim.vfs.read("/sim/project/.hx/climb/best/solution.txt"))
+		assert(not best_after_init:find("STRIP_ME", 1, true), "checkpoint overlay hook did not run")
+		local run_res = climb.run({
+			workers = 1,
+			max_legs = 1,
+			leg_max_requests = 10,
+			referee = true,
+			min_calls_before_referee = 1,
+			worker_prompt_suffix = "RUN_WORKER_HINT",
+			apply = true,
+		})
+		assert(run_res.incumbent_score == 150)
+		assert(saw_worker_suffix, "run worker_prompt_suffix missing from worker prompt")
+		assert(saw_referee_suffix, "plan referee_prompt_suffix missing from referee prompt")
+		assert((seen_purposes.stage or 0) > 0 and (seen_purposes.checkpoint or 0) > 0)
+		assert((seen_purposes.seed or 0) > 0 and (seen_purposes.apply or 0) > 0)
+		local applied = assert(sim.vfs.read("/sim/project/solution.txt"))
+		assert(not applied:find("STRIP_ME", 1, true), "applied best should come from sanitized checkpoint")
+	end)
+	assert(ok, ("climb_dst hooks seed=%d: %s"):format(seed, tostring(err)))
+	return { hash = sim.hash(), virtual_secs = sim.now() }
+end
+
 function M.run(engine: any, sources: any, seeds: { number }): {
 	passed: number,
 	total_legs: number,
@@ -1393,12 +1512,18 @@ function M.run(engine: any, sources: any, seeds: { number }): {
 		local ib1: any = if run_ib then run_isolated_budget_scenario(engine, sources, seed) else nil
 		local tc1: any = if run_tc then run_timeout_cleanup_scenario(engine, sources, seed) else nil
 		local rt1: any = if run_rt then run_referee_trigger_scenario(engine, sources, seed, ref_mode) else nil
+		local hk1: any = if i <= 3 then run_hooks_and_suffixes_scenario(engine, sources, seed) else nil
 		if i <= 3 then
 			local g2 = run_greedy_swarm_scenario(engine, sources, seed)
 			local c2 = run_crash_resume_scenario(engine, sources, seed)
 			local ib2 = run_isolated_budget_scenario(engine, sources, seed)
 			local tc2 = run_timeout_cleanup_scenario(engine, sources, seed)
 			local rt2 = run_referee_trigger_scenario(engine, sources, seed, ref_mode)
+			local hk2 = run_hooks_and_suffixes_scenario(engine, sources, seed)
+			if hk1.hash ~= hk2.hash then
+				error(("climb_dst hooks nondeterministic replay on seed=%d: %s ~= %s"):format(
+					seed, hk1.hash, hk2.hash), 0)
+			end
 			if g1.hash ~= g2.hash then
 				error(("climb_dst greedy nondeterministic replay on seed=%d: %s ~= %s"):format(
 					seed, g1.hash, g2.hash), 0)

@@ -12,6 +12,7 @@ export type PolicySpec = {
 	write: WritePolicy?,
 	shell_network: boolean?,
 	board: boolean?,
+	functions: { string }?,
 }
 
 export type RoleAllowance = {
@@ -21,6 +22,8 @@ export type RoleAllowance = {
 	turns: number?,
 }
 
+export type FinishCheck = (any, string) -> string?
+
 export type RoleSpec = {
 	id: string,
 	prompt: string,
@@ -29,6 +32,7 @@ export type RoleSpec = {
 	effort: string?,
 	allowance: RoleAllowance?,
 	fresh: boolean?,
+	before_finish: FinishCheck?,
 }
 
 export type PoolBudget = {
@@ -47,6 +51,7 @@ export type SwarmSpec = {
 	settle_secs: number?,
 	state_dir: string?,
 	output_from: { string }?,
+	board_options: { [string]: any }?,
 	allow_shared_writes: boolean?,
 	allow_unsandboxed: boolean?,
 }
@@ -58,6 +63,9 @@ export type SingleOpts = {
 	write: WritePolicy?,
 	shell_network: boolean?,
 	board: boolean?,
+	board_options: { [string]: any }?,
+	functions: { string }?,
+	before_finish: FinishCheck?,
 	model: string?,
 	effort: string?,
 	allowance: RoleAllowance?,
@@ -165,6 +173,7 @@ type WorkerSnapshot = {
 	write_paths: { string }?,
 	shell_network: boolean?,
 	board: boolean,
+	allowed_functions: { string }?,
 	multi_role: boolean,
 }
 
@@ -181,6 +190,8 @@ type WorkerTurnJob = {
 	turn_seconds: number,
 	turn_num: number,
 	board_dir: string?,
+	board_options: { [string]: any }?,
+	before_finish: FinishCheck?,
 }
 
 type WorkerTurnResult = {
@@ -257,23 +268,35 @@ local ROLE_TRANSITIONS: { [RoleState]: { [RoleState]: boolean } } = {
 local SPEC_KEYS: { [string]: boolean } = {
 	name = true, start = true, policies = true, roles = true, pool = true,
 	concurrency_max = true, settle_secs = true, state_dir = true,
-	output_from = true, allow_shared_writes = true, allow_unsandboxed = true,
+	output_from = true, board_options = true, allow_shared_writes = true, allow_unsandboxed = true,
 }
-local POLICY_KEYS: { [string]: boolean } = { send = true, write = true, shell_network = true, board = true }
+local POLICY_KEYS: { [string]: boolean } = {
+	send = true, write = true, shell_network = true, board = true, functions = true,
+}
 local ROLE_KEYS: { [string]: boolean } = {
-	id = true, prompt = true, policy = true, model = true, effort = true, allowance = true, fresh = true,
+	id = true, prompt = true, policy = true, model = true, effort = true, allowance = true, fresh = true, before_finish = true,
 }
 local ALLOWANCE_KEYS: { [string]: boolean } = { requests = true, output_tokens = true, seconds = true, turns = true }
 local POOL_KEYS: { [string]: boolean } = { requests = true, output_tokens = true, seconds = true }
+local BOARD_OPTION_KEYS: { [string]: boolean } = {
+	messages_max = true, message_bytes_max = true, posts_per_agent_max = true,
+	inject_bytes_max = true, pin_bytes_max = true, tasks_max = true,
+	claim_ttl_secs = true, trusted_keys = true, persist_cursor = true,
+	nudge_after_calls = true, nudge_every_calls = true, auto_inject = true, track_usage = true,
+}
+local RESERVED_FUNCTIONS: { [string]: boolean } = {
+	agents = true, agent = true, wait = true, swarm = true, climb = true,
+}
 
 local SINGLE_KEYS: { [string]: string } = {
 	name = "string", id = "string", prompt = "string", write = "any",
-	shell_network = "boolean", board = "boolean", model = "string", effort = "string",
+	shell_network = "boolean", board = "boolean", board_options = "table",
+	functions = "table", before_finish = "function", model = "string", effort = "string",
 	allowance = "table", fresh = "boolean", pool = "table", state_dir = "string", allow_unsandboxed = "boolean",
 }
 local RUN_OPTS_KEYS: { [string]: string } = { M = "table", state_dir = "string" }
 local RESUME_OPTS_KEYS: { [string]: string } = {
-	M = "table", state_dir = "string",
+	M = "table", state_dir = "string", before_finish = "table",
 	add_requests = "number", add_output_tokens = "number", add_turns = "number", add_seconds = "number",
 }
 local SEND_OPTS_KEYS: { [string]: string } = { expect_reply = "boolean", in_reply_to = "number", wake = "boolean" }
@@ -492,6 +515,56 @@ local function validate_budget(prefix: string, raw: any, keys: { [string]: boole
 	return raw
 end
 
+local function validate_policy_functions(policy_name: string, raw: any, errors: { string })
+	if raw == nil then
+		return
+	end
+	local ok, n = is_dense_string_list(raw)
+	if not ok then
+		table.insert(errors, ("policy %q: functions must be a list of function names"):format(policy_name))
+		return
+	end
+	for i = 1, n do
+		local name: string = raw[i]
+		if name == "" or RESERVED_FUNCTIONS[name] then
+			table.insert(errors, ("policy %q: functions[%d] %q is not allowed"):format(policy_name, i, name))
+		end
+	end
+end
+
+local function validate_board_options(raw: any, policies: any, errors: { string })
+	if raw == nil then
+		return
+	end
+	if type(raw) ~= "table" then
+		table.insert(errors, "spec.board_options must be a table")
+		return
+	end
+	if raw.dir ~= nil then
+		table.insert(errors, "spec.board_options: dir is managed by swarm")
+	end
+	if raw.fresh ~= nil then
+		table.insert(errors, "spec.board_options: fresh is managed by swarm")
+	end
+	for key in pairs(raw) do
+		if key ~= "dir" and key ~= "fresh" and (type(key) ~= "string" or not BOARD_OPTION_KEYS[key]) then
+			table.insert(errors, ("spec.board_options: unknown field %q"):format(tostring(key)))
+		end
+	end
+	local any_board = false
+	if type(policies) == "table" then
+		for _, pol in pairs(policies) do
+			if type(pol) == "table" and pol.board == true then
+				any_board = true
+				break
+			end
+		end
+	end
+	if not any_board then
+		table.insert(errors, "spec.board_options requires at least one policy with board = true")
+	end
+end
+
 local function validate_policies(policies: any, role_ids: { [string]: boolean }, role_count: number, allow_unsandboxed: boolean, errors: { string })
 	if type(policies) ~= "table" then
 		table.insert(errors, "policies must be a table")
@@ -530,7 +603,10 @@ local function validate_policies(policies: any, role_ids: { [string]: boolean },
 		end
 		if pol.board ~= nil and type(pol.board) ~= "boolean" then
 			table.insert(errors, ("policy %q: board must be a boolean"):format(name))
+		elseif pol.board == true and decode_write_policy(pol.write) ~= "project" then
+			table.insert(errors, ("policy %q: board = true requires write = \"project\""):format(name))
 		end
+		validate_policy_functions(name, pol.functions, errors)
 		validate_write_policy(name, pol.write, allow_unsandboxed, errors)
 	end
 end
@@ -578,6 +654,9 @@ local function validate_roles(roles: any, policies: any, pool: PoolBudget?, erro
 		end
 		if role.fresh ~= nil and type(role.fresh) ~= "boolean" then
 			table.insert(errors, prefix .. ".fresh must be a boolean")
+		end
+		if role.before_finish ~= nil and type(role.before_finish) ~= "function" then
+			table.insert(errors, prefix .. ".before_finish must be a function")
 		end
 		validate_budget(prefix .. ".allowance", role.allowance, ALLOWANCE_KEYS, pool, true, errors)
 	end
@@ -709,6 +788,7 @@ local function validate_spec(spec: any): { ok: boolean, errors: { string }, summ
 	local by_id, order = validate_roles(spec.roles, spec.policies, pool, errors)
 	local role_id_set = to_set(order)
 	validate_policies(spec.policies, role_id_set, #order, spec.allow_unsandboxed == true, errors)
+	validate_board_options(spec.board_options, spec.policies, errors)
 	local start_list = validate_role_ref_list(spec.start, "spec.start", role_id_set, true, errors)
 	if spec.output_from ~= nil then
 		validate_role_ref_list(spec.output_from, "spec.output_from", role_id_set, false, errors)
@@ -729,7 +809,13 @@ local function make_single_spec(opts: SingleOpts): SwarmSpec
 		name = opts.name,
 		start = { role_id },
 		policies = {
-			[role_id] = { send = {}, write = write_policy, shell_network = opts.shell_network, board = opts.board },
+			[role_id] = {
+				send = {},
+				write = write_policy,
+				shell_network = opts.shell_network,
+				board = opts.board,
+				functions = opts.functions,
+			},
 		},
 		roles = {
 			{
@@ -740,11 +826,13 @@ local function make_single_spec(opts: SingleOpts): SwarmSpec
 				effort = opts.effort,
 				allowance = opts.allowance,
 				fresh = opts.fresh,
+				before_finish = opts.before_finish,
 			},
 		},
 		pool = opts.pool,
 		state_dir = opts.state_dir,
 		output_from = { role_id },
+		board_options = opts.board_options,
 		allow_unsandboxed = opts.allow_unsandboxed,
 	}
 end
@@ -946,6 +1034,19 @@ local function child_loop(parent_M: any, prefix: string): any
 	for _, field in CHILD_LOOP_FIELDS do
 		child_M[field] = parent_M[field]
 	end
+	if type(parent_M.functions) == "table" then
+		local existing: { [string]: boolean } = {}
+		for _, fn in child_M.functions do
+			if type(fn) == "table" and type(fn.name) == "string" then
+				existing[fn.name] = true
+			end
+		end
+		for _, fn in parent_M.functions do
+			if type(fn) == "table" and type(fn.name) == "string" and not existing[fn.name] then
+				table.insert(child_M.functions, fn)
+			end
+		end
+	end
 	return child_M
 end
 
@@ -1036,15 +1137,25 @@ local function extract_last_words(steps: { any }): string
 	return table.concat(words, "\n")
 end
 
-local function configure_worker_functions(M: any, snap: WorkerSnapshot, outbox: { OutboxEnvelope }, board_dir: string?)
+local function configure_worker_functions(
+	M: any,
+	snap: WorkerSnapshot,
+	outbox: { OutboxEnvelope },
+	board_dir: string?,
+	board_options: { [string]: any }?
+)
 	local drop_write = snap.write_mode == "none"
+	local allowed: { [string]: boolean }? = if snap.allowed_functions ~= nil then to_set(snap.allowed_functions) else nil
 	local filtered = {}
 	for _, fn in M.functions do
 		local name = fn.name
-		if fn.lead or name == "agents" or name == "agent" or name == "wait" or name == "swarm" or name == "climb" then
+		if fn.lead or RESERVED_FUNCTIONS[name] then
 			continue
 		end
 		if drop_write and (name == "write" or name == "edit") then
+			continue
+		end
+		if allowed ~= nil and not allowed[name] then
 			continue
 		end
 		table.insert(filtered, fn)
@@ -1058,8 +1169,11 @@ local function configure_worker_functions(M: any, snap: WorkerSnapshot, outbox: 
 	end
 	M.functions = filtered
 	if snap.board and board_dir then
+		local bind_opts: { [string]: any } = if board_options ~= nil then table.clone(board_options) else {}
+		bind_opts.dir = board_dir
+		bind_opts.fresh = false
 		local load_board: () -> any = assert(host.load(host.extensions._board, "=hx/ext/_board"))
-		load_board().bind(M, { dir = board_dir, fresh = false })
+		load_board().bind(M, bind_opts)
 	end
 end
 
@@ -1146,14 +1260,14 @@ local function run_worker_turn(parent_M: any, job: WorkerTurnJob): string
 		M.shell_network = snap.shell_network
 	end
 	M.wait = nil
-	M.before_finish = nil
+	M.before_finish = job.before_finish
 	M.agent_before_finish = nil
 	M.agent_identity = function()
 		return { name = snap.me, run = job.turn_num, isolated = snap.write_mode ~= "project" }
 	end
 
 	local outbox: { OutboxEnvelope } = {}
-	configure_worker_functions(M, snap, outbox, job.board_dir)
+	configure_worker_functions(M, snap, outbox, job.board_dir, job.board_options)
 	local meter = install_budget_meter(M, job.req_cap, job.out_cap)
 
 	local talk = M.Conversation.new(job.model)
@@ -1385,6 +1499,7 @@ local function build_worker_snapshot(ctx: PostOfficeContext, role: RoleRuntime, 
 		write_paths = write_paths,
 		shell_network = pol.shell_network,
 		board = pol.board == true,
+		allowed_functions = if pol.functions ~= nil then table.clone(pol.functions) else nil,
 		multi_role = #ctx.spec.roles > 1,
 	}
 end
@@ -1453,6 +1568,8 @@ local function spawn_role_turn(ctx: PostOfficeContext, role: RoleRuntime)
 		turn_seconds = turn_sec,
 		turn_num = turn_num,
 		board_dir = ctx.board_dir,
+		board_options = ctx.spec.board_options,
+		before_finish = rspec.before_finish,
 	}
 	local child_id: number = host.spawn(spawn_opts, run_worker_turn, ctx.M, job)
 	ctx.running[child_id] = {
@@ -1727,6 +1844,50 @@ local function new_role_runtime(id: string, allowance: RoleAllowance?): RoleRunt
 	}
 end
 
+local function serializable_spec(spec: SwarmSpec): { [string]: any }
+	local out: { [string]: any } = table.clone(spec :: any)
+	local roles = {}
+	for _, r in spec.roles do
+		local copy: { [string]: any } = table.clone(r :: any)
+		copy.before_finish = nil
+		table.insert(roles, copy)
+	end
+	out.roles = roles
+	return out
+end
+
+local function collect_before_finish(spec: SwarmSpec): { [string]: FinishCheck }?
+	local hooks: { [string]: FinishCheck } = {}
+	local count = 0
+	for _, r in spec.roles do
+		if r.before_finish ~= nil then
+			hooks[r.id] = r.before_finish
+			count += 1
+		end
+	end
+	return if count > 0 then hooks else nil
+end
+
+local function attach_before_finish(spec: SwarmSpec, raw_hooks: any)
+	if raw_hooks == nil then
+		return
+	end
+	local by_id: { [string]: RoleSpec } = {}
+	for _, r in spec.roles do
+		by_id[r.id] = r
+	end
+	for role_id, fn in pairs(raw_hooks) do
+		local role = if type(role_id) == "string" then by_id[role_id] else nil
+		if not role then
+			error(("swarm.resume: before_finish references unknown role %q"):format(tostring(role_id)), 0)
+		end
+		if type(fn) ~= "function" then
+			error(("swarm.resume: before_finish.%s must be a function"):format(tostring(role_id)), 0)
+		end
+		role.before_finish = fn
+	end
+end
+
 local function run_swarm(spec: SwarmSpec, task: string, opts: { M: any?, state_dir: string? }?): RunResult
 	check_options("swarm.run", opts, RUN_OPTS_KEYS)
 	assert(type(task) == "string" and task:find("%S"), "swarm.run: expected a nonempty task")
@@ -1760,7 +1921,7 @@ local function run_swarm(spec: SwarmSpec, task: string, opts: { M: any?, state_d
 		pool = if spec.pool then table.clone(spec.pool) else {}, pool_usage = make_usage(),
 		open_requests = {}, roles = roles, role_order = order, patches = {},
 	}
-	write_json(run_dir .. "/spec.json", { spec = spec, task = task })
+	write_json(run_dir .. "/spec.json", { spec = serializable_spec(spec), task = task })
 	local M = if opts and opts.M then opts.M else load_default_loop()
 	local ctx = build_context(M, spec, run_dir, state)
 	emit_event(ctx, "run_start", { run_id = run_id, name = spec.name, roles = order, start = spec.start })
@@ -1853,6 +2014,9 @@ local function resume_swarm(target: string, messages: any, opts: { [string]: any
 	check_options("swarm.resume", opts, RESUME_OPTS_KEYS)
 	local run_dir = resolve_run_dir(target, if opts then opts.state_dir else nil)
 	local spec: SwarmSpec = read_json(run_dir .. "/spec.json").spec
+	if opts and opts.before_finish ~= nil then
+		attach_before_finish(spec, opts.before_finish)
+	end
 	local saved_state = read_json(run_dir .. "/state.json")
 	local v = validate_spec(spec)
 	if not v.ok then
@@ -2000,6 +2164,7 @@ local function swarm_main(spec: SwarmSpec, opts: { M: any?, state_dir: string? }
 		result = resume_swarm(cli.resume_id or "last", msgs, {
 			M = if opts then opts.M else nil,
 			state_dir = (opts and opts.state_dir) or spec.state_dir,
+			before_finish = collect_before_finish(spec),
 			add_requests = cli.add_requests,
 			add_output_tokens = cli.add_output_tokens,
 			add_turns = cli.add_turns,

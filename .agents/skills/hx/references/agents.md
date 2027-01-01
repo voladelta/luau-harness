@@ -11,9 +11,9 @@ Only the lead has `agents`, `agent`, and `wait`. Workers run in forked child pro
 | Worker inherits lead's completed turns | `fork = true` | Snapshot of lead history; incompatible with `fresh` and `workspace` |
 | Strict input subset, required outputs, and caps | `workspace = { files = {...} }`, `artifacts = {...}`, `allowance = {...}` | Staged sandbox; requires Landlock |
 | Research, plan, parallel implement, verify | `--workflow rpi` | On Gemini/Vertex defaults to Carbon lead + Helium workers (unless CLI/config `--model` overrides). `skill("rpi")` loads text only |
-| Live peer messages, atomic claims, pins, tasks | `--workflow board` | Lock-free reads, `flock` CAS claims/tasks, auto-injected `[board: ...]` digests (`docs/board.md`) |
-| Numeric optimization with clean resets | `--workflow climb` | Host-isolated eval + Two-Gate plateau referee (`docs/climb.md`) |
-| Host-routed multi-role pipeline (zero lead tokens) | `_swarm` (`hx --run` or `M.workflow_main`) | Deterministic `PostOffice`, Landlock write narrowing, resumable `.hx/swarm/` (`docs/swarm.md`) |
+| Live peer messages, atomic claims, pins, tasks | `--workflow board` | Lock-free reads, `flock` CAS claims/tasks, host `pin_host`/`usage`, auto-injected `[board: ...]` digests (`docs/board.md`) |
+| Numeric optimization with clean resets | `--workflow climb` | Host-isolated eval, `on_overlay` & prompt suffixes, Two-Gate plateau referee (`docs/climb.md`) |
+| Host-routed multi-role pipeline (zero lead tokens) | `_swarm` (`hx --run` or `M.workflow_main`) | Deterministic `PostOffice`, Landlock write narrowing, per-policy `functions`, role `before_finish`, `board_options`, resumable `.hx/swarm/` (`docs/swarm.md`) |
 
 ## Fire-and-wait: `agents(tasks)`
 

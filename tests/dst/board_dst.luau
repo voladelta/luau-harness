@@ -859,6 +859,69 @@ local function scenario_sota_features(engine: any, sources: any, seed: number): 
 	return 3, info :: number, sim.hash()
 end
 
+local function scenario_usage_tracking(engine: any, sources: any, seed: number): (number, string)
+	local sim = engine.new({
+		seed = seed + 909,
+		sources = sources,
+		on_post = function(_proc: any, _ep: string, body: string)
+			local decoded: any = real_json.decode(body)
+			local steps = if type(decoded) == "table" and type(decoded.input) == "table" then decoded.input else {}
+			local prompt = extract_last_text(steps)
+			if prompt:find("USAGE_WORKER", 1, true) then
+				return {
+					latency_ticks = 2,
+					status = 200,
+					text = engine.make_reply({
+						{ type = "model_output", content = { { type = "text", text = "worker ok" } } },
+					}, "completed", 210, 45),
+				}
+			end
+			return {
+				latency_ticks = 2,
+				status = 200,
+				text = engine.make_reply({
+					{ type = "model_output", content = { { type = "text", text = "lead ok" } } },
+				}, "completed", 100, 20),
+			}
+		end,
+	})
+	local ok, info = sim.run(function()
+		local loop = sim.load_loop()
+		loop.agent_limit = 4
+		local board_mod = load_board_ext(sim, sources)
+		local api = board_mod.bind(loop, { nudge_after_calls = 0 })
+		local empty = api.usage()
+		assert(empty.requests == 0 and empty.lead_requests == 0, "expected empty initial usage")
+		local talk = loop.Conversation.new(loop.model)
+		talk:say("lead ping")
+		loop.turn(loop.system_prompt(), talk)
+		local r1 = loop.agent("u1"):send("USAGE_WORKER 1")
+		local r2 = loop.agent("u2"):send("USAGE_WORKER 2")
+		assert(r1:wait(10).kind == "completed" and r2:wait(10).kind == "completed")
+		local u = api.usage()
+		assert(u.requests == 3, "expected 3 requests, got " .. tostring(u.requests))
+		assert(u.lead_requests == 1, "expected 1 lead request, got " .. tostring(u.lead_requests))
+		assert(u.input == 520, "expected 520 input tokens, got " .. tostring(u.input))
+		assert(u.output == 110, "expected 110 output tokens, got " .. tostring(u.output))
+		local resumed = board_mod.bind(loop, { dir = api.dir, fresh = false, nudge_after_calls = 0 })
+		local talk2 = loop.Conversation.new(loop.model)
+		talk2:say("lead ping 2")
+		loop.turn(loop.system_prompt(), talk2)
+		local u2 = resumed.usage()
+		assert(u2.requests == 4 and u2.lead_requests == 2, "expected resumed accumulation without double-wrap")
+		local off = board_mod.bind(loop, { dir = api.dir, fresh = false, track_usage = false })
+		local talk3 = loop.Conversation.new(loop.model)
+		talk3:say("lead ping 3")
+		loop.turn(loop.system_prompt(), talk3)
+		assert(off.usage().requests == 4, "track_usage=false must stop recording requests")
+		return sim.now()
+	end)
+	if not ok then
+		error(("board_dst usage seed=%d: %s"):format(seed, tostring(info)), 0)
+	end
+	return info :: number, sim.hash()
+end
+
 local function run_seed(engine: any, sources: any, seed: number): (number, number, number, string)
 	local p1, f1, v1, h1 = scenario_concurrent_peers(engine, sources, seed)
 	local p2, v2, h2 = scenario_cache_and_racy_guard(engine, sources, seed)
@@ -867,8 +930,9 @@ local function run_seed(engine: any, sources: any, seed: number): (number, numbe
 	local p5, v5, h5 = scenario_limits_and_nudge(engine, sources, seed)
 	local p6, f6, v6, h6 = scenario_isolated_and_faults(engine, sources, seed)
 	local p7, v7, h7 = scenario_sota_features(engine, sources, seed)
-	return p1 + p2 + p3 + p5 + p6 + p7, f1 + f6, v1 + v2 + v3 + v4 + v5 + v6 + v7,
-		table.concat({ h1, h2, h3, h4, h5, h6, h7 }, "|")
+	local v8, h8 = scenario_usage_tracking(engine, sources, seed)
+	return p1 + p2 + p3 + p5 + p6 + p7, f1 + f6, v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8,
+		table.concat({ h1, h2, h3, h4, h5, h6, h7, h8 }, "|")
 end
 
 function M.run(engine: any, sources: any, seeds: { number }): {

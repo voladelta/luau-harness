@@ -90,8 +90,10 @@ A project skill's `init.luau` can also bind `M.workflow_main = function() return
 - `write = { "docs", "tests" }` runs the role behind `host.spawn({ write = { ... } })` (rejecting `.git` and symlinks).
 - `write = "project"` edits the working tree directly; `write = "copy"` works in a fresh copy and saves patches under `patches/`.
 - `shell_network = false` applies seccomp network blocking to shell commands while keeping model API calls working.
-- `board = true` on a policy binds a shared peer message board (`_board`) for that role alongside messaging; the role needs write access to `<run_dir>/board` (not granted to `write = "none"`, narrowed `write`, or `copy` roles).
-- Optional top-level spec keys include `concurrency_max`, `settle_secs`, `state_dir`, `output_from`, `allow_shared_writes` and `allow_unsandboxed`.
+- `functions = { "read", "run", "my_tool" }` on a policy restricts the role to an explicit allowlist of non-lead `M.functions` (still dropping `write`/`edit` when `write = "none"`, and still binding `send_message` / `board` when enabled).
+- `before_finish = function(reply, text) -> string?` on a role (or `swarm.single`) runs as `M.before_finish` inside that role's turns to enforce output checks before a turn completes. It is stripped from persisted `spec.json`; `swarm.main(spec)` reattaches it automatically on `--resume`, and programmatic `swarm.resume` accepts `before_finish = { [role_id] = fn }`.
+- `board = true` on a policy binds a shared peer message board (`_board`) for that role alongside messaging; `validate` enforces `write = "project"` so the role can write `<run_dir>/board`. Pass top-level `board_options = { trusted_keys = { ... }, claim_ttl_secs = ..., ... }` to forward `_board.bind` options (excluding `dir` and `fresh`, which `_swarm` manages).
+- Optional top-level spec keys include `concurrency_max`, `settle_secs`, `state_dir`, `output_from`, `board_options`, `allow_shared_writes` and `allow_unsandboxed`.
 - `send_message(to, text, { expect_reply?, in_reply_to?, wake? })` queues envelopes delivered when the turn ends.
 - Receiving message `#N` grants a one-shot reply right (`may_reply`) even when `send = {}`; request replies persist across turns until answered so multi-hop chains (`A -> B -> C -> B -> A`) settle cleanly.
 - Open `expect_reply = true` requests automatically receive a host receipt if the recipient ends its turn without replying (and is not itself waiting on a peer), exhausts its budget or fails.

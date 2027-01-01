@@ -38,6 +38,17 @@ type GitignoreState = { kind: "none" } | { kind: "pending", root: string } | { k
 type CursorState = { kind: "off" } | { kind: "pending" } | { kind: "loaded" }
 type TopicFilter = { kind: "all" } | { kind: "only", set: { [string]: boolean } }
 
+type UsageTotals = {
+	requests: number,
+	lead_requests: number,
+	input: number,
+	cached: number,
+	output: number,
+	thought: number,
+}
+
+type UsageState = { kind: "off" } | { kind: "pending" } | { kind: "loaded", totals: UsageTotals }
+
 type ClaimState =
 	{ kind: "empty" }
 	| { kind: "expired", owner: string, age_secs: number }
@@ -154,6 +165,7 @@ type Config = {
 	pins_dir: string,
 	tasks_dir: string,
 	cursors_dir: string,
+	usage_dir: string,
 	project_root: string,
 	default_gitignore_root: string?,
 	inside_project: boolean,
@@ -169,6 +181,7 @@ type Config = {
 	nudge_after_calls: number,
 	nudge_every_calls: number,
 	auto_inject: boolean,
+	track_usage: boolean,
 }
 
 type AgentState = {
@@ -179,6 +192,7 @@ type AgentState = {
 	dir_cache: DirCache,
 	topics: TopicFilter,
 	cursor: CursorState,
+	usage: UsageState,
 }
 
 type BoardContext = {
@@ -219,6 +233,7 @@ type BindOpts = {
 	nudge_after_calls: number?,
 	nudge_every_calls: number?,
 	auto_inject: boolean?,
+	track_usage: boolean?,
 }
 
 type BoardApi = {
@@ -241,6 +256,7 @@ type BoardApi = {
 
 type BoardHandle = BoardApi & {
 	read pin_host: (unknown, unknown, unknown, PinOpts?) -> PinReceipt,
+	read usage: () -> UsageTotals,
 }
 
 type CheckFn = (string, unknown, number, string, string?, boolean?) -> ()
@@ -281,6 +297,7 @@ local USAGE = "board.post(text, {topic?, reply_to?, to?}), "
 
 local bind_counter = 0
 local original_runs: { [any]: any } = setmetatable({}, { __mode = "k" })
+local original_requests: { [any]: any } = setmetatable({}, { __mode = "k" })
 
 local function load_check(): CheckFn
 	local loader: () -> any = assert(host.load(host.extensions._check, "=hx/ext/_check"))
@@ -590,6 +607,7 @@ local BIND_OPTIONS = {
 	dir = "string", fresh = "boolean", messages_max = "any", message_bytes_max = "any", posts_per_agent_max = "any",
 	inject_bytes_max = "any", pin_bytes_max = "any", tasks_max = "any", claim_ttl_secs = "any", trusted_keys = "any",
 	persist_cursor = "boolean", nudge_after_calls = "any", nudge_every_calls = "any", auto_inject = "boolean",
+	track_usage = "boolean",
 }
 local POST_OPTIONS = { topic = "any", reply_to = "any", to = "any" }
 local READ_OPTIONS = {
@@ -612,6 +630,7 @@ local function parse_options(opts: BindOpts?, project_root: string, bind_seq: nu
 		pins_dir = session_dir .. "/pins",
 		tasks_dir = session_dir .. "/tasks",
 		cursors_dir = session_dir .. "/cursors",
+		usage_dir = session_dir .. "/usage",
 		project_root = project_root,
 		default_gitignore_root = gitignore_root,
 		inside_project = is_beneath(session_dir, project_root),
@@ -629,6 +648,7 @@ local function parse_options(opts: BindOpts?, project_root: string, bind_seq: nu
 		nudge_after_calls = opt_int(raw_map, "nudge_after_calls", DEFAULT_NUDGE_AFTER_CALLS, 0, NUDGE_CALLS_CAP),
 		nudge_every_calls = opt_int(raw_map, "nudge_every_calls", DEFAULT_NUDGE_EVERY_CALLS, 1, NUDGE_CALLS_CAP),
 		auto_inject = if raw.auto_inject == nil then true else raw.auto_inject,
+		track_usage = if raw.track_usage == nil then true else raw.track_usage,
 	}
 end
 
@@ -668,6 +688,7 @@ local function get_agent_state(ctx: BoardContext, owner_key: string): AgentState
 		return existing
 	end
 	local cursor: CursorState = if ctx.cfg.persist_cursor then { kind = "pending" } else { kind = "off" }
+	local usage_state: UsageState = if ctx.cfg.track_usage then { kind = "pending" } else { kind = "off" }
 	local fresh: AgentState = {
 		seen = {},
 		post_count = 0,
@@ -676,6 +697,7 @@ local function get_agent_state(ctx: BoardContext, owner_key: string): AgentState
 		dir_cache = { kind = "scan" },
 		topics = { kind = "all" },
 		cursor = cursor,
+		usage = usage_state,
 	}
 	ctx.states[owner_key] = fresh
 	return fresh
@@ -1503,6 +1525,103 @@ local function wrap_lua_tool(ctx: BoardContext)
 	end
 end
 
+local function empty_usage(): UsageTotals
+	return { requests = 0, lead_requests = 0, input = 0, cached = 0, output = 0, thought = 0 }
+end
+
+local function decode_usage(where: string, path: string, rec: { [string]: any }): UsageTotals
+	local fields = { "requests", "lead_requests", "input", "cached", "output", "thought" }
+	for _, key in fields do
+		if type(rec[key]) ~= "number" then
+			error(("%s: invalid usage record %s"):format(where, path), 0)
+		end
+	end
+	return {
+		requests = rec.requests,
+		lead_requests = rec.lead_requests,
+		input = rec.input,
+		cached = rec.cached,
+		output = rec.output,
+		thought = rec.thought,
+	}
+end
+
+local function usage_file_path(ctx: BoardContext, actor: Actor): string
+	local slug = if actor.is_lead then "lead" else sanitize_author(actor.author) .. "-" .. tostring(math.floor(actor.run))
+	return ctx.cfg.usage_dir .. "/" .. slug .. ".json"
+end
+
+local function load_usage_once(ctx: BoardContext, state: AgentState, actor: Actor): UsageTotals
+	if state.usage.kind == "loaded" then
+		return state.usage.totals
+	end
+	local path = usage_file_path(ctx, actor)
+	local rec = read_json_optional("board.usage", path)
+	local totals = if rec then decode_usage("board.usage", path, rec) else empty_usage()
+	state.usage = { kind = "loaded" :: "loaded", totals = totals }
+	return totals
+end
+
+local function record_reply_usage(ctx: BoardContext, actor: Actor, reply: any)
+	local state = get_agent_state(ctx, actor.owner_key)
+	if state.usage.kind == "off" then
+		return
+	end
+	local totals = load_usage_once(ctx, state, actor)
+	local u: any = if type(reply) == "table" and type(reply.usage) == "table" then reply.usage else nil
+	totals.requests += 1
+	if actor.is_lead then
+		totals.lead_requests += 1
+	end
+	if u ~= nil then
+		totals.input += tonumber(u.total_input_tokens or u.initial_input_tokens) or 0
+		totals.cached += tonumber(u.total_cached_tokens) or 0
+		totals.output += tonumber(u.total_output_tokens) or 0
+		totals.thought += tonumber(u.total_thought_tokens) or 0
+	end
+	write_record(ctx, usage_file_path(ctx, actor), totals :: any, nil)
+end
+
+local function board_usage(ctx: BoardContext): UsageTotals
+	local tot = empty_usage()
+	for _, name in list_json_entries(ctx.cfg.usage_dir) do
+		local path = ctx.cfg.usage_dir .. "/" .. name
+		local rec = read_json_optional("board.usage", path)
+		if rec then
+			local row = decode_usage("board.usage", path, rec)
+			tot.requests += row.requests
+			tot.lead_requests += row.lead_requests
+			tot.input += row.input
+			tot.cached += row.cached
+			tot.output += row.output
+			tot.thought += row.thought
+		end
+	end
+	return tot
+end
+
+local function wrap_request_usage(ctx: BoardContext)
+	if type(ctx.loop.request) ~= "function" then
+		return
+	end
+	if not ctx.cfg.track_usage then
+		if original_requests[ctx.loop] ~= nil then
+			ctx.loop.request = original_requests[ctx.loop]
+		end
+		return
+	end
+	local base_request: (...any) -> any = original_requests[ctx.loop] or ctx.loop.request
+	original_requests[ctx.loop] = base_request
+	ctx.loop.request = function(...: any)
+		local actor = current_actor(ctx.loop)
+		local reply = base_request(...)
+		if not (actor.isolated and ctx.cfg.inside_project) then
+			record_reply_usage(ctx, actor, reply)
+		end
+		return reply
+	end
+end
+
 local function upsert_function(M: any, api: BoardApi)
 	if type(M.functions) ~= "table" then
 		return
@@ -1578,9 +1697,13 @@ local function bind(M: any, opts: BindOpts?): BoardHandle
 	handle_tbl.pin_host = function(key_raw: unknown, value: unknown, note_raw: unknown, pin_opts: PinOpts?)
 		return write_pin(ctx, "host", 0, "host", key_raw, value, note_raw, pin_opts)
 	end
+	handle_tbl.usage = function(): UsageTotals
+		return board_usage(ctx)
+	end
 	local public_api: BoardApi = table.freeze(public_tbl)
 	upsert_function(M, public_api)
 	wrap_lua_tool(ctx)
+	wrap_request_usage(ctx)
 	return table.freeze(handle_tbl) :: any
 end
 

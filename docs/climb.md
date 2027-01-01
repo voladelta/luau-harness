@@ -22,8 +22,15 @@ lead's `lua` environment. Scripts can also bind it directly with `hx --run`:
 
 ```lua
 local loop = assert(host.load(host.default_loop, "=loop"))()
-local climb = assert(host.load(host.extensions._climb, "=hx/ext/_climb"))().bind(loop)
+local climb = assert(host.load(host.extensions._climb, "=hx/ext/_climb"))().bind(loop, {
+	on_overlay = function(dest_root, keep, purpose) end,
+})
 ```
+
+`climb.bind(loop, opts?)` accepts an optional `{ on_overlay = fn }` hook called after `keep` files
+are copied to `dest_root` with `purpose` in `"stage" | "checkpoint" | "seed" | "apply"` (useful for
+domain-specific normalization or comment stripping on `"seed"` / `"checkpoint"` without patching
+`_climb`).
 
 ### `climb.init(options)`
 
@@ -45,6 +52,8 @@ and `state.json`.
 | `eval_timeout_secs` | no | `180` | Per-evaluation timeout in seconds |
 | `eval_network` | no | `M.shell_network` | Allow or block network sockets inside evaluator commands |
 | `eval_env` | no | unset | Extra environment variables for evaluator commands (reserved `CLIMB_VERIFY`, `GIT_CEILING_DIRECTORIES`, `TMPDIR`, `TMP`, `TEMP` cannot be overridden) |
+| `worker_prompt_suffix` | no | unset | Optional domain guidance appended to every worker leg prompt |
+| `referee_prompt_suffix` | no | unset | Optional domain lock-in guidance appended to every plateau referee prompt |
 | `state_dir` | no | `".hx/climb"` | Host state directory, always excluded from worker copies |
 
 Accepted evaluator score formats (last matching line in stdout): `SCORE: <num>`,
@@ -78,6 +87,8 @@ Runs single-agent relays (`workers = 1`) or asynchronous parallel swarms (`worke
 | `seed_dirs` | `{}` | Optional external checkpoint directories verified against `base/` before launch |
 | `eval_network` | plan / `M.shell_network` | Override evaluator network access for this run |
 | `eval_env` | plan / unset | Extra environment variables merged over plan `eval_env` for evaluator commands |
+| `worker_prompt_suffix` | plan / unset | Override or clear (`""`) the plan's worker prompt suffix for this run |
+| `referee_prompt_suffix` | plan / unset | Override or clear (`""`) the plan's referee prompt suffix for this run |
 | `max_concurrent_evals` | unlimited | Cap concurrently running host evaluations using a FIFO queue |
 | `apply` | `true` | Copy winning `best/` `keep` files back into the repository working tree |
 

@@ -9,10 +9,16 @@ export type HintTier = "tight" | "medium" | "bold"
 export type StopReason = "completed" | "plateau_reset" | "budget_reached" | "timed_out" | "failed"
 export type BudgetDecision = "grant" | "wait" | "exhausted"
 export type OverlayPurpose = "stage" | "checkpoint" | "seed" | "apply"
+export type OverlayHook = (string, { string }, OverlayPurpose) -> ()
+
+export type BindOptions = {
+	on_overlay: OverlayHook?,
+}
 
 export type EvalOptions = {
 	network: boolean?,
 	env: { [string]: string }?,
+	on_overlay: OverlayHook?,
 }
 
 export type TokenRates = {
@@ -43,6 +49,8 @@ export type Plan = {
 	eval_timeout_secs: number,
 	eval_network: boolean?,
 	eval_env: { [string]: string }?,
+	worker_prompt_suffix: string?,
+	referee_prompt_suffix: string?,
 	leg_max_requests: number?,
 	max_requests: number?,
 	leg_max_output_tokens: number?,
@@ -547,6 +555,19 @@ function climb.validate_keep_path(raw: string): string
 	return table.concat(parts, "/")
 end
 
+local function normalize_prompt_suffix(name: string, raw: any): string?
+	if raw == nil then
+		return nil
+	end
+	assert(type(raw) == "string", name .. " must be a string")
+	local cleaned = trim(raw)
+	return if cleaned ~= "" then cleaned else nil
+end
+
+local function append_prompt_suffix(base: string, suffix: string?): string
+	return if type(suffix) == "string" and suffix ~= "" then base .. "\n\n" .. suffix else base
+end
+
 local function normalize_eval_env(raw: any): { [string]: string }?
 	if raw == nil then
 		return nil
@@ -755,7 +776,13 @@ local function copy_clean_tree(from_dir: string, to_dir: string, exclude_rel: st
 	end
 end
 
-function climb.overlay_keep_files(source_root: string, dest_root: string, keep: { string }, _purpose: OverlayPurpose?)
+function climb.overlay_keep_files(
+	source_root: string,
+	dest_root: string,
+	keep: { string },
+	purpose: OverlayPurpose?,
+	on_overlay: OverlayHook?
+)
 	assert(#keep > 0, "keep must list at least one file")
 	for _, raw in keep do
 		local rel = climb.validate_keep_path(raw)
@@ -778,13 +805,22 @@ function climb.overlay_keep_files(source_root: string, dest_root: string, keep: 
 			error("copy keep file failed for " .. rel .. ": " .. trim(cp.out), 0)
 		end
 	end
+	if on_overlay ~= nil and purpose ~= nil then
+		on_overlay(dest_root, keep, purpose)
+	end
 end
 
-local function stage_candidate(raw_path: string?, base_dir: string, stage_dir: string, keep: { string })
+local function stage_candidate(
+	raw_path: string?,
+	base_dir: string,
+	stage_dir: string,
+	keep: { string },
+	on_overlay: OverlayHook?
+)
 	remove_tree(stage_dir)
 	mkdir_p(stage_dir)
 	if raw_path == nil then
-		climb.overlay_keep_files(base_dir, stage_dir, keep, "stage")
+		climb.overlay_keep_files(base_dir, stage_dir, keep, "stage", on_overlay)
 		return
 	end
 	assert(type(raw_path) == "string" and trim(raw_path) ~= "", "candidate path must be a non-empty string")
@@ -792,7 +828,7 @@ local function stage_candidate(raw_path: string?, base_dir: string, stage_dir: s
 	local st = host.stat(resolved)
 	assert(st, "candidate path not found: " .. raw_path)
 	if st.type == "dir" then
-		climb.overlay_keep_files(resolved, stage_dir, keep, "stage")
+		climb.overlay_keep_files(resolved, stage_dir, keep, "stage", on_overlay)
 		return
 	end
 	assert(st.type == "file", "candidate path must be a regular file or directory: " .. raw_path)
@@ -800,7 +836,7 @@ local function stage_candidate(raw_path: string?, base_dir: string, stage_dir: s
 	if #keep == 1 then
 		target_rel = climb.validate_keep_path(keep[1])
 	else
-		climb.overlay_keep_files(base_dir, stage_dir, keep, "stage")
+		climb.overlay_keep_files(base_dir, stage_dir, keep, "stage", on_overlay)
 		local cand_base = resolved:match("([^/]+)$")
 		local matched = {}
 		for _, k in keep do
@@ -820,6 +856,9 @@ local function stage_candidate(raw_path: string?, base_dir: string, stage_dir: s
 		mkdir_p(pdir)
 	end
 	assert(host.sh({ "cp", "-p", "--", resolved, dst }, { timeout = 30 }).code == 0, "stage candidate failed")
+	if on_overlay ~= nil then
+		on_overlay(stage_dir, keep, "stage")
+	end
 end
 
 local function hash_step(h: number, byte: number, prime: number): number
@@ -1117,7 +1156,7 @@ function climb.build_referee_prompt(
 	local total_calls = #steps
 	local win_len = math.min(total_calls, RECENT_STEPS_WINDOW)
 	local earlier_end = total_calls - win_len
-	return (
+	local prompt = (
 		"Decide whether this autonomous problem-solving session should CONTINUE or RESET "
 		.. "(restart with a clean context from its best verified solution).\n\n"
 		.. 'Recommend `"decision": "RESET"` ONLY when BOTH are clearly true from the session history:\n'
@@ -1147,6 +1186,7 @@ function climb.build_referee_prompt(
 		.. ("=== RECENT ACTIVITY WINDOW (LAST %d STEPS) ===\n"):format(win_len)
 		.. format_recent_steps(steps, earlier_end + 1, effective_elapsed)
 	)
+	return append_prompt_suffix(prompt, plan.referee_prompt_suffix)
 end
 
 local TIER_GUIDANCE: { [HintTier]: string } = {
@@ -1212,7 +1252,7 @@ function climb.build_worker_prompt(plan: Plan, starting_score: number, target: n
 				start_str, unit, climb.format_score(target))
 		else ("Objective: %s the valid score as far as possible%s, and keep iterating until this session ends.")
 			:format(plan.direction, unit)
-	return (
+	local prompt = (
 		"Task: " .. plan.goal .. "\n\n"
 		.. ("Submission file(s): `%s` (current verified score: %s%s).\n\n"):format(files, start_str, unit)
 		.. target_block .. "\n\n"
@@ -1229,6 +1269,7 @@ function climb.build_worker_prompt(plan: Plan, starting_score: number, target: n
 		.. "- Feel free to build fast diagnostics, explore structural tradeoffs, or completely rethink the architecture "
 		.. "and data layout from scratch—do not wrap up early after a modest improvement."
 	)
+	return append_prompt_suffix(prompt, plan.worker_prompt_suffix)
 end
 
 local function stage_eval_dirs(base_dir: string, scratch_parent: string): (string, string)
@@ -1382,7 +1423,8 @@ function climb.evaluate_clean(
 		end
 		verify_dir = vdir
 		eval_tmp = etmp
-		local overlaid, overlay_err = pcall(climb.overlay_keep_files, candidate_dir, vdir, keep, "stage")
+		local on_overlay: OverlayHook? = if eval_opts ~= nil then eval_opts.on_overlay else nil
+		local overlaid, overlay_err = pcall(climb.overlay_keep_files, candidate_dir, vdir, keep, "stage", on_overlay)
 		if not overlaid then
 			return {
 				ok = false,
@@ -1438,6 +1480,8 @@ local function validate_plan(plan: Plan)
 	assert(type(plan.eval_command) == "string" and trim(plan.eval_command) ~= "", "eval must not be empty")
 	assert(plan.eval_network == nil or type(plan.eval_network) == "boolean", "eval_network must be a boolean")
 	plan.eval_env = normalize_eval_env(plan.eval_env)
+	plan.worker_prompt_suffix = normalize_prompt_suffix("worker_prompt_suffix", plan.worker_prompt_suffix)
+	plan.referee_prompt_suffix = normalize_prompt_suffix("referee_prompt_suffix", plan.referee_prompt_suffix)
 	validate_score_bounds(plan.min_score, plan.max_score)
 	assert(climb.score_in_bounds(plan.baseline_score, plan.min_score, plan.max_score), "baseline_score outside valid bounds")
 	assert(plan.eval_timeout_secs >= 1, "eval_timeout_secs must be >= 1")
@@ -1544,12 +1588,18 @@ local function leg_host_dir(state_dir: string, leg_number: number): string
 	return ("%s/legs/leg-%04d"):format(state_dir, leg_number)
 end
 
-local function promote_incumbent(state_dir: string, source_dir: string, keep: { string }, apply: boolean)
+local function promote_incumbent(
+	state_dir: string,
+	source_dir: string,
+	keep: { string },
+	apply: boolean,
+	on_overlay: OverlayHook?
+)
 	local best_dir = state_dir .. "/best"
 	mkdir_p(best_dir)
-	climb.overlay_keep_files(source_dir, best_dir, keep, "checkpoint")
+	climb.overlay_keep_files(source_dir, best_dir, keep, "checkpoint", on_overlay)
 	if apply then
-		climb.overlay_keep_files(source_dir, host.cwd, keep, "apply")
+		climb.overlay_keep_files(source_dir, host.cwd, keep, "apply", on_overlay)
 	end
 end
 
@@ -1824,6 +1874,7 @@ type RunContext = {
 	referee_effort: string,
 	referee_model_override: string?,
 	run_eval_opts: EvalOptions,
+	on_overlay: OverlayHook?,
 	max_concurrent_evals: number?,
 	eval_wait_secs: number,
 	models: { string },
@@ -1853,12 +1904,14 @@ local function resolve_eval_opts(
 	plan_net: boolean?,
 	opt_net: boolean?,
 	plan_env: { [string]: string }?,
-	opt_env: { [string]: string }?
+	opt_env: { [string]: string }?,
+	on_overlay: OverlayHook?
 ): EvalOptions
 	local network = if opt_net ~= nil then opt_net elseif plan_net ~= nil then plan_net else (M.shell_network ~= false)
 	return {
 		network = network,
 		env = merge_eval_env(plan_env, opt_env),
+		on_overlay = on_overlay,
 	}
 end
 
@@ -1903,6 +1956,8 @@ local function build_init_plan(opts: { [string]: any }, keep: { string }, direct
 		eval_timeout_secs = eval_timeout,
 		eval_network = eval_network,
 		eval_env = eval_env,
+		worker_prompt_suffix = normalize_prompt_suffix("worker_prompt_suffix", opts.worker_prompt_suffix),
+		referee_prompt_suffix = normalize_prompt_suffix("referee_prompt_suffix", opts.referee_prompt_suffix),
 		leg_max_requests = opts.leg_max_requests,
 		max_requests = opts.max_requests,
 		leg_max_output_tokens = opts.leg_max_output_tokens,
@@ -1917,10 +1972,13 @@ local function build_init_plan(opts: { [string]: any }, keep: { string }, direct
 	return plan
 end
 
+local BIND_OPTIONS = {
+	on_overlay = "function",
+}
 local INIT_OPTIONS = {
 	keep = "any", eval = "any", direction = "any", goal = "string", unit = "string", hint_first_leg = "boolean",
 	targets = "table", min_score = "number", max_score = "number", eval_timeout_secs = "number", eval_network = "boolean",
-	eval_env = "any", state_dir = "any", rates = "table",
+	eval_env = "any", worker_prompt_suffix = "string", referee_prompt_suffix = "string", state_dir = "any", rates = "table",
 	max_requests = "number", max_output_tokens = "number", max_seconds = "number", budget_usd = "number",
 	leg_max_requests = "number", leg_max_output_tokens = "number", leg_max_seconds = "number", leg_budget_usd = "number",
 }
@@ -1928,13 +1986,14 @@ local RUN_OPTIONS = {
 	workers = "number", swarm_mode = "string", models = "any", effort = "string", referee_model = "string",
 	referee_effort = "string", referee = "boolean", plateau_threshold = "number", referee_wall_secs = "number",
 	min_calls_before_referee = "number", context_window = "number", seed_dirs = "table", eval_network = "boolean",
-	eval_env = "any", max_concurrent_evals = "number", apply = "boolean", state_dir = "any", rates = "table",
+	eval_env = "any", worker_prompt_suffix = "string", referee_prompt_suffix = "string", max_concurrent_evals = "number",
+	apply = "boolean", state_dir = "any", rates = "table",
 	max_legs = "number", max_requests = "number", max_output_tokens = "number", max_seconds = "number",
 	budget_usd = "number", leg_max_requests = "number", leg_max_output_tokens = "number", leg_max_seconds = "number",
 	leg_budget_usd = "number",
 }
 
-local function climb_init(M: any, opts: { [string]: any })
+local function climb_init(M: any, opts: { [string]: any }, on_overlay: OverlayHook?)
 	assert(type(opts) == "table", "climb.init expects an options table")
 	check_options("climb.init", opts, INIT_OPTIONS)
 	local state_dir = normalize_state_dir(opts.state_dir)
@@ -1949,7 +2008,7 @@ local function climb_init(M: any, opts: { [string]: any })
 	validate_score_bounds(min_score, max_score)
 	local eval_network: boolean? = opts.eval_network
 	local eval_env = normalize_eval_env(opts.eval_env)
-	local init_eval_opts = resolve_eval_opts(M, eval_network, nil, eval_env, nil)
+	local init_eval_opts = resolve_eval_opts(M, eval_network, nil, eval_env, nil, on_overlay)
 
 	local base_dir = state_dir .. "/base"
 	copy_clean_tree(host.cwd, base_dir, state_dir)
@@ -1968,7 +2027,7 @@ local function climb_init(M: any, opts: { [string]: any })
 	end
 	local best_dir = state_dir .. "/best"
 	mkdir_p(best_dir)
-	climb.overlay_keep_files(base_dir, best_dir, keep, "checkpoint")
+	climb.overlay_keep_files(base_dir, best_dir, keep, "checkpoint", on_overlay)
 	write_json_atomic(state_dir .. "/plan.json", plan)
 
 	local state: RunState = {
@@ -1985,12 +2044,12 @@ local function climb_init(M: any, opts: { [string]: any })
 	return { plan = plan, state = state, baseline_ms = baseline.duration_ms }
 end
 
-local function climb_eval(M: any, target: string?, state_dir_opt: string?)
+local function climb_eval(M: any, target: string?, state_dir_opt: string?, on_overlay: OverlayHook?)
 	local state_dir = normalize_state_dir(state_dir_opt)
 	local plan = load_plan(state_dir)
 	local which = if target == nil or target == "" then "best" else target
 	local cleanup_dir: string? = nil
-	local eval_opts = resolve_eval_opts(M, plan.eval_network, nil, plan.eval_env, nil)
+	local eval_opts = resolve_eval_opts(M, plan.eval_network, nil, plan.eval_env, nil, on_overlay)
 	local ok_ev, outcome_or_err = host.try(function(): EvalOutcome
 		local cand_dir: string
 		if which == "best" then
@@ -2010,7 +2069,7 @@ local function climb_eval(M: any, target: string?, state_dir_opt: string?)
 				local stage = trim(mk.out or "")
 				assert(stage ~= "", "mktemp returned empty stage path")
 				cleanup_dir = stage
-				stage_candidate(which, host.cwd, stage, plan.keep)
+				stage_candidate(which, host.cwd, stage, plan.keep, on_overlay)
 				cand_dir = stage
 			end
 		end
@@ -2103,7 +2162,7 @@ local function verify_seed_dirs(
 		host.log(("climb: verified seed #%d (%s) -> %s%s")
 			:format(idx, seed_dir, climb.format_score(ev.score), unit_pad(plan.unit)))
 		if climb.is_better(plan.direction, ev.score, state.incumbent_score) then
-			promote_incumbent(state_dir, seed_dir, plan.keep, apply)
+			promote_incumbent(state_dir, seed_dir, plan.keep, apply, run_eval_opts.on_overlay)
 			state.incumbent_score = ev.score
 		end
 		table.insert(verified, { dir = seed_dir, score = ev.score, hash = h })
@@ -2117,7 +2176,8 @@ local function ensure_run_islands(
 	plan: Plan,
 	state: RunState,
 	workers: number,
-	verified_seeds: { VerifiedSeed }
+	verified_seeds: { VerifiedSeed },
+	on_overlay: OverlayHook?
 )
 	while #state.islands < workers do
 		local island_id = #state.islands + 1
@@ -2125,12 +2185,12 @@ local function ensure_run_islands(
 		mkdir_p(ibest)
 		local init_score, init_hash
 		if #verified_seeds == 0 then
-			climb.overlay_keep_files(best_dir, ibest, plan.keep, "checkpoint")
+			climb.overlay_keep_files(best_dir, ibest, plan.keep, "checkpoint", on_overlay)
 			init_score = state.incumbent_score
 			init_hash = climb.hash_keep_files(ibest, plan.keep)
 		else
 			local seed = verified_seeds[((island_id - 1) % #verified_seeds) + 1]
-			climb.overlay_keep_files(seed.dir, ibest, plan.keep, "checkpoint")
+			climb.overlay_keep_files(seed.dir, ibest, plan.keep, "checkpoint", on_overlay)
 			init_score = seed.score
 			init_hash = seed.hash
 		end
@@ -2159,15 +2219,29 @@ local function initial_run_slots(state: RunState, workers: number): (number, { S
 	return next_leg_number, slots
 end
 
-local function new_run_context(M: any, opts: { [string]: any }): RunContext
+local function apply_run_prompt_suffixes(plan: Plan, opts: { [string]: any }): Plan
+	if opts.worker_prompt_suffix == nil and opts.referee_prompt_suffix == nil then
+		return plan
+	end
+	local merged: Plan = table.clone(plan)
+	if opts.worker_prompt_suffix ~= nil then
+		merged.worker_prompt_suffix = normalize_prompt_suffix("worker_prompt_suffix", opts.worker_prompt_suffix)
+	end
+	if opts.referee_prompt_suffix ~= nil then
+		merged.referee_prompt_suffix = normalize_prompt_suffix("referee_prompt_suffix", opts.referee_prompt_suffix)
+	end
+	return merged
+end
+
+local function new_run_context(M: any, opts: { [string]: any }, on_overlay: OverlayHook?): RunContext
 	local state_dir = normalize_state_dir(opts.state_dir)
-	local plan, state = load_plan(state_dir), load_state(state_dir)
+	local plan, state = apply_run_prompt_suffixes(load_plan(state_dir), opts), load_state(state_dir)
 	local base_dir, best_dir = state_dir .. "/base", state_dir .. "/best"
 	local workers: number = if type(opts.workers) == "number" then math.floor(opts.workers) else 1
 	assert(workers >= 1 and workers <= 16, "workers must be between 1 and 16")
 	local swarm_mode: SwarmMode = if type(opts.swarm_mode) == "string" then climb.parse_swarm_mode(opts.swarm_mode) else "greedy"
 	local apply = opts.apply ~= false
-	local run_eval_opts = resolve_eval_opts(M, plan.eval_network, opts.eval_network, plan.eval_env, normalize_eval_env(opts.eval_env))
+	local run_eval_opts = resolve_eval_opts(M, plan.eval_network, opts.eval_network, plan.eval_env, normalize_eval_env(opts.eval_env), on_overlay)
 	local max_concurrent_evals: number? = nil
 	if opts.max_concurrent_evals ~= nil then
 		assert(opts.max_concurrent_evals >= 1, "max_concurrent_evals must be >= 1")
@@ -2180,7 +2254,7 @@ local function new_run_context(M: any, opts: { [string]: any }): RunContext
 	local budget_usd_opt = opts.budget_usd or plan.budget_usd
 	local has_total_cap = max_requests_opt ~= nil or max_output_opt ~= nil or max_seconds_opt ~= nil or budget_usd_opt ~= nil
 	local verified_seeds = verify_seed_dirs(state_dir, base_dir, plan, state, run_eval_opts, apply, opts.seed_dirs)
-	ensure_run_islands(state_dir, best_dir, plan, state, workers, verified_seeds)
+	ensure_run_islands(state_dir, best_dir, plan, state, workers, verified_seeds, on_overlay)
 	local next_leg_number, slots = initial_run_slots(state, workers)
 	return {
 		M = M, state_dir = state_dir, base_dir = base_dir, best_dir = best_dir, plan = plan, state = state,
@@ -2192,7 +2266,7 @@ local function new_run_context(M: any, opts: { [string]: any }): RunContext
 		worker_effort = if type(opts.effort) == "string" then opts.effort else M.effort,
 		referee_effort = if type(opts.referee_effort) == "string" then opts.referee_effort else "medium",
 		referee_model_override = if type(opts.referee_model) == "string" and opts.referee_model ~= "" then opts.referee_model else nil,
-		run_eval_opts = run_eval_opts, max_concurrent_evals = max_concurrent_evals,
+		run_eval_opts = run_eval_opts, on_overlay = on_overlay, max_concurrent_evals = max_concurrent_evals,
 		eval_wait_secs = math.ceil(workers / eval_slots) * plan.eval_timeout_secs + 120,
 		models = parse_run_models(M, opts.models), rates = opts.rates or plan.rates,
 		leg_max_requests = opts.leg_max_requests or plan.leg_max_requests or DEFAULT_LEG_MAX_REQUESTS,
@@ -2375,7 +2449,7 @@ local function launch_worker_for_assignment(
 	remove_tree(host_leg)
 	mkdir_p(host_leg)
 	copy_clean_tree(ctx.base_dir, work_dir, nil)
-	climb.overlay_keep_files(assignment.seed_dir, work_dir, ctx.plan.keep, "seed")
+	climb.overlay_keep_files(assignment.seed_dir, work_dir, ctx.plan.keep, "seed", ctx.on_overlay)
 	local seed_hash = climb.hash_keep_files(work_dir, ctx.plan.keep)
 	log_leg_start(ctx, assignment, island_id, hint_tier, target_hint)
 
@@ -2572,7 +2646,7 @@ local function poll_eval_requests(ctx: RunContext, leg: ActiveLeg, ipc: string, 
 			remove_tree(stage_copy)
 		end
 		mkdir_p(stage_copy)
-		local ok_cp, cp_err = pcall(climb.overlay_keep_files, cand_dir :: string, stage_copy, ctx.plan.keep, "stage")
+		local ok_cp, cp_err = pcall(climb.overlay_keep_files, cand_dir :: string, stage_copy, ctx.plan.keep, "stage", ctx.on_overlay)
 		if not ok_cp then
 			remove_tree(stage_copy)
 			write_json_atomic(ipc .. "/resp-" .. req_id .. ".json", { ok = false, error = tostring(cp_err) })
@@ -2792,7 +2866,7 @@ local function handle_eval_done(ctx: RunContext, child_id: number, entry: EvalCh
 		if leg.leg_best_score == nil or climb.is_better(ctx.plan.direction, score, leg.leg_best_score) then
 			local cp_dir = leg.host_leg_dir .. "/best_candidate"
 			mkdir_p(cp_dir)
-			climb.overlay_keep_files(entry.stage_dir, cp_dir, ctx.plan.keep, "checkpoint")
+			climb.overlay_keep_files(entry.stage_dir, cp_dir, ctx.plan.keep, "checkpoint", ctx.on_overlay)
 			leg.leg_best_score = score
 			write_json_atomic(leg.host_leg_dir .. "/best_score.json", { score = score })
 			improved_leg = true
@@ -2815,7 +2889,7 @@ local function handle_eval_done(ctx: RunContext, child_id: number, entry: EvalCh
 			pool_live_usage = pool_live_usage(ctx),
 		})
 		if ctx.swarm_mode == "greedy" and climb.is_better(ctx.plan.direction, score, ctx.state.incumbent_score) then
-			promote_incumbent(ctx.state_dir, entry.stage_dir, ctx.plan.keep, ctx.apply)
+			promote_incumbent(ctx.state_dir, entry.stage_dir, ctx.plan.keep, ctx.apply, ctx.on_overlay)
 			ctx.state.incumbent_score = score
 			ctx.state.incumbent_leg = leg.leg_number
 			ctx.state.pool_consecutive_stalls = 0
@@ -3062,13 +3136,13 @@ local function apply_leg_promotions(
 	local beat_seed = climb.is_better(ctx.plan.direction, best_score, leg.starting_score)
 	local already_isl = scores_equal(best_score, isl.best_score) and best_hash == isl.best_hash and beat_seed
 	if ((ctx.swarm_mode == "isolated" or beat_seed) and climb.is_better(ctx.plan.direction, best_score, isl.best_score)) or already_isl then
-		climb.overlay_keep_files(best_source, island_best_dir(ctx.state_dir, isl.island), ctx.plan.keep, "checkpoint")
+		climb.overlay_keep_files(best_source, island_best_dir(ctx.state_dir, isl.island), ctx.plan.keep, "checkpoint", ctx.on_overlay)
 		isl.best_score = best_score
 		isl.best_hash = best_hash
 		improved_island = true
 	end
 	if climb.is_better(ctx.plan.direction, best_score, ctx.state.incumbent_score) then
-		promote_incumbent(ctx.state_dir, best_source, ctx.plan.keep, ctx.apply)
+		promote_incumbent(ctx.state_dir, best_source, ctx.plan.keep, ctx.apply, ctx.on_overlay)
 		ctx.state.incumbent_score = best_score
 		ctx.state.incumbent_leg = leg.leg_number
 		improved_incumbent = true
@@ -3268,9 +3342,9 @@ local function run_event_loop(ctx: RunContext)
 	end
 end
 
-local function climb_run(M: any, opts_raw: { [string]: any }?)
+local function climb_run(M: any, opts_raw: { [string]: any }?, on_overlay: OverlayHook?)
 	check_options("climb.run", opts_raw, RUN_OPTIONS)
-	local ctx = new_run_context(M, opts_raw or {})
+	local ctx = new_run_context(M, opts_raw or {}, on_overlay)
 	local ok_loop, loop_err = host.try(run_event_loop, ctx)
 	cleanup_all(ctx)
 	write_json_atomic(ctx.state_dir .. "/state.json", ctx.state)
@@ -3278,7 +3352,7 @@ local function climb_run(M: any, opts_raw: { [string]: any }?)
 		error(loop_err, 0)
 	end
 	if ctx.apply then
-		climb.overlay_keep_files(ctx.best_dir, host.cwd, ctx.plan.keep, "apply")
+		climb.overlay_keep_files(ctx.best_dir, host.cwd, ctx.plan.keep, "apply", ctx.on_overlay)
 	end
 	host.log(("climb: finished (workers=%d, mode=%s) · baseline = %s%s -> best = %s%s · %d leg(s), %d req, %d out tok")
 		:format(ctx.workers, ctx.swarm_mode, climb.format_score(ctx.plan.baseline_score), unit_pad(ctx.plan.unit),
@@ -3296,17 +3370,19 @@ local function climb_run(M: any, opts_raw: { [string]: any }?)
 	}
 end
 
-function climb.bind(M: any)
+function climb.bind(M: any, bind_opts: BindOptions?)
+	check_options("climb.bind", bind_opts, BIND_OPTIONS)
+	local on_overlay: OverlayHook? = if bind_opts ~= nil then bind_opts.on_overlay else nil
 	return table.freeze({
 		init = function(opts: { [string]: any })
-			return climb_init(M, opts)
+			return climb_init(M, opts, on_overlay)
 		end,
 		eval = function(target: string?, state_dir_opt: string?)
-			return climb_eval(M, target, state_dir_opt)
+			return climb_eval(M, target, state_dir_opt, on_overlay)
 		end,
 		status = climb_status,
 		run = function(opts_raw: { [string]: any }?)
-			return climb_run(M, opts_raw)
+			return climb_run(M, opts_raw, on_overlay)
 		end,
 	})
 end
