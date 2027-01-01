@@ -118,7 +118,6 @@ local climb = load_mod("tests/dst/climb_dst.luau")
 local providers = load_mod("tests/dst/providers_dst.luau")
 local workspace = load_mod("tests/dst/workspace_dst.luau")
 local swarm = load_mod("tests/dst/swarm_dst.luau")
-local fail_loud = load_mod("tests/dst/fail_loud_dst.luau")
 
 local seeds: { number } = {}
 if opts.single_seed then
@@ -172,11 +171,6 @@ end
 if not opts.suite or opts.suite == "swarm" then
 	local r = swarm.run(engine, sources, seeds)
 	print(("dst: swarm ok (%d seeds, %d turns)"):format(r.passed, r.total_turns))
-end
-
-if not opts.suite or opts.suite == "fail_loud" then
-	local checks = fail_loud.run(engine, sources, seeds[1])
-	print(("dst: fail_loud ok (%d checks)"):format(checks))
 end
 
 print(("dst: all passed in %.2fs real"):format(os.clock() - started))

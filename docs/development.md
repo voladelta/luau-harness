@@ -41,7 +41,7 @@ clang-tidy -p build-dev --quiet src/*.cpp
 
 `tests/dst/run.luau` runs Deterministic Simulation Tests inside `hx --run` against the embedded `loop.luau` and
 extensions using a single-threaded tick scheduler, seeded PRNG, simulated HTTP/shell fault injection, and an in-memory
-VFS with crash durability checks (`turn_context`, `agents`, `board`, `climb`, `swarm`, `providers`, `workspace`, `fail_loud`, plus a static determinism check).
+VFS with crash durability checks (`turn_context`, `agents`, `board`, `climb`, `swarm`, `providers`, `workspace`, plus a static determinism check).
 
 `tests/agent_test.py` drives the whole binary against a stand-in model server, a fresh project and home directory
 for each test, covering the loop, providers, workflows and Landlock wall.

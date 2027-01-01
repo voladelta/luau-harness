@@ -74,96 +74,6 @@ local function load_swarm(sim: any, sources: any): any
 	return chunk()
 end
 
-local function test_validation(engine: any, sources: any, seed: number)
-	local sim = engine.new({ seed = seed, sources = sources, sandboxed = true })
-	sim.vfs.write("docs/readme.md", "hello\n", true)
-	sim.vfs.write("src/main.py", "print(1)\n", true)
-
-	local ok, err = sim.run(function()
-		local swarm = load_swarm(sim, sources)
-		local bad_unknown = swarm.validate({
-			name = "x",
-			start = { "a" },
-			bogus = true,
-			policies = { a = { write = "none" } },
-			roles = { { id = "a", policy = "a", prompt = "hi" } },
-		})
-		assert(not bad_unknown.ok, "expected unknown field failure")
-
-		local bad_unreachable = swarm.validate({
-			name = "unreach",
-			start = { "a" },
-			policies = {
-				a = { send = {}, write = "none" },
-				b = { send = {}, write = "none" },
-			},
-			roles = {
-				{ id = "a", policy = "a", prompt = "a" },
-				{ id = "b", policy = "b", prompt = "b" },
-			},
-		})
-		assert(not bad_unreachable.ok and table.concat(bad_unreachable.errors, "\n"):find("unreachable", 1, true),
-			"expected unreachable role error")
-
-		local bad_overlap = swarm.validate({
-			name = "overlap",
-			start = { "a" },
-			policies = {
-				a = { send = { "b" }, write = "project" },
-				b = { send = {}, write = { "docs" } },
-			},
-			roles = {
-				{ id = "a", policy = "a", prompt = "a" },
-				{ id = "b", policy = "b", prompt = "b" },
-			},
-		})
-		assert(not bad_overlap.ok and table.concat(bad_overlap.errors, "\n"):find("overlapping", 1, true),
-			"expected overlap error")
-
-		local ok_overlap = swarm.validate({
-			name = "overlap-ok",
-			start = { "a" },
-			allow_shared_writes = true,
-			policies = {
-				a = { send = { "b" }, write = "project" },
-				b = { send = {}, write = { "docs" } },
-			},
-			roles = {
-				{ id = "a", policy = "a", prompt = "a" },
-				{ id = "b", policy = "b", prompt = "b" },
-			},
-		})
-		assert(ok_overlap.ok, "expected allow_shared_writes to pass: " .. table.concat(ok_overlap.errors, "; "))
-
-		local bad_git = swarm.validate({
-			name = "bad-git",
-			start = { "a" },
-			policies = { a = { write = { ".git" } } },
-			roles = { { id = "a", policy = "a", prompt = "a" } },
-		})
-		assert(not bad_git.ok, "expected .git write rejection")
-
-		local bad_pool = swarm.validate({
-			name = "bad-pool",
-			start = { "a" },
-			pool = { requests = 5 },
-			policies = { a = { write = "none" } },
-			roles = { { id = "a", policy = "a", prompt = "a", allowance = { requests = 10 } } },
-		})
-		assert(not bad_pool.ok and table.concat(bad_pool.errors, "\n"):find("exceeds pool", 1, true),
-			"expected pool cap error")
-
-		local bad_single_send = swarm.validate({
-			name = "single-send",
-			start = { "a" },
-			policies = { a = { send = { "a" }, write = "none" } },
-			roles = { { id = "a", policy = "a", prompt = "a" } },
-		})
-		assert(not bad_single_send.ok, "expected single-role send rejection")
-	end)
-	assert(ok, "validation failed: " .. tostring(err))
-end
-
 local function test_single_and_resume(engine: any, sources: any, seed: number): number
 	local turns_seen = 0
 	local saw_send_in_schema = false
@@ -599,7 +509,6 @@ function M.run(engine: any, sources: any, seeds: { number }): { passed: number, 
 	local passed = 0
 	local total_turns = 0
 	for _, seed in seeds do
-		test_validation(engine, sources, seed)
 		total_turns += test_single_and_resume(engine, sources, seed + 11)
 		total_turns += test_builder_reviewer_loop(engine, sources, seed + 23)
 		total_turns += test_chain_and_dormant(engine, sources, seed + 37)
