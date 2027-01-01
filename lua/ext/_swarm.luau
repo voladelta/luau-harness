@@ -2,6 +2,8 @@
 
 local load_options: () -> any = assert(host.load(host.extensions._options, "=hx/ext/_options"))
 local check_options: typeof(require("./_options")) = load_options()
+local load_board_mod: () -> any = assert(host.load(host.extensions._board, "=hx/ext/_board"))
+local board_mod = load_board_mod()
 
 export type WritePolicy = "none" | "project" | "copy" | { string }
 export type RoleState = "dormant" | "idle" | "running" | "exhausted" | "failed"
@@ -278,12 +280,6 @@ local ROLE_KEYS: { [string]: boolean } = {
 }
 local ALLOWANCE_KEYS: { [string]: boolean } = { requests = true, output_tokens = true, seconds = true, turns = true }
 local POOL_KEYS: { [string]: boolean } = { requests = true, output_tokens = true, seconds = true }
-local BOARD_OPTION_KEYS: { [string]: boolean } = {
-	messages_max = true, message_bytes_max = true, posts_per_agent_max = true,
-	inject_bytes_max = true, pin_bytes_max = true, tasks_max = true,
-	claim_ttl_secs = true, trusted_keys = true, persist_cursor = true,
-	nudge_after_calls = true, nudge_every_calls = true, auto_inject = true, track_usage = true,
-}
 local RESERVED_FUNCTIONS: { [string]: boolean } = {
 	agents = true, agent = true, wait = true, swarm = true, climb = true,
 }
@@ -305,10 +301,6 @@ local CLI_TOPUP_FLAGS: { [string]: string } = {
 	["--add-output-tokens"] = "add_output_tokens",
 	["--add-turns"] = "add_turns",
 	["--add-seconds"] = "add_seconds",
-}
-local CHILD_LOOP_FIELDS = {
-	"provider", "xhigh", "model", "effort", "shell_network", "request_seconds",
-	"max_output_tokens", "output_limit", "context_mode", "compact_at", "budget_wrap_up",
 }
 
 local run_seq = 0
@@ -540,15 +532,26 @@ local function validate_board_options(raw: any, policies: any, errors: { string 
 		table.insert(errors, "spec.board_options must be a table")
 		return
 	end
+	local has_managed = false
 	if raw.dir ~= nil then
 		table.insert(errors, "spec.board_options: dir is managed by swarm")
+		has_managed = true
 	end
 	if raw.fresh ~= nil then
 		table.insert(errors, "spec.board_options: fresh is managed by swarm")
+		has_managed = true
 	end
+	local has_unknown = false
 	for key in pairs(raw) do
-		if key ~= "dir" and key ~= "fresh" and (type(key) ~= "string" or not BOARD_OPTION_KEYS[key]) then
+		if key ~= "dir" and key ~= "fresh" and (type(key) ~= "string" or not board_mod.bind_options[key]) then
 			table.insert(errors, ("spec.board_options: unknown field %q"):format(tostring(key)))
+			has_unknown = true
+		end
+	end
+	if not has_managed and not has_unknown then
+		local ok_opts, opt_err = pcall(board_mod.validate_options, raw)
+		if not ok_opts then
+			table.insert(errors, "spec.board_options: " .. tostring(opt_err))
 		end
 	end
 	local any_board = false
@@ -1010,44 +1013,14 @@ local function format_wake_prompt(items: { MailItem }): string
 	return table.concat(blocks, "\n\n")
 end
 
-local function child_loop(parent_M: any, prefix: string): any
-	local printer = function(...: any)
-		local args = table.pack(...)
-		local out = {}
-		for i = 1, args.n do
-			table.insert(out, tostring(args[i]))
-		end
-		local line = table.concat(out, "\t"):gsub("[%c]", " ")
+local function role_output_logger(role_id: string): (string) -> ()
+	local prefix = ("[%s] "):format(role_id)
+	return function(text: string)
+		local line = text:gsub("[%c]", " ")
 		if line ~= "" and not host.quiet then
 			host.log(prefix .. line:sub(1, 240))
 		end
 	end
-	if coroutine.running() == nil then
-		(_G :: any).print = printer
-		return parent_M
-	end
-	local env: { [any]: any } = setmetatable({}, { __index = _G }) :: any
-	env.print = printer
-	env._G = env
-	local chunk: () -> any = assert(host.load(host.default_loop, "=loop", env))
-	local child_M = chunk()
-	for _, field in CHILD_LOOP_FIELDS do
-		child_M[field] = parent_M[field]
-	end
-	if type(parent_M.functions) == "table" then
-		local existing: { [string]: boolean } = {}
-		for _, fn in child_M.functions do
-			if type(fn) == "table" and type(fn.name) == "string" then
-				existing[fn.name] = true
-			end
-		end
-		for _, fn in parent_M.functions do
-			if type(fn) == "table" and type(fn.name) == "string" and not existing[fn.name] then
-				table.insert(child_M.functions, fn)
-			end
-		end
-	end
-	return child_M
 end
 
 local function resolve_reply_grant(pending_replies: { [string]: string }, send_allowed: boolean, to: string, in_reply_to: number?): (number?, string?)
@@ -1172,8 +1145,7 @@ local function configure_worker_functions(
 		local bind_opts: { [string]: any } = if board_options ~= nil then table.clone(board_options) else {}
 		bind_opts.dir = board_dir
 		bind_opts.fresh = false
-		local load_board: () -> any = assert(host.load(host.extensions._board, "=hx/ext/_board"))
-		load_board().bind(M, bind_opts)
+		board_mod.bind(M, bind_opts)
 	end
 end
 
@@ -1195,63 +1167,58 @@ local function install_budget_meter(M: any, req_cap: number?, out_cap: number?):
 	local wrap_state: WrapNoticeState = "watching"
 	local wrap_ratio = if type(M.budget_wrap_up) == "number" then M.budget_wrap_up else 0.85
 
-	for _, tool in M.tools do
-		local orig_run = tool.run
-		tool.run = function(args: { [string]: any })
-			local out, is_err, extra = orig_run(args)
+	M.set_hooks("swarm_budget", {
+		before_request = function(request: { [string]: any })
+			if req_cap ~= nil and meter.usage.requests >= req_cap then
+				meter.limit_kind = "requests"
+				error("request budget reached", 0)
+			end
+			if out_cap ~= nil and meter.usage.output >= out_cap then
+				meter.limit_kind = "output_tokens"
+				error("output token budget reached", 0)
+			end
+			if out_cap ~= nil then
+				local left = math.max(1, out_cap - meter.usage.output)
+				local current = request.max_output_tokens
+				request.max_output_tokens = if current then math.min(current, left) else left
+			end
+		end,
+		after_request = function(reply: any)
+			record_reply_usage(meter, reply)
+			if out_cap ~= nil and meter.known_output < meter.usage.requests then
+				meter.limit_kind = "unknown_usage"
+				error("output usage unknown under output token budget", 0)
+			end
+			if out_cap ~= nil and meter.usage.output > out_cap then
+				meter.limit_kind = "output_tokens"
+				error("output token budget reached", 0)
+			end
+			if wrap_state == "watching" and reply.status == "requires_action" then
+				local near_req = req_cap ~= nil and meter.usage.requests >= math.ceil(req_cap * wrap_ratio)
+				local near_out = out_cap ~= nil and meter.usage.output >= math.ceil(out_cap * wrap_ratio)
+				if near_req or near_out then
+					wrap_state = "pending"
+				end
+			end
+		end,
+		after_tool = function(_name: string, _args: { [string]: any }, out: string): string?
 			if wrap_state == "pending" then
 				wrap_state = "sent"
-				out = (if type(out) == "string" then out else tostring(out or ""))
+				return (if type(out) == "string" then out else tostring(out or ""))
 					.. "\n[budget notice: nearing allowance cap; wrap up and send any required reply now]"
 			end
-			return out, is_err, extra
-		end
-	end
-
-	local orig_request = M.request
-	M.request = function(sys: string, req_steps: { any }, req_model: string?, req_effort: string?, cache_key: string?)
-		if req_cap ~= nil and meter.usage.requests >= req_cap then
-			meter.limit_kind = "requests"
-			error("request budget reached", 0)
-		end
-		if out_cap ~= nil and meter.usage.output >= out_cap then
-			meter.limit_kind = "output_tokens"
-			error("output token budget reached", 0)
-		end
-		local saved_max = M.max_output_tokens
-		if out_cap ~= nil then
-			local left = math.max(1, out_cap - meter.usage.output)
-			M.max_output_tokens = if saved_max then math.min(saved_max, left) else left
-		end
-		local ok_req, reply = pcall(orig_request, sys, req_steps, req_model, req_effort, cache_key)
-		M.max_output_tokens = saved_max
-		if not ok_req then
-			error(reply, 0)
-		end
-		record_reply_usage(meter, reply)
-		if out_cap ~= nil and meter.known_output < meter.usage.requests then
-			meter.limit_kind = "unknown_usage"
-			error("output usage unknown under output token budget", 0)
-		end
-		if out_cap ~= nil and meter.usage.output > out_cap then
-			meter.limit_kind = "output_tokens"
-			error("output token budget reached", 0)
-		end
-		if wrap_state == "watching" and reply.status == "requires_action" then
-			local near_req = req_cap ~= nil and meter.usage.requests >= math.ceil(req_cap * wrap_ratio)
-			local near_out = out_cap ~= nil and meter.usage.output >= math.ceil(out_cap * wrap_ratio)
-			if near_req or near_out then
-				wrap_state = "pending"
-			end
-		end
-		return reply
-	end
+			return nil
+		end,
+	})
 	return meter
 end
 
 local function run_worker_turn(parent_M: any, job: WorkerTurnJob): string
 	local snap = job.snap
-	local M = child_loop(parent_M, ("[%s] "):format(snap.me))
+	local M = parent_M.child({
+		on_output = role_output_logger(snap.me),
+		identity = { name = snap.me, run = job.turn_num, isolated = snap.write_mode ~= "project" },
+	})
 	M.model = job.model
 	if job.effort then
 		M.effort = job.effort
@@ -1262,9 +1229,6 @@ local function run_worker_turn(parent_M: any, job: WorkerTurnJob): string
 	M.wait = nil
 	M.before_finish = job.before_finish
 	M.agent_before_finish = nil
-	M.agent_identity = function()
-		return { name = snap.me, run = job.turn_num, isolated = snap.write_mode ~= "project" }
-	end
 
 	local outbox: { OutboxEnvelope } = {}
 	configure_worker_functions(M, snap, outbox, job.board_dir, job.board_options)

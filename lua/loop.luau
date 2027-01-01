@@ -64,6 +64,18 @@ type ContextApi = {
 	read stats: () -> any,
 }
 
+type Identity = { name: string, run: number, isolated: boolean }
+type LoopHooks = {
+	before_request: ((Request) -> ())?,
+	after_request: ((Reply, Request) -> ())?,
+	before_tool: ((string, { [string]: any }) -> any)?,
+	after_tool: ((string, { [string]: any }, string, boolean, { Part }?, any) -> string?)?,
+}
+type ChildOptions = {
+	on_output: ((string) -> ())?,
+	identity: Identity?,
+}
+
 local M = {}
 
 M.model = host.model :: string
@@ -77,6 +89,8 @@ M.budget_wrap_up = 0.85
 M.before_turn = nil :: ((string) -> string?)?
 M.before_finish = nil :: ((Reply, string) -> string?)?
 M.agent_before_finish = nil :: ((Reply, string) -> string?)?
+M.on_output = nil :: ((string) -> ())?
+M.identity = nil :: Identity?
 M.workflow_main = nil :: (() -> number)?
 M.finish_feedback = "Your last reply was not shown to the user: a check this project runs on a final reply "
 	.. "sent it back, saying:\n\n%s\n\nDeal with that, then write your final reply again in full, since the user "
@@ -1599,7 +1613,43 @@ local function find_tool(name: string?): Tool?
 	return nil
 end
 
-local function run_tool(call: Step): (string, boolean, { Part }?)
+type HookEntry = { name: string, hooks: LoopHooks }
+local loop_hooks: { HookEntry } = {}
+local HOOK_OPTIONS = {
+	before_request = "function",
+	after_request = "function",
+	before_tool = "function",
+	after_tool = "function",
+}
+
+function M.set_hooks(name: string, hooks: LoopHooks?)
+	assert(type(name) == "string" and name ~= "", "set_hooks: name must be a nonempty string")
+	if hooks == nil then
+		for i, entry in loop_hooks do
+			if entry.name == name then
+				table.remove(loop_hooks, i)
+				return
+			end
+		end
+		return
+	end
+	check_options("set_hooks", hooks, HOOK_OPTIONS)
+	local copy: LoopHooks = {
+		before_request = hooks.before_request,
+		after_request = hooks.after_request,
+		before_tool = hooks.before_tool,
+		after_tool = hooks.after_tool,
+	}
+	for _, entry in loop_hooks do
+		if entry.name == name then
+			entry.hooks = copy
+			return
+		end
+	end
+	table.insert(loop_hooks, { name = name, hooks = copy })
+end
+
+function M.run_tool(call: Step): (string, boolean, { Part }?)
 	local tool = find_tool(call.name)
 	if not tool then
 		local problem = "error: there is no tool named " .. tostring(call.name)
@@ -1623,11 +1673,28 @@ local function run_tool(call: Step): (string, boolean, { Part }?)
 	if problem then
 		return "error: " .. problem, true, nil
 	end
-	local ok, result, failed, images = pcall(tool.run, args)
-	if ok then
-		return result, failed == true, images
+	local states: { [string]: any } = {}
+	for _, entry in loop_hooks do
+		if entry.hooks.before_tool then
+			states[entry.name] = entry.hooks.before_tool(tool.name, args)
+		end
 	end
-	return "error: " .. tostring(result), true, nil
+	local ok, result, failed, images = pcall(tool.run, args)
+	local text: string, is_error: boolean, parts: { Part }?
+	if ok then
+		text, is_error, parts = result, failed == true, images
+	else
+		text, is_error, parts = "error: " .. tostring(result), true, nil
+	end
+	for _, entry in loop_hooks do
+		if entry.hooks.after_tool then
+			local updated = entry.hooks.after_tool(tool.name, args, text, is_error, parts, states[entry.name])
+			if updated ~= nil then
+				text = updated
+			end
+		end
+	end
+	return text, is_error, parts
 end
 
 local function load_provider(name: string): Provider
@@ -1689,12 +1756,8 @@ function M.agent_budget(): {
 	}
 end
 
-function M.agent_identity(): {
-	name: string,
-	run: number,
-	isolated: boolean,
-}?
-	local agent = live.agent
+function M.agent_identity(): Identity?
+	local agent = live.agent or M.identity
 	if not agent then
 		return nil
 	end
@@ -1833,7 +1896,7 @@ local function post(request: Request, continuation: string?): Reply
 		end
 		local status, text, retry_after = host.post("session", body, { timeout = M.request_seconds, model = model })
 		if status == 200 then
-			local reply = if host.chat_profile then M.provider.reply(text, request) else M.provider.reply(text)
+			local reply = M.provider.reply(text, request)
 			if type(reply) == "table" then
 				count_usage(reply, model)
 			end
@@ -1905,6 +1968,11 @@ function M.request(system: string, steps: { Step }, model: string?, effort: stri
 		effort = if requested == "xhigh" and xhigh and not xhigh[name] then "high" else requested,
 		max_output_tokens = M.max_output_tokens,
 	}
+	for _, entry in loop_hooks do
+		if entry.hooks.before_request then
+			entry.hooks.before_request(request)
+		end
+	end
 	local reply = post(request, nil)
 	local usage: Usage = reply.usage or {}
 	usage.initial_input_tokens = usage.initial_input_tokens or usage.total_input_tokens
@@ -1919,7 +1987,57 @@ function M.request(system: string, steps: { Step }, model: string?, effort: stri
 	if reply.continuation then
 		reply.status, reply.continuation = "incomplete", nil
 	end
+	for _, entry in loop_hooks do
+		if entry.hooks.after_request then
+			entry.hooks.after_request(reply, request)
+		end
+	end
 	return reply
+end
+
+local CHILD_OPTIONS = {
+	on_output = "function",
+	identity = "table",
+}
+local CHILD_CONFIG_FIELDS = {
+	"provider", "xhigh", "model", "effort", "shell_network", "request_seconds",
+	"max_output_tokens", "output_limit", "context_mode", "compact_at", "budget_wrap_up",
+	"call_seconds", "max_replies", "finish_retries", "repeat_call_limit",
+	"compact_effort", "compact_nudges", "context_warn", "context_urgent",
+}
+
+function M.child(opts: ChildOptions?): any
+	check_options("child", opts, CHILD_OPTIONS)
+	local chunk: () -> any = assert(host.load(host.default_loop, "=loop"))
+	local child_M: any = chunk()
+	local parent_M: any = M
+	for _, field in CHILD_CONFIG_FIELDS do
+		child_M[field] = parent_M[field]
+	end
+	if type(M.functions) == "table" then
+		local existing: { [string]: boolean } = {}
+		for _, fn in child_M.functions do
+			if type(fn) == "table" and type(fn.name) == "string" then
+				existing[fn.name] = true
+			end
+		end
+		for _, fn in M.functions do
+			if type(fn) == "table" and type(fn.name) == "string" and not existing[fn.name] then
+				table.insert(child_M.functions, fn)
+			end
+		end
+	end
+	if opts then
+		child_M.on_output = opts.on_output
+		if opts.identity ~= nil then
+			local id = opts.identity
+			assert(type(id.name) == "string" and id.name ~= "", "child: identity.name must be a nonempty string")
+			assert(type(id.run) == "number", "child: identity.run must be a number")
+			assert(type(id.isolated) == "boolean", "child: identity.isolated must be a boolean")
+			child_M.identity = { name = id.name, run = id.run, isolated = id.isolated }
+		end
+	end
+	return child_M
 end
 
 local started_on = os.date("%Y-%m-%d")
@@ -2543,6 +2661,8 @@ local function show_text(reply: Reply)
 	local text = text_of(reply.steps)
 	if text == "" then
 		return
+	elseif M.on_output then
+		M.on_output(text)
 	elseif live.agent then
 		progress(text)
 	else
@@ -2755,7 +2875,7 @@ local function turn_execute_call(
 		error(REPEAT_ABORT)
 	end
 	write_worker_liveness("tool", call.name, call_headline(call), false, true)
-	local text, failed, images = run_tool(call)
+	local text, failed, images = M.run_tool(call)
 	write_worker_liveness("idle", call.name, nil)
 	local warning = repeat_after_call(repeat_box, call.name, key, text, failed, eff)
 	if warning then
@@ -3531,23 +3651,25 @@ local function finish_stopped(
 	return { kind = "failed", usage = usage, error = report, report = report, patch = patch }
 end
 
+type WorkerDone = {
+	steps: { Step },
+	words: string?,
+	usage: { Count },
+	requests: number,
+	complete: boolean,
+	reason: string?,
+	artifacts: { [string]: string }?,
+	wrote: { string }?,
+	seen: { [string]: string }?,
+	seconds: number,
+	error: string?,
+}
+
 local function finish(name: string, returned: boolean, text: string, started: number, stopping: boolean): Report
 	local agent = fleet.agents[name]
 	local copied = if agent.run then agent.run.dir else nil
 	local change, patch, patch_error, cleanup_error = finish_collect_copy(agent, copied)
-	local done: {
-		steps: { Step },
-		words: string?,
-		usage: { Count },
-		requests: number,
-		complete: boolean,
-		reason: string?,
-		artifacts: { [string]: string }?,
-		wrote: { string }?,
-		seen: { [string]: string }?,
-		seconds: number,
-		error: string?,
-	}? = nil
+	local done: WorkerDone? = nil
 	local decode_err: string? = nil
 	if returned then
 		local decoded: any, err: string? = json.decode(text, host.chat_profile ~= nil)

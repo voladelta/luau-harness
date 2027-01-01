@@ -584,6 +584,12 @@ local function test_hooks_functions_and_board_options(engine: any, sources: any,
 			roles = { { id = "a", policy = "p", prompt = "a" } },
 		}, "dir is managed by swarm")
 		assert_invalid_swarm(swarm, {
+			name = "bad-board-val", start = { "a" },
+			board_options = { messages_max = 0 },
+			policies = { p = { write = "project", board = true } },
+			roles = { { id = "a", policy = "p", prompt = "a" } },
+		}, "messages_max must be an integer")
+		assert_invalid_swarm(swarm, {
 			name = "bad-board-unused", start = { "a" },
 			board_options = { trusted_keys = { "best" } },
 			policies = { p = { write = "project" } },

@@ -15,13 +15,14 @@ Inspect the built-in loop before overriding internals:
 | Context & compaction | `M.context_mode` (`"edit"` \| `"notices"` \| `"off"`), `M.compact_at` (150000 tokens), `M.compact_effort` (`"low"`), `M.compact_keep` (0.3), `M.compact_nudges` (3), `M.context_warn` (0.6), `M.context_urgent` (0.8) |
 | Safety & budgets | `M.shell_network` (`true`; `false` blocks non-`AF_UNIX` sockets in `run`, `bash`, and model/extension `host.sh`, leaving `host.post` working), `M.repeat_call_limit` (3), `M.budget_wrap_up` (0.85) |
 | Agents | `M.agent_model`, `M.agent_limit` (8), `M.agent_wait` (270), `M.agent_settle_secs` (`nil`), `M.agent_seconds` (1800), `M.agent_prompt`, `M.agent_copy_prompt`, `M.agent_fork_prompt` |
-| Replaceable parts | `M.system_prompt`, `M.layout`, `M.request` (forward all 5 args: `system, steps, model, effort, cache_key`), `M.turn`, `M.compact`, `M.compact_prompt`, `M.functions`, `M.tools`, `M.workflow_main` |
+| Replaceable parts | `M.system_prompt`, `M.layout`, `M.request` (forward all 5 args: `system, steps, model, effort, cache_key`), `M.run_tool`, `M.turn`, `M.compact`, `M.compact_prompt`, `M.functions`, `M.tools`, `M.on_output`, `M.identity`, `M.workflow_main` |
 
 ## Turn and finish hooks
 
 - `M.before_turn(task)` runs once per accepted task before the first request; return a context string to append, or `nil`/empty string for none. Any other return type fails the turn.
 - `M.before_finish(reply, text)` (lead) and `M.agent_before_finish(reply, text)` (workers) run on a complete reply without tool calls before output prints. Return `nil` to accept, or a non-empty feedback string sent back inside `M.finish_feedback` / `M.agent_finish_feedback` for another attempt (up to `M.finish_retries`, default 2). Any other return value fails the turn.
 - Compose checks in order with `M.before_finish = M.checks(M.before_finish, check_a, check_b)`.
+- `M.set_hooks(name, { before_request?, after_request?, before_tool?, after_tool? } | nil)` registers or removes named lifecycle hooks around `M.request` and `M.run_tool` without monkeypatching; `M.child({ on_output?, identity? })` creates an isolated child loop inheriting config and custom functions.
 
 ## Project functions and in-process sub-agents
 

@@ -4,6 +4,11 @@ local real_json = json
 
 local M = {}
 
+local function run_lua(loop: any, code: string): string
+	local out = loop.run_tool({ name = "lua", arguments = { code = code } })
+	return out
+end
+
 local function extract_last_text(input_steps: { any }): string
 	for i = #input_steps, 1, -1 do
 		local st = input_steps[i]
@@ -187,7 +192,7 @@ local function scenario_concurrent_peers(engine: any, sources: any, seed: number
 		end
 
 		sh_calls = 0
-		local first_lead_out = loop.tools[1].run({ code = "return 'lead-1'" })
+		local first_lead_out = run_lua(loop, "return 'lead-1'")
 		assert(first_lead_out:find("[board: 3 new]", 1, true), "lead missed 3 broadcast posts: " .. first_lead_out)
 		assert(not first_lead_out:find("dm-for-p2", 1, true), "lead auto-injected message addressed to p2")
 		for _, n in names do
@@ -195,10 +200,10 @@ local function scenario_concurrent_peers(engine: any, sources: any, seed: number
 		end
 
 		write_raw_msg(sim, api.dir, "000000000001-000000000-ghost-0001-0001", "ghost", "late-rename")
-		local ooo_out = loop.tools[1].run({ code = "return 'lead-2'" })
+		local ooo_out = run_lua(loop, "return 'lead-2'")
 		assert(ooo_out:find("late-rename", 1, true), "missed out-of-order message: " .. ooo_out)
 		assert(not ooo_out:find("finding-from-", 1, true), "duplicate delivery detected")
-		assert(not loop.tools[1].run({ code = "return 'lead-3'" }):find("[board:", 1, true), "unexpected quiet digest")
+		assert(not run_lua(loop, "return 'lead-3'"):find("[board:", 1, true), "unexpected quiet digest")
 
 		local dm_rows = api.read({ to = "p2" })
 		assert(#dm_rows == 1 and dm_rows[1].text == "dm-for-p2", "read({ to = 'p2' }) mismatch")
@@ -246,32 +251,32 @@ local function scenario_cache_and_racy_guard(engine: any, sources: any, seed: nu
 		local api = load_board_ext(sim, sources).bind(loop, { nudge_after_calls = 0 })
 
 		write_raw_msg(sim, api.dir, "001767000001-000000000-peer-0001-0001", "peer", "msg-one")
-		local out1 = loop.tools[1].run({ code = "return 'c1'" })
+		local out1 = run_lua(loop, "return 'c1'")
 		assert(out1:find("msg-one", 1, true), "did not deliver msg-one")
 
 		write_raw_msg(sim, api.dir, "001767000001-000000100-peer-0001-0002", "peer", "msg-two-racy")
-		local out2 = loop.tools[1].run({ code = "return 'c2'" })
+		local out2 = run_lua(loop, "return 'c2'")
 		assert(out2:find("msg-two-racy", 1, true), "racy-window write was missed")
 
 		sim.host.sleep(1.5)
 		list_calls = 0
-		local still_racy = loop.tools[1].run({ code = "return 'still-racy'" })
+		local still_racy = run_lua(loop, "return 'still-racy'")
 		assert(not still_racy:find("[board:", 1, true), "unexpected digest during racy window")
 		assert(list_calls == 1, "cache locked before 2.0s racy window elapsed")
 
 		sim.host.sleep(0.8)
-		local prime = loop.tools[1].run({ code = "return 'prime'" })
+		local prime = run_lua(loop, "return 'prime'")
 		assert(not prime:find("[board:", 1, true), "unexpected digest while priming")
 
 		list_calls = 0
 		read_calls = 0
-		local q1 = loop.tools[1].run({ code = "return 'quiet1'" })
-		local q2 = loop.tools[1].run({ code = "return 'quiet2'" })
+		local q1 = run_lua(loop, "return 'quiet1'")
+		local q2 = run_lua(loop, "return 'quiet2'")
 		assert(not q1:find("[board:", 1, true) and not q2:find("[board:", 1, true), "unexpected quiet digest")
 		assert(list_calls == 0 and read_calls == 0, ("fast-path miss: list=%d read=%d"):format(list_calls, read_calls))
 
 		write_raw_msg(sim, api.dir, "001767000002-000000000-peer-0001-0003", "peer", "msg-three")
-		local wake = loop.tools[1].run({ code = "return 'wake'" })
+		local wake = run_lua(loop, "return 'wake'")
 		assert(wake:find("msg-three", 1, true), "missed msg-three after quiet cache")
 		assert(list_calls == 1 and read_calls == 1, ("expected 1 list + 1 read, got %d / %d"):format(list_calls, read_calls))
 		posts = 3
@@ -510,7 +515,7 @@ local function scenario_limits_and_nudge(engine: any, sources: any, seed: number
 		assert(not ok_agent_cap and tostring(err_agent_cap):find("agent post limit", 1, true),
 			"posts_per_agent_max not enforced")
 		for _ = 1, 6 do
-			local out = loop.tools[1].run({ code = "return 'lead-quiet'" })
+			local out = run_lua(loop, "return 'lead-quiet'")
 			assert(not out:find("[board nudge]", 1, true), "lead must never be nudged")
 		end
 
@@ -698,7 +703,7 @@ local function scenario_isolated_and_faults(engine: any, sources: any, seed: num
 		ext_api.post("lead-to-iso")
 		local iso_ext = custom_loop.agent("iso_ext", { workspace = { files = {} } }):send("MODE:EXT"):wait(15)
 		assert(iso_ext ~= nil and iso_ext.kind == "completed", "iso_ext failed: " .. tostring(iso_ext and iso_ext.error))
-		local ext_out = custom_loop.tools[1].run({ code = "return 'lead-after-iso'" })
+		local ext_out = run_lua(custom_loop, "return 'lead-after-iso'")
 		assert(ext_out:find("from-isolated", 1, true), "lead missed external isolated post")
 		local _, hit_count = ext_out:gsub("%[board:", "")
 		assert(hit_count == 1, "double-wrapped lua tool produced duplicate digests")
@@ -781,13 +786,13 @@ local function test_sub_cursor_and_settle(sim: any, loop: any, board_mod: any, a
 	})
 	sim.vfs.write(api.dir .. "/msgs/001767000011-000000000-p1-0001-0001.json", p_alpha, true)
 	sim.vfs.write(api.dir .. "/msgs/001767000012-000000000-p1-0001-0002.json", p_dm, true)
-	local sub_out = loop.tools[1].run({ code = "return 'sub'" })
+	local sub_out = run_lua(loop, "return 'sub'")
 	assert(sub_out:find("keep-alpha", 1, true) and sub_out:find("keep-dm", 1, true), "sub missed message: " .. sub_out)
 	assert(not sub_out:find("drop-me", 1, true), "sub leaked unsubscribed broadcast: " .. sub_out)
 
 	local loop2 = sim.load_loop()
 	board_mod.bind(loop2, { dir = api.dir, persist_cursor = true, nudge_after_calls = 0 })
-	assert(not loop2.tools[1].run({ code = "return 'resumed'" }):find("keep-alpha", 1, true),
+	assert(not run_lua(loop2, "return 'resumed'"):find("keep-alpha", 1, true),
 		"persist_cursor re-delivered old message")
 
 	local msgs = {

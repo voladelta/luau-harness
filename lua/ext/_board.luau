@@ -296,8 +296,6 @@ local USAGE = "board.post(text, {topic?, reply_to?, to?}), "
 	.. "shared peer message board with CAS claims, dependency tasks, provenance pins, and auto-injected updates."
 
 local bind_counter = 0
-local original_runs: { [any]: any } = setmetatable({}, { __mode = "k" })
-local original_requests: { [any]: any } = setmetatable({}, { __mode = "k" })
 
 local function load_check(): CheckFn
 	local loader: () -> any = assert(host.load(host.extensions._check, "=hx/ext/_check"))
@@ -1044,10 +1042,12 @@ local function decode_pin(where: string, path: string, rec: { [string]: any }, r
 	if rec.value == nil or type(rec.author) ~= "string" then
 		error(("%s: invalid pin record %s"):format(where, path), 0)
 	end
-	local prov: PinProvenance = if rec.provenance == "host"
-		then "host"
-		elseif rec.provenance == "lead" then "lead"
-		else "worker"
+	local prov: PinProvenance
+	if rec.provenance == "host" or rec.provenance == "lead" or rec.provenance == "worker" then
+		prov = rec.provenance
+	else
+		error(("%s: invalid pin provenance in %s"):format(where, path), 0)
+	end
 	return {
 		value = rec.value,
 		author = rec.author,
@@ -1164,7 +1164,12 @@ local function decode_task(where: string, path: string, rec: { [string]: any }):
 	if type(rec.id) ~= "string" or type(rec.title) ~= "string" then
 		error(("%s: invalid task record %s"):format(where, path), 0)
 	end
-	local status: TaskStatus = if rec.status == "claimed" then "claimed" elseif rec.status == "done" then "done" else "pending"
+	local status: TaskStatus
+	if rec.status == "pending" or rec.status == "claimed" or rec.status == "done" then
+		status = rec.status
+	else
+		error(("%s: invalid task status in %s"):format(where, path), 0)
+	end
 	local blockers: { string } = {}
 	if type(rec.blocked_by) == "table" then
 		for _, item in rec.blocked_by :: { unknown } do
@@ -1479,54 +1484,48 @@ local function digest_would_truncate(messages: { Message }, inject_bytes_max: nu
 	return false
 end
 
-local function wrap_lua_tool(ctx: BoardContext)
-	if type(ctx.loop.tools) ~= "table" then
-		return
+local function after_lua_tool(ctx: BoardContext, name: string, _args: { [string]: any }, out: string): string?
+	if name ~= "lua" or type(out) ~= "string" then
+		return nil
 	end
-	for _, tool in ctx.loop.tools do
-		if type(tool) == "table" and tool.name == "lua" and type(tool.run) == "function" then
-			local base_run: ({ [string]: any }) -> (string, boolean, any) = original_runs[tool] or tool.run
-			original_runs[tool] = base_run
-			tool.run = function(args: { [string]: any }): (string, boolean, any)
-				local out, failed, images = base_run(args)
-				local actor = current_actor(ctx.loop)
-				if (actor.isolated and ctx.cfg.inside_project) or type(out) ~= "string" then
-					return out, failed, images
-				end
-				local state = get_agent_state(ctx, actor.owner_key)
-				state.lua_calls += 1
-				local extra: { string } = {}
-				if ctx.cfg.auto_inject then
-					local unseen = collect_unseen(ctx, state, actor)
-					if #unseen > 0 then
-						local pinned_keys: { string }? = nil
-						if digest_would_truncate(unseen, ctx.cfg.inject_bytes_max) then
-							local _, keys = read_all_pins(ctx.cfg.pins_dir)
-							pinned_keys = keys
-						end
-						local digest = format_digest(unseen, ctx.cfg.inject_bytes_max, pinned_keys)
-						if digest ~= "" then
-							table.insert(extra, digest)
-						end
-					end
-				end
-				if should_nudge(ctx.cfg, actor, state) then
-					table.insert(
-						extra,
-						("[board nudge] You have made %d tool calls without posting to the board. "
-							.. "Share what you found, ruled out, or claimed via board.post(...) or board.pin(...).")
-							:format(state.lua_calls)
-					)
-				end
-				return (if #extra > 0 then out .. "\n\n" .. table.concat(extra, "\n\n") else out), failed, images
+	local actor = current_actor(ctx.loop)
+	if actor.isolated and ctx.cfg.inside_project then
+		return nil
+	end
+	local state = get_agent_state(ctx, actor.owner_key)
+	state.lua_calls += 1
+	local extra: { string } = {}
+	if ctx.cfg.auto_inject then
+		local unseen = collect_unseen(ctx, state, actor)
+		if #unseen > 0 then
+			local pinned_keys: { string }? = nil
+			if digest_would_truncate(unseen, ctx.cfg.inject_bytes_max) then
+				local _, keys = read_all_pins(ctx.cfg.pins_dir)
+				pinned_keys = keys
 			end
-			return
+			local digest = format_digest(unseen, ctx.cfg.inject_bytes_max, pinned_keys)
+			if digest ~= "" then
+				table.insert(extra, digest)
+			end
 		end
 	end
+	if should_nudge(ctx.cfg, actor, state) then
+		table.insert(
+			extra,
+			("[board nudge] You have made %d tool calls without posting to the board. "
+				.. "Share what you found, ruled out, or claimed via board.post(...) or board.pin(...).")
+				:format(state.lua_calls)
+		)
+	end
+	return if #extra > 0 then out .. "\n\n" .. table.concat(extra, "\n\n") else nil
 end
 
 local function empty_usage(): UsageTotals
 	return { requests = 0, lead_requests = 0, input = 0, cached = 0, output = 0, thought = 0 }
+end
+
+local function nonneg_number(value: any): number
+	return if type(value) == "number" and value == value and value >= 0 then value else 0
 end
 
 local function decode_usage(where: string, path: string, rec: { [string]: any }): UsageTotals
@@ -1574,10 +1573,10 @@ local function record_reply_usage(ctx: BoardContext, actor: Actor, reply: any)
 		totals.lead_requests += 1
 	end
 	if u ~= nil then
-		totals.input += tonumber(u.total_input_tokens or u.initial_input_tokens) or 0
-		totals.cached += tonumber(u.total_cached_tokens) or 0
-		totals.output += tonumber(u.total_output_tokens) or 0
-		totals.thought += tonumber(u.total_thought_tokens) or 0
+		totals.input += nonneg_number(u.total_input_tokens or u.initial_input_tokens)
+		totals.cached += nonneg_number(u.total_cached_tokens)
+		totals.output += nonneg_number(u.total_output_tokens)
+		totals.thought += nonneg_number(u.total_thought_tokens)
 	end
 	write_record(ctx, usage_file_path(ctx, actor), totals :: any, nil)
 end
@@ -1600,26 +1599,24 @@ local function board_usage(ctx: BoardContext): UsageTotals
 	return tot
 end
 
-local function wrap_request_usage(ctx: BoardContext)
-	if type(ctx.loop.request) ~= "function" then
-		return
+local function install_hooks(ctx: BoardContext)
+	if type(ctx.loop.set_hooks) ~= "function" then
+		error("board.bind: loop must support set_hooks", 0)
 	end
-	if not ctx.cfg.track_usage then
-		if original_requests[ctx.loop] ~= nil then
-			ctx.loop.request = original_requests[ctx.loop]
-		end
-		return
-	end
-	local base_request: (...any) -> any = original_requests[ctx.loop] or ctx.loop.request
-	original_requests[ctx.loop] = base_request
-	ctx.loop.request = function(...: any)
-		local actor = current_actor(ctx.loop)
-		local reply = base_request(...)
-		if not (actor.isolated and ctx.cfg.inside_project) then
-			record_reply_usage(ctx, actor, reply)
-		end
-		return reply
-	end
+	local set_hooks: (string, { [string]: any }?) -> () = ctx.loop.set_hooks
+	set_hooks("board", {
+		after_tool = function(name: string, args: { [string]: any }, out: string): string?
+			return after_lua_tool(ctx, name, args, out)
+		end,
+		after_request = if ctx.cfg.track_usage
+			then function(reply: any)
+				local actor = current_actor(ctx.loop)
+				if not (actor.isolated and ctx.cfg.inside_project) then
+					record_reply_usage(ctx, actor, reply)
+				end
+			end
+			else nil,
+	})
 end
 
 local function upsert_function(M: any, api: BoardApi)
@@ -1702,13 +1699,18 @@ local function bind(M: any, opts: BindOpts?): BoardHandle
 	end
 	local public_api: BoardApi = table.freeze(public_tbl)
 	upsert_function(M, public_api)
-	wrap_lua_tool(ctx)
-	wrap_request_usage(ctx)
+	install_hooks(ctx)
 	return table.freeze(handle_tbl) :: any
+end
+
+local function validate_options(opts: BindOpts?)
+	parse_options(opts, "/", 0)
 end
 
 return table.freeze({
 	bind = bind,
+	bind_options = table.freeze(table.clone(BIND_OPTIONS)),
+	validate_options = validate_options,
 	validate_key = validate_key,
 	format_digest = format_digest,
 })

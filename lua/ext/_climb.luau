@@ -836,7 +836,7 @@ local function stage_candidate(
 	if #keep == 1 then
 		target_rel = climb.validate_keep_path(keep[1])
 	else
-		climb.overlay_keep_files(base_dir, stage_dir, keep, "stage", on_overlay)
+		climb.overlay_keep_files(base_dir, stage_dir, keep, "stage", nil)
 		local cand_base = resolved:match("([^/]+)$")
 		local matched = {}
 		for _, k in keep do
@@ -1485,6 +1485,7 @@ local function validate_plan(plan: Plan)
 	validate_score_bounds(plan.min_score, plan.max_score)
 	assert(climb.score_in_bounds(plan.baseline_score, plan.min_score, plan.max_score), "baseline_score outside valid bounds")
 	assert(plan.eval_timeout_secs >= 1, "eval_timeout_secs must be >= 1")
+	assert(type(plan.targets) == "table", "targets must be a list")
 	local prev = plan.baseline_score
 	for _, target in plan.targets do
 		assert(climb.score_in_bounds(target, plan.min_score, plan.max_score), "target outside valid bounds: " .. tostring(target))
@@ -1501,7 +1502,6 @@ local function load_plan(state_dir: string): Plan
 	local decoded, decode_err = json.decode(raw)
 	assert(type(decoded) == "table", ("corrupt JSON in %s: %s"):format(path, tostring(decode_err or type(decoded))))
 	local plan: Plan = decoded
-	plan.targets = plan.targets or {}
 	validate_plan(plan)
 	return plan
 end
@@ -1611,53 +1611,17 @@ local function reply_finish(ipc: string, stop: boolean)
 	end
 end
 
-local function child_loop(parent_M: any, leg_prefix: string?): any
-	local printer: ((...any) -> ())? = nil
-	if leg_prefix then
-		printer = function(...: any)
-			local parts = table.pack(...)
-			local strs = {}
-			for i = 1, parts.n do
-				table.insert(strs, tostring(parts[i]))
-			end
-			local line = sanitize_snippet(table.concat(strs, "\t"), 240)
-			if line ~= "" then
-				host.log(leg_prefix .. line)
-			end
+local function leg_output_logger(leg_prefix: string): (string) -> ()
+	return function(text: string)
+		local line = sanitize_snippet(text, 240)
+		if line ~= "" then
+			host.log(leg_prefix .. line)
 		end
 	end
-	if coroutine.running() == nil then
-		if printer then
-			local globals: any = _G
-			globals.print = printer
-		end
-		return parent_M
-	end
-	local child_env: { [any]: any } = setmetatable({}, { __index = _G }) :: any
-	if printer then
-		child_env.print = printer
-	end
-	child_env._G = child_env
-	local chunk: (() -> any)?, err: string? = host.load(host.default_loop, "=loop", child_env)
-	if not chunk then
-		error(tostring(err), 0)
-	end
-	local child_M = chunk()
-	child_M.provider = parent_M.provider
-	child_M.xhigh = parent_M.xhigh
-	child_M.model = parent_M.model
-	child_M.effort = parent_M.effort
-	child_M.shell_network = parent_M.shell_network
-	child_M.request_seconds = parent_M.request_seconds
-	child_M.max_output_tokens = parent_M.max_output_tokens
-	child_M.output_limit = parent_M.output_limit
-	child_M.context_mode = parent_M.context_mode
-	child_M.compact_at = parent_M.compact_at
-	return child_M
 end
 
 local function run_stateless_call(M: any, prompt: string, model: string, effort: string?, rates: TokenRates?): string
-	M = child_loop(M, nil)
+	M = M.child()
 	M.tools = {}
 	local reply = M.request("Respond with ONLY valid JSON.", {
 		{ type = "user_input", content = { { type = "text", text = prompt } } },
@@ -1712,31 +1676,26 @@ local function make_worker_eval_fn(ipc_dir: string, keep_list: { string }, eval_
 	end
 end
 
-local function install_worker_hooks(M: any, tel: WorkerTelemetry, rates: TokenRates?)
-	local orig_request = M.request
-	M.request = function(system: string, req_steps: { any }, req_model: string?, req_effort: string?, cache_key: string?)
-		local reply = orig_request(system, req_steps, req_model, req_effort, cache_key)
-		local u = reply.usage or {}
-		local ctx_tok = u.initial_input_tokens or u.total_input_tokens or 0
-		if ctx_tok > 0 then
-			tel.live_ctx = ctx_tok
-		end
-		add_usage(tel.total_usage, reply_usage(u, rates), rates)
-		local txt = text_from_reply(reply)
-		if txt ~= "" then
-			tel.pending_note = sanitize_snippet(txt, 220)
-		end
-		flush_worker_telemetry(tel)
-		return reply
-	end
+local RESERVED_WORKER_FUNCTIONS: { [string]: boolean } = {
+	climb = true, agents = true, agent = true, wait = true, swarm = true,
+}
 
-	for _, tool in M.tools do
-		if tool.name == "lua" then
-			tool.run({ code = "for k in pairs(_G) do _G[k] = nil end" })
-		end
-		local orig_tool_run = tool.run
-		local tool_name = tool.name
-		tool.run = function(args: { [string]: any })
+local function install_worker_hooks(M: any, tel: WorkerTelemetry, rates: TokenRates?)
+	M.set_hooks("climb", {
+		after_request = function(reply: any)
+			local u = reply.usage or {}
+			local ctx_tok = u.initial_input_tokens or u.total_input_tokens or 0
+			if ctx_tok > 0 then
+				tel.live_ctx = ctx_tok
+			end
+			add_usage(tel.total_usage, reply_usage(u, rates), rates)
+			local txt = text_from_reply(reply)
+			if txt ~= "" then
+				tel.pending_note = sanitize_snippet(txt, 220)
+			end
+			flush_worker_telemetry(tel)
+		end,
+		before_tool = function(tool_name: string, args: { [string]: any }): { digest: StepDigest, started: number }
 			local summary_src = if tool_name == "lua" and type(args) == "table" and type(args.code) == "string"
 				then args.code
 				else json.encode(args)
@@ -1753,19 +1712,23 @@ local function install_worker_hooks(M: any, tel: WorkerTelemetry, rates: TokenRa
 			tel.pending_note = ""
 			table.insert(tel.steps, digest)
 			flush_worker_telemetry(tel)
-			local out, is_err, extra = orig_tool_run(args)
-			digest.duration_secs = os.clock() - started
-			digest.output_summary = sanitize_snippet(tostring(out or ""), OUTPUT_SUMMARY_MAX)
-			flush_worker_telemetry(tel)
-			return out, is_err, extra
-		end
-	end
+			return { digest = digest, started = started }
+		end,
+		after_tool = function(_tool_name: string, _args: { [string]: any }, out: string, _failed: boolean, _images: any, state: any): string?
+			if state then
+				state.digest.duration_secs = os.clock() - state.started
+				state.digest.output_summary = sanitize_snippet(tostring(out or ""), OUTPUT_SUMMARY_MAX)
+				flush_worker_telemetry(tel)
+			end
+			return nil
+		end,
+	})
 end
 
 local function filter_worker_functions(M: any, ipc_dir: string, keep: { string }, eval_wait_secs: number)
 	local filtered = {}
 	for _, fn in M.functions do
-		if fn.name ~= "climb" and fn.name ~= "agents" and fn.name ~= "agent" and not fn.lead then
+		if not fn.lead and not RESERVED_WORKER_FUNCTIONS[fn.name] then
 			table.insert(filtered, fn)
 		end
 	end
@@ -1811,7 +1774,7 @@ local function run_worker_process(
 	rates: TokenRates?
 ): string
 	local leg_prefix = ("[leg %02d] "):format(leg_number)
-	M = child_loop(M, leg_prefix)
+	M = M.child({ on_output = leg_output_logger(leg_prefix) })
 	M.model = model
 	M.effort = effort or M.effort
 	M.compact_at = math.max(M.compact_at or 150000, math.floor(context_window * 0.85))
