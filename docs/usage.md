@@ -5,6 +5,7 @@ hx [options] [TASK...]              run the agent; without a task, read it from 
 hx [options] --run FILE [ARGS...]   run a Luau script with the host primitives (FILE - reads stdin)
 hx --init [--full]                  write .hx/loop.luau, which starts from the built-in loop (--full: a copy)
 hx --workflow NAME [options] [TASK...]  select a skill to lead the session
+hx chatsub login|status|logout|forget|models PROFILE  manage a ChatGPT plan profile
 hx config [-g|-l] [options]         view or save default options globally (-g/--global) or per project (-l/--local)
 hx --help | --version
 ```
@@ -45,6 +46,7 @@ it with `host.input`. Text that goes with an instruction goes on stdin with it:
 | `HX_DEEPSEEK_URL` | Trusted override for sessions and vision | `https://api.deepseek.com/responses` |
 | `HX_DEEPSEEK_SEARCH_URL`, `HX_DEEPSEEK_FETCH_URL`, `HX_DEEPSEEK_OCR_URL` | Trusted tool overrides. Each receives the DeepSeek key | `https://api.deepseek.com/v1/tools/` followed by `search`, `fetch` or `ocr` |
 | `GEMINI_API_KEY` | API key for Gemini's Interactions API (`https://generativelanguage.googleapis.com/v1/interactions`) | |
+| `HX_API_URL` | Optional trusted override for the Gemini Interactions endpoint | `https://generativelanguage.googleapis.com/v1/interactions` |
 | `HX_VERTEX_PROJECT` | Google Cloud project ID for Vertex AI | |
 | `HX_VERTEX_LOCATION` | Vertex AI location | `global` |
 | `HX_VERTEX_TOKEN` | OAuth bearer token for Vertex AI | |
@@ -67,17 +69,17 @@ current directory's canonical path) settings live there, so nothing inside the p
 
 ```
 hx config -l --workflow rpi           # choose a workflow for this project
-hx config -g --effort medium -y        # set global defaults
-hx config -l --model carbon --sandbox  # override for this project
+hx config -g --effort medium -q        # set global defaults
+hx config -l --model carbon --no-quiet # override for this project
 hx config                              # show global and local config
-hx config -g --unset no-sandbox        # remove one key
+hx config -g --unset quiet             # remove one key
 hx config -l --reset                   # clear local config for this project
 ```
 
 Precedence is defaults < global < local < command line. List options (`--ro`, `--rw`, `--keep-env`, `--endpoint`)
 merge across scopes; scalar and boolean options override. Saved options can be turned off for a
 single run or in local config with `--sandbox`, `--no-quiet`, `--input`, `--no-workflow`, `--no-built-in-loop` and
-`--no-unix-sockets`. To pass a task whose first word is `config`, put `--` before it (`hx -- config ...`).
+`--no-unix-sockets`. To pass a task whose first word is `config` or `chatsub`, put `--` before it (`hx -- config ...`).
 
 ## Migrating saved workflows
 

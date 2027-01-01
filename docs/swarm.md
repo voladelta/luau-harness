@@ -81,8 +81,8 @@ hx --run .hx/workflows/build_review.luau -- --status last
 hx --run .hx/workflows/build_review.luau -- --resume last --to builder --add-requests 20 "Also reject empty ranges"
 ```
 
-A project skill's `init.luau` can also bind `M.workflow_main = function() return swarm.main(spec) end`
-to invoke the workflow directly with `hx --workflow NAME TASK`.
+A project skill's `init.luau` can also bind `M.workflow_main = function() return swarm.bind(M).main(spec) end`
+(or `swarm.main(spec, { M = M })`) to invoke the workflow directly with `hx --workflow NAME TASK` while keeping the project's `M` settings.
 
 ## Policies and messaging
 
@@ -90,7 +90,9 @@ to invoke the workflow directly with `hx --workflow NAME TASK`.
 - `write = { "docs", "tests" }` runs the role behind `host.spawn({ write = { ... } })` (rejecting `.git` and symlinks).
 - `write = "project"` edits the working tree directly; `write = "copy"` works in a fresh copy and saves patches under `patches/`.
 - `shell_network = false` applies seccomp network blocking to shell commands while keeping model API calls working.
+- `board = true` on a policy binds a shared peer message board (`_board`) for that role alongside messaging; the role needs write access to `<run_dir>/board` (not granted to `write = "none"`, narrowed `write`, or `copy` roles).
+- Optional top-level spec keys include `concurrency_max`, `settle_secs`, `state_dir`, `output_from`, `allow_shared_writes` and `allow_unsandboxed`.
 - `send_message(to, text, { expect_reply?, in_reply_to?, wake? })` queues envelopes delivered when the turn ends.
 - Receiving message `#N` grants a one-shot reply right (`may_reply`) even when `send = {}`; request replies persist across turns until answered so multi-hop chains (`A -> B -> C -> B -> A`) settle cleanly.
 - Open `expect_reply = true` requests automatically receive a host receipt if the recipient ends its turn without replying (and is not itself waiting on a peer), exhausts its budget or fails.
-- Runs terminate with `quiescent`, `deadlocked`, `pool_budget_reached`, `timed_out`, `interrupted` or `failed`.
+- Runs terminate with `quiescent` (exit `0`), `interrupted` (exit `130`), or `deadlocked`, `pool_budget_reached`, `timed_out`, `failed` (exit `1`); bad CLI usage or a missing task exits `2`.

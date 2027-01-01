@@ -20,6 +20,7 @@ call to the next. The code acts through these functions:
 | `see(path)` | puts a file into the call's result, after the text, for the model to look at: a PNG, JPEG or WebP image, at most `M.image_bytes` (5 MiB, as base64), or a PDF, Word, PowerPoint, Excel or OpenDocument file, at most `M.document_bytes` (20 MiB, as base64), which Gemini reads itself, text, tables and pictures. One call shows `M.images_per_call` (8) files and `M.call_image_bytes` (20 MiB, as base64) at most; past `M.session_image_bytes` (60 MiB, as base64) across a conversation, the oldest earlier files are dropped from history so stateless requests stay within the API's size limit. `M.vision = false` turns it away for a model that takes none |
 | `skill(name?)` | a skill's instructions, by name; with no name, or a name no skill has, the list of skills to pick from (see [Skills](skills.md)) |
 | `ext(name)` | an extension's table of functions |
+| `ask_access(path, mode?)` | interactive lead sessions only: asks the user to grant `"ro"` (default) or `"rw"` access to a path outside the wall and restarts hx with it (see [The wall](wall.md)) |
 | `ctx` | when `M.context_mode == "edit"` (default), `ctx.list()`, `ctx.read(id)`, `ctx.replace(id, summary)`, `ctx.collapse(from_id, to_id, summary)` and `ctx.stats()` inspect and shrink completed turns and tool results |
 | `agent(name, options?)` | returns a named worker. `worker:send(task)` returns a request with repeatable waits |
 | `wait.any(requests, seconds?)`, `wait.all(requests, seconds?)` | wait for one result or an ordered list. A timeout returns `nil` |
@@ -51,11 +52,12 @@ text such code passes to `host.log` and `host.input` is made printable, so it ca
 the terminal. `_G` there is the code's own globals, and a chunk loaded with `host.load` and no environment gets
 globals of its own. `for key, value in view` iterates a view, and so does `pairs` in the model's code; `next` sees nothing in one. Digging does
 not get past them: a view is frozen, so `rawset` and `setmetatable` raise on it; the standard libraries, `json`,
-the metatable strings share, and `host.extensions`, `host.skills`, `host.args` and `host.endpoints` are read-only
+the metatable strings share, and `host.extensions`, `host.skills`, `host.initializers`, `host.args` and `host.endpoints` are read-only
 tables for everyone; and such code has no `getfenv` or `setfenv`, which would hand it the loop's globals. The
 loop, a project's `.hx/loop.luau` and `--run` scripts use the real host, whose own fields they can replace.
 
-`hx --init` writes `.hx/loop.luau` from `lua/overlay.luau`:
+`hx --init` writes `.hx/loop.luau` from `lua/overlay.luau` (`local M = host.load(host.default_loop, "=loop")()` and
+`return M`). A project then edits fields on `M`, for example:
 
 ```lua
 local M = host.load(host.default_loop, "=loop")()
@@ -120,17 +122,16 @@ lists, tracked or new and not ignored, as a tree of at most `M.layout_lines` (60
 `M.layout_lines = 20`, this repository is:
 
 ```
-.claude/
+.agents/
   skills/
-    hx/
-      SKILL.md
+    hx/ (7 files)
 .hx/
   skills/
     duckdb/ (13 files)
-docs/ (9 files)
-lua/ (12 files)
-src/ (19 files)
-tests/ (16 files)
+docs/ (12 files)
+lua/ (40 files)
+src/ (22 files)
+tests/ (14 files)
 .clang-format
 .clang-tidy
 .gitignore
@@ -175,7 +176,7 @@ With the Gemini adapter, `M.request` sends one stateless request (`store: false`
 as `system_instruction`, the tools as `function` tools, and `M.effort` (`host.effort`, default `high`), when set, as
 `generation_config.thinking_level`. The settings follow Google's guidance for the Gemini 4 models:
 
-- **Thinking level.** Defaults to `high` via `--effort`. `M.xhigh` lists the models that have `xhigh`, Neon and Helium; other Gemini models get `high` for it. [DeepSeek](providers.md#deepseek) uses `max` for its highest effort.
+- **Thinking level.** Defaults to `high` via `--effort`. `M.xhigh` lists the models that have `xhigh`, `gemini-4-neon` and `gemini-4-helium`; other Gemini and Vertex models (including Vertex's default `gemini-helium`) get `high` for it. [DeepSeek](providers.md#deepseek) uses `max` for its highest effort.
 - **No output cap.** `max_output_tokens` caps thinking and answer together and a low cap cuts answers short, so
   none is sent and the API's own budget holds, 65,536 tokens a reply; `M.max_output_tokens` sets another. Carbon
   and Argon send a reply in segments of at most 32,768 tokens, and the loop asks for the rest, as below.

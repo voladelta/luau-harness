@@ -19,14 +19,14 @@ they are found only when you open them: `hx --ro ~/.claude/skills "..."`. A skil
 fields, such as `allowed-tools`, `model` and `hooks`, are ignored: there is one tool, and the wall is the same for
 everything.
 
-The system prompt lists each skill with its description, up to `M.skill_index_full` (30) of them, and past that
-their names only. The list is made once per run, so it does not upset the prompt cache. The model loads a skill
+The system prompt lists each skill with its description when there are at most `M.skill_index_full` (30) of them, and
+names only once there are more than 30. The list is made once per run, so it does not upset the prompt cache. The model loads a skill
 from its code:
 
 | Call | Returns |
 |---|---|
-| `skill("release-notes")` | the text after the front matter, headed by the skill's directory and its other files by their paths from the project (up to `M.skill_files_shown`, 30), so a script the skill names can be run as it is listed; the work itself stays in the project directory. Case, `-`, `_`, `.` and spaces in the name do not matter, so `skill("Release_Notes")` is the same call; when two skills differ only in those, both are listed with their paths instead |
-| `skill("changelog")` | when no skill has that name: the skills as `name: description` lines, up to `M.skill_listed` (50) and then how many more, for the model to pick one. There is no fuzzy search: the model reads descriptions better than a score would |
+| `skill("release-notes")` | the text after the front matter, headed by the skill's directory and its other files by their paths from the project (up to `M.skill_files_shown`, 30), so a script the skill names can be run as it is listed; the work itself stays in the project directory. An exact name wins first; otherwise case, `-`, `_`, `.` and spaces do not matter, so `skill("Release_Notes")` is the same call, and an ambiguous normalized match raises with both paths |
+| `skill()` / `skill("changelog")` | with no name, or when no skill has that name: the skills as `name: description` lines, up to `M.skill_listed` (50) and then how many more, for the model to pick one (an unknown name raises with that list). There is no fuzzy search: the model reads descriptions better than a score would |
 
 Scripts in a skill run through `bash`, inside the wall like any other command. A skill in the project can be
 written by the model, and a skill in a repository you cloned is text from whoever wrote it, like its README.
@@ -75,9 +75,13 @@ the rpi workflow, and what to make for which need, from an extension or a skill 
 `.hx/loop.luau` to a change in hx's source. The prompt's paragraph on extending hx points to it, because a model
 that is not pointed there takes that paragraph for all there is to know and loads nothing.
 
-Its text is `.agents/skills/hx/SKILL.md` in this repository, compiled into the binary. To give the skill to Claude Code everywhere, so that it can
-hand a task to hx or write an extension for it in any project, write it out of the binary, from any project
-directory:
+Its router is `.agents/skills/hx/SKILL.md` with detailed references beside it under `.agents/skills/hx/references/`. To install the full skill for Claude Code everywhere, copy the skill directory from this repository:
+
+```
+cp -r .agents/skills/hx ~/.claude/skills/hx
+```
+
+`SKILL.md` alone is also compiled into the binary as `host.skills.hx` (with inline core contracts for built-in `skill("hx")` when `references/` is not on disk), and can be written out from any project directory:
 
 ```
 mkdir -p ~/.claude/skills/hx

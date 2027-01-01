@@ -131,8 +131,8 @@ searches with Exa's [Search](https://exa.ai/docs/reference/search) and reads a p
 | `ext("web").fetch(url)` | the page as Markdown, its title first as a heading when the page does not show it. A page Exa cannot read raises with Exa's reason, `CRAWL_NOT_FOUND` say |
 
 Requests that fail with 408, 429 or 5xx, or get no answer, are tried three times. The retry loop, the
-reading of error bodies and the argument checks are written once, in the helper `_http`, which both load; a
-project's own `.hx/ext/_http.luau` takes its place for both.
+reading of error bodies and the argument checks are written once, in the helper `_http`, which both load. Built-in
+extensions always use the bundled `_http`; project code calling `ext("_http")` gets `.hx/ext/_http.luau` if present.
 
 A file on disk needs no extension: `see(path)` gives a PDF, Word, PowerPoint, Excel or OpenDocument file to the
 model itself, which reads its text, tables and pictures (see [The loop](loop.md)).

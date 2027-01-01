@@ -45,11 +45,11 @@ To use [Vertex AI](docs/usage.md#vertex-ai) with an authenticated Google Cloud C
 - **A workflow is a skill.** Select it with `--workflow NAME`. Its instructions guide the lead for the session.
   An optional `init.luau` beside the skill can set defaults, add functions and compose checks before a reply.
 - **A lead and its agents.** The model can give tasks to agents, each a model with a conversation of its own in a
-  fork of hx behind the same wall, and they work at the same time. With `--workflow rpi`, Carbon leads by the rpi workflow:
+  fork of hx behind the same wall, and they work at the same time. With `--workflow rpi` on Gemini and Vertex, Carbon leads by the rpi workflow:
   it researches and plans, agents on Helium implement, and it verifies their work and sends back what
   fails.
 - **Extensions have no more power than the model.** An extension is Luau running in the same confined process.
-  It can do nothing the model's own shell could not, so nothing needs to be approved, staged or trusted.
+  It can do nothing the model's own Luau code could not, so nothing needs to be approved, staged or trusted.
 
 ## Build
 
@@ -73,6 +73,7 @@ hx [options] [TASK...]              run the agent; without a task, read it from 
 hx [options] --run FILE [ARGS...]   run a Luau script with the host primitives (FILE - reads stdin)
 hx --init [--full]                  write .hx/loop.luau, which starts from the built-in loop (--full: a copy)
 hx --workflow NAME [options] [TASK...]  lead a session with a skill such as rpi or review
+hx chatsub login|status|logout|forget|models PROFILE  manage a ChatGPT plan profile
 hx config [-g|-l] [options]         view or save default options globally (-g/--global) or per project (-l/--local)
 hx --help | --version
 ```
@@ -87,12 +88,13 @@ stderr, so `hx "..." > answer.txt` captures the answer. Every option, variable a
 |---|---|
 | [Usage](docs/usage.md) | options, environment variables, exit status, the prompt |
 | [The wall](docs/wall.md) | what Landlock lets in, how secrets are kept from the model, and what the wall does not do |
-| [Model providers](docs/providers.md) | select Gemini, Vertex AI or DeepSeek, or add a Luau adapter for a bearer-token endpoint |
+| [Model providers](docs/providers.md) | select Gemini, Vertex AI, DeepSeek or a ChatGPT plan, or add a Luau adapter for a bearer-token endpoint |
 | [The loop](docs/loop.md) | the agent's one tool and its functions, `.hx/loop.luau`, Gemini settings, compaction, caching, logs |
 | [Agents](docs/agents.md) | `agents()`, which runs tasks side by side, request handles, and workflows |
+| [Swarm](docs/swarm.md) | `_swarm`: predefined single- and multi-role workflows with Landlock write narrowing and resumable runs |
 | [Climb](docs/climb.md) | `--workflow climb`: clean-reset relay and parallel swarm hill-climbing harness |
 | [Board](docs/board.md) | `--workflow board`: domain-agnostic peer message board with atomic claims and pinned values |
-| [Extensions](docs/extensions.md) | `.hx/ext/`, and the built-in `bytes`, `text`, `path`, `csv`, `data`, `search`, `http`, `web` and `exa` |
+| [Extensions](docs/extensions.md) | `.hx/ext/`, and the built-in `bytes`, `text`, `path`, `csv`, `data`, `search`, `http`, `web`, `exa` and DeepSeek (`ds_*`) tools |
 | [Skills](docs/skills.md) | where hx finds skills, how the model loads them, and the built-in `hx`, `rpi`, `review`, `context`, `climb` and `board` |
 | [Host primitives](docs/host.md) | every `host.*` and `json.*` call Luau has |
 | [Development](docs/development.md) | the source files, the dev build, linters and tests |
@@ -101,10 +103,10 @@ stderr, so `hx "..." > answer.txt` captures the answer. Every option, variable a
 
 - Each session uses one [model provider](docs/providers.md). The lead and its agents can choose different
   models on the same provider. The default is Gemini Interactions with `gemini-4-helium`.
-- Agents share one project directory unless a task asks for a copy. Nothing keeps two agents in the project from
+- Agents share one project directory unless a task asks for a copy or staged workspace. Nothing keeps two agents in the project from
   writing the same file or from building in the same directory at once but the lead's plan; one given
   `copy = true` works alone and hands back a patch.
-- No streaming: a reply appears when it is complete.
+- No incremental output display: a reply appears when complete (Vertex and ChatGPT stream internally and buffer until done).
 - Tool calls in one reply run one after another.
 - The whole conversation is encoded again for every request. At 5 MB that takes 16 ms.
 - Linux only.

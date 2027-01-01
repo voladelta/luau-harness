@@ -6,6 +6,8 @@ Where each part of hx lives:
 |---|---|
 | `src/main.cpp` | process startup, private `$TMPDIR`, wiring the sandbox and VM together |
 | `src/cli.cpp` | CLI options, `--init`, model/endpoint resolution and scrubbing secrets from the environment |
+| `src/config.cpp` | `hx config` global and per-project default storage and precedence outside the wall |
+| `src/chatsub.cpp` | `hx chatsub` OAuth login, profile management, token refresh and ChatGPT plan session helper |
 | `src/provider.cpp` | provider selection, model aliases, session URL and authentication scheme |
 | `lua/ext/_provider_*.luau` | [provider adapters](providers.md) for model requests and replies |
 | `src/vm.cpp` | Luau VM lifecycle, `/proc/meminfo` memory budgeting, library freezing and chunk execution |
@@ -21,10 +23,13 @@ Where each part of hx lives:
 | `lua/ext/_check.luau` | argument checks shared by built-in extensions |
 | `lua/ext/_options.luau` | rejection of unknown names in options tables |
 | `lua/ext/_agents.luau` | FIFO queue, child collection, cancellation and request handles |
-| `lua/ext/_board.luau` | lock-free peer message board, atomic claims, pinned values and bounded auto-injection |
+| `lua/ext/_board.luau` | peer message board with lock-free reads, `flock` CAS atomic claims/pins/tasks and bounded auto-injection |
+| `lua/ext/_climb.luau` | clean-reset hill-climbing relay/swarm loop, host-isolated eval and Two-Gate plateau referee |
+| `lua/ext/_swarm.luau` | host-driven predefined single- and multi-role `PostOffice` workflows with Landlock write narrowing |
+| `lua/ext/_context.luau`, `_workspace.luau`, `_http.luau`, `_responses.luau`, `_deepseek.luau` | internal helpers for `ctx` context editing, staged workspaces, HTTP retries and Responses/DeepSeek formatting |
 | `lua/ext/*.luau` | the built-in extensions, one per file; each file in `lua/ext/` is built in under its name |
-| `.agents/skills/hx/SKILL.md` | the built-in skill `hx`, which is also this repository's own skill for hx |
-| `lua/skills/*/SKILL.md` | built-in skills including `rpi` and `review`, with optional `init.luau` in the same directory |
+| `.agents/skills/hx/` | the `hx` router skill (`SKILL.md` compiled into the binary, plus `references/*.md` beside it) |
+| `lua/skills/*/SKILL.md` | built-in skills (`rpi`, `review`, `context`, `climb`, `board`), with optional `init.luau` in the same directory |
 
 Development build, with AddressSanitizer, UBSan and warnings as errors:
 
@@ -36,16 +41,14 @@ clang-tidy -p build-dev --quiet src/*.cpp
 
 `tests/dst/run.luau` runs Deterministic Simulation Tests inside `hx --run` against the embedded `loop.luau` and
 extensions using a single-threaded tick scheduler, seeded PRNG, simulated HTTP/shell fault injection, and an in-memory
-VFS with crash durability checks (`turn_context`, `agents`, `board`, `climb`, `providers`, `workspace`, `fail_loud`, plus a static determinism check).
+VFS with crash durability checks (`turn_context`, `agents`, `board`, `climb`, `swarm`, `providers`, `workspace`, `fail_loud`, plus a static determinism check).
 
 `tests/agent_test.py` drives the whole binary against a stand-in model server, a fresh project and home directory
-for each test. Besides the loop and the wall, it runs the examples of the `hx` skill as they are
-written there, the extension, the loop check and the sub-agent, so a change that breaks what the skill tells a
-model to type fails a test.
+for each test, covering the loop, providers, workflows and Landlock wall.
 
 The Luau files in `lua/` are `--!strict`; a public extension carries that on its second line, because its first is the
 description the system prompt shows. `.luaurc` names the globals the host provides. When `luau-analyze` is
-on PATH at configure time, CTest checks the loop, extensions and skill initializers.
+on PATH at configure time, CTest checks the loop, extensions, skill initializers and `tests/dst/*.luau`.
 Any diagnostic fails the test. Use the default solver from Luau 0.751, matching this build.
 To require the check explicitly, run
 

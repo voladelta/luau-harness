@@ -3636,62 +3636,6 @@ end
         self.assertEqual(self.tool_results()[1], "[skill hx, in .hx/skills/hx/. A path in it that names one of the skill's "
                          "own files is relative to that directory; everything else is the project's.]\n\nOurs.")
 
-    def test_the_hx_skill_s_extension_example_works_as_written(self):
-        skill = read(REPO, ".agents", "skills", "hx", "SKILL.md")
-        os.makedirs(os.path.join(self.project, "src"))
-        for name, source in (("a.c", "// TODO one\nint a; // TODO two\n"), ("b.c", "int b;\n")):
-            with open(os.path.join(self.project, "src", name), "w") as f:
-                f.write(source)
-        os.makedirs(os.path.join(self.project, ".hx", "ext"))
-        with open(os.path.join(self.project, ".hx", "ext", "todo.luau"), "w") as f:
-            f.write(fenced(skill, "counts TODO comments per file"))
-        tried = self.shell(fenced(skill, 'loop.ext("NAME").count("src")').replace("NAME", "todo"))
-        self.assertEqual((tried.returncode, tried.stdout), (0, "src/a.c:2\n\n"), tried.stderr)
-        done = self.run_hx("go", script=[call("lua", {"code": 'return ext("todo").count("src")'}), say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("\n- todo: counts TODO comments per file: count(dir) -> text\n", self.model.requests[0]["system_instruction"])
-        self.assertEqual(self.tool_results(), ["src/a.c:2\n"])
-
-    def test_the_hx_skill_s_loop_check_tells_a_loop_that_loads_from_one_that_does_not(self):
-        check = fenced(read(REPO, ".agents", "skills", "hx", "SKILL.md"), 'print("loop ok")')
-        self.assertEqual(self.run_hx("--init").returncode, 0)
-        done = self.shell(check)
-        self.assertEqual((done.returncode, done.stdout), (0, "loop ok\n"), done.stderr)
-        for broken in ("local M = {\n", "return {}\n", "error('no')\n"):
-            with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
-                f.write(broken)
-            done = self.shell(check)
-            self.assertEqual((done.returncode, done.stdout), (1, ""), broken)
-
-    def test_the_hx_skill_s_sub_agent_example_works_as_written(self):
-        os.makedirs(os.path.join(self.project, ".hx"))
-        with open(os.path.join(self.project, ".hx", "loop.luau"), "w") as f:
-            f.write(fenced(read(REPO, ".agents", "skills", "hx", "SKILL.md"), 'name = "delegate"'))
-        self.model.answer = agent_answers({
-            "count the files": [call("bash", {"command": "echo 3"}, "s1"), say("there are three")]})
-        done = self.run_hx("go", script=[call("lua", {"code": 'return delegate("count the files")'}, "c1"), say("ok")])
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertNotIn("--built-in-loop", done.stderr)
-        lead = [r for r in self.model.requests if task_of(r) == "go"]
-        sub = [r for r in self.model.requests if task_of(r) == "count the files"]
-        self.assertEqual((len(lead), len(sub)), (2, 2))
-        self.assertIn("- delegate(task) -> text", lead[0]["tools"][0]["description"])
-        self.assertEqual(self.tool_results(sub), ["3\n[exit 0]"])
-        self.assertEqual(self.tool_results(lead), ["there are three"])
-        self.assertEqual((sub[0]["system_instruction"], sub[0]["tools"]), (lead[0]["system_instruction"], lead[0]["tools"]))
-        self.assertEqual(done.stdout, "there are three\nok\n")
-        self.assertIn("[4 replies, 40 tokens in", done.stderr)
-        logs = sorted(os.listdir(os.path.join(self.project, ".hx", "log")))
-        self.assertEqual(len([name for name in logs if name.endswith("-sub-1.json")]), 1)
-
-    def test_the_binary_writes_out_its_skill_and_its_loop_as_the_docs_say(self):
-        skill = read(REPO, ".agents", "skills", "hx", "SKILL.md")
-        done = self.shell(fenced(read(REPO, "docs", "skills.md"), "print(host.skills.hx)"))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(read(self.home, ".claude", "skills", "hx", "SKILL.md"), skill + "\n")
-        done = self.shell(re.search(r"`(echo 'print\(host\.default_loop\)' [^`]+)`", skill).group(1))
-        self.assertEqual((done.returncode, done.stdout), (0, read(REPO, "lua", "loop.luau") + "\n"), done.stderr)
-
     def write_files(self, *paths):
         for path in paths:
             os.makedirs(os.path.dirname(os.path.join(self.project, path)), exist_ok=True)

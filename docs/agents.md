@@ -25,7 +25,7 @@ conversation, which the lead's process keeps. The lead's own conversation holds 
 the agents' steps, which is what keeps a long job inside its context.
 
 - **The model.** Agents run on `M.agent_model`, which is the lead's own model unless a project names another, or
-  a workflow does: under `--workflow rpi` they run on `gemini-4-helium`. Every model is asked through the session's
+  a workflow does: under `--workflow rpi` on Gemini and Vertex they default to `gemini-4-helium`. Every model is asked through the session's
   endpoint with its key. Their tokens are counted with the session's, on the line of their model.
 - **The prompt.** An agent gets the session's system prompt and `M.agent_prompt` after it: that it is one of
   several, to change only what its task gives it, to leave git's index and branches alone, to check its own work
@@ -109,8 +109,8 @@ return wait.all({ a, b })
   session-local `id`. Sending fills available slots in FIFO order, up to `M.agent_limit`. Running children
   continue while the lead asks the model. Queued work starts on a send or a positive wait that still
   needs a result. A ready result can return immediately even when a slot is free.
-- `r:wait(seconds?)` waits for one result. `wait.any(requests, seconds?)` returns a ready result,
-  preferring input order among results already collected. `wait.all(requests, seconds?)` returns a list
+- `r:wait(seconds?)` waits for one result. `wait.any(requests, seconds?, settle_secs?)` returns a ready result,
+  preferring input order among results already collected (optional `settle_secs`, defaulting to `M.agent_settle_secs`, coalesces near-simultaneous completions). `wait.all(requests, seconds?)` returns a list
   in input order, including repeated handles. A timeout returns `nil` and leaves work intact.
 - Zero polls only the requested children. Polling alone never starts queued work. A positive timeout
   (default `M.agent_wait`) covers the whole wait. The scheduler checks the deadline between operations.
@@ -134,7 +134,7 @@ return wait.all({ a, b })
   even if another wait collected them and the worker has since taken a new task.
 - Handles keep results available for repeated waits. After delivery, dropping the handle lets the
   result be garbage collected. Named conversations live for the session.
-- When using raw `host.spawn` alongside agents, pass your own child IDs to `host.wait`. Taking an
+- When using raw `host.spawn` alongside agents, pass a keyed ID map such as `{ [child_id] = true }` (not a list) to `host.wait`. Taking an
   agent's child result there leaves the scheduler unable to read it and the request fails.
 - Handles survive conversation compaction in the same process. A new session, including `--resume`,
   starts with no workers. A permission restart names interrupted requests in the conversation.
