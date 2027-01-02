@@ -13,6 +13,13 @@ local efforts: { [string]: string } = {
 	xhigh = "high",
 }
 
+local function normalize_model(name: string): string
+	if name:find("/", 1, true) then
+		return name
+	end
+	return "accounts/fireworks/routers/" .. name
+end
+
 function fireworks.request(request: any): any
 	local input = json.array({})
 	for _, step in request.steps do
@@ -48,7 +55,7 @@ function fireworks.request(request: any): any
 		then responses.tools(request.tools, nil)
 		else nil
 	return {
-		model = request.model,
+		model = normalize_model(request.model),
 		instructions = request.system,
 		input = input,
 		tools = tools,

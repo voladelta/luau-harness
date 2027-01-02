@@ -14,7 +14,7 @@ Use `--model` to choose a model within the selected provider.
 
 With no explicit selection, `HX_VERTEX_PROJECT` selects [Vertex AI](usage.md#vertex-ai).
 Otherwise hx uses Gemini Interactions. An explicit selection wins even when other credentials are present.
-Gemini and Vertex expand Gemini model aliases. DeepSeek, Fireworks and custom providers receive the model name verbatim.
+Gemini and Vertex expand Gemini model aliases. Fireworks prepends `accounts/fireworks/routers/` to bare model names (without `/`). DeepSeek and custom providers receive the model name verbatim.
 
 ## ChatGPT plan
 
@@ -145,9 +145,12 @@ Export `FIREWORKS_API_KEY` in your shell and supply an explicit `--model` slug (
 `hx config -l --model ...`). hx reads the environment and leaves dotenv files alone.
 
 ```sh
-HX_PROVIDER=fireworks hx --model accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast --effort high "review the diff"
-HX_PROVIDER=fireworks hx --model accounts/fireworks/models/kimi-k3p2-flash --effort high "review the diff"
+HX_PROVIDER=fireworks hx --model deepseek-v4p1-flash-1214-ultrafast --effort high "review the diff"
+HX_PROVIDER=fireworks hx --model kimi-k3p2-flash --effort high "review the diff"
 ```
+
+Bare model names (without `/`) automatically expand to `accounts/fireworks/routers/<name>`. Full
+paths containing `/` (such as `accounts/fireworks/models/...`) pass through verbatim.
 
 The adapter posts stateless requests (`store: false`) to Fireworks' Responses API at
 `https://api.fireworks.ai/inference/v1/responses` (override via `HX_FIREWORKS_URL`). It replays

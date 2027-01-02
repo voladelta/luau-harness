@@ -1887,9 +1887,9 @@ local function make_fireworks_mock(
 		local decoded: any = real_json.decode(body)
 		state.req += 1
 		assert(decoded.store == false, "fireworks store must be false")
-		assert(decoded.model == "accounts/fireworks/models/kimi-k3p2-flash", "fireworks model mismatch")
 		if decoded.tools == nil then
 			state.saw_no_tools = true
+			assert(decoded.model == "accounts/fireworks/models/kimi-k3p2-flash", "fireworks full model path mismatch")
 			assert(decoded.reasoning.effort == "low", "fireworks reviewer effort mismatch")
 			return {
 				latency_ticks = 1,
@@ -1899,6 +1899,7 @@ local function make_fireworks_mock(
 				}, 40, 10, 5, 2),
 			}
 		end
+		assert(decoded.model == "accounts/fireworks/routers/kimi-k3p2-flash", "fireworks router prefix mismatch")
 		assert(decoded.reasoning.effort == effort_map,
 			("fireworks effort mismatch for %s: got %s"):format(expected_effort, tostring(decoded.reasoning.effort)))
 		if not state.overflow_done and state.step >= 3 then
@@ -1965,7 +1966,7 @@ local function run_fireworks_scenario(engine: any, sources: any, seed: number): 
 	local sim = engine.new({
 		seed = seed,
 		provider = "fireworks",
-		model = "accounts/fireworks/models/kimi-k3p2-flash",
+		model = "kimi-k3p2-flash",
 		effort = expected_effort,
 		sources = sources,
 		on_post = make_fireworks_mock(state, expected_effort, effort_map),
@@ -1984,7 +1985,7 @@ local function run_fireworks_scenario(engine: any, sources: any, seed: number): 
 		child.tools = {}
 		local ctalk = child.Conversation.new()
 		ctalk:say("check")
-		local creply = child.request("reviewer", ctalk.steps, nil, "low")
+		local creply = child.request("reviewer", ctalk.steps, "accounts/fireworks/models/kimi-k3p2-flash", "low")
 		assert(state.saw_no_tools, ("seed=%d: fireworks tools not omitted when empty"):format(seed))
 		assert(creply.steps[1].content[1].text == "ALLOW", ("seed=%d: fireworks reviewer reply mismatch"):format(seed))
 		assert(creply.usage.total_input_tokens == 40, ("seed=%d: fireworks input usage mismatch"):format(seed))

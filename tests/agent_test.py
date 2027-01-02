@@ -948,7 +948,8 @@ end
 
         url = self.model.url.removesuffix("/v1/interactions") + "/inference/v1/responses"
         key = "test-fireworks-secret"
-        model = "accounts/fireworks/models/kimi-k3p2-flash"
+        model = "kimi-k3p2-flash"
+        expected_model = "accounts/fireworks/routers/kimi-k3p2-flash"
         thought = {
             "type": "reasoning",
             "summary": [{"type": "summary_text", "text": "plan"}],
@@ -982,7 +983,7 @@ end
         self.assertNotIn(key, done.stdout + done.stderr)
         self.assertEqual(len(self.model.requests), 2)
         first, second = self.model.requests
-        self.assertEqual(first["model"], model)
+        self.assertEqual(first["model"], expected_model)
         self.assertEqual(first["store"], False)
         self.assertEqual(first["reasoning"], {"effort": "high"})
         self.assertEqual([item["type"] for item in second["input"]],
@@ -990,6 +991,15 @@ end
         self.assertEqual(second["input"][1]["summary"], thought["summary"])
         self.assertEqual(second["input"][3]["output"][0]["text"], "42")
         self.assertIn("50 tokens in (20 read from cache), 17 out", done.stderr)
+
+        full_model = "accounts/fireworks/models/kimi-k3p2-flash"
+        full = self.run_hx(
+            "--model", full_model, "go",
+            HX_PROVIDER="fireworks", FIREWORKS_API_KEY=key, HX_FIREWORKS_URL=url,
+            script=[(200, {"status": "completed", "output": [message], "usage": usage2})],
+        )
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(self.model.requests[-1]["model"], full_model)
 
     def test_vertex_session(self):
         signed = {"functionCall": {"name": "lua", "args": {

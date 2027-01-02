@@ -28,6 +28,13 @@ std::string google_model(const Options& options, const char* fallback) {
     return options.model.value_or(fallback);
 }
 
+std::string fireworks_model(const std::string& name) {
+    if (name.find('/') != std::string::npos) {
+        return name;
+    }
+    return "accounts/fireworks/routers/" + name;
+}
+
 std::string vertex_url(const std::string& project) {
     const auto location = env_or("HX_VERTEX_LOCATION", "global");
     const auto valid = [](const std::string& value) {
@@ -68,7 +75,7 @@ Provider resolve_provider(const Options& options) {
         if (!options.model || options.model->empty()) {
             throw UsageError("HX_PROVIDER=fireworks requires --model NAME");
         }
-        provider.model = *options.model;
+        provider.model = fireworks_model(*options.model);
         session.url = env_or("HX_FIREWORKS_URL", "https://api.fireworks.ai/inference/v1/responses");
         session.auth = Auth::Bearer;
         session.key_env = kFireworksKey;

@@ -28,7 +28,7 @@ Each session uses one provider across lead, workers, and compaction.
 | `gemini` (default) | `GEMINI_API_KEY` | `gemini-4-helium` | Aliases: `carbon`, `argon`, `neon`, `helium`. `xhigh` applies only to `gemini-4-neon` and `gemini-4-helium` (others get `high`). Override URL via `HX_API_URL` |
 | `vertex` (auto if `HX_VERTEX_PROJECT` set) | `HX_VERTEX_PROJECT`, `HX_VERTEX_TOKEN` | `gemini-helium` | `HX_VERTEX_LOCATION` defaults to `global`; expands Gemini aliases; default `gemini-helium` falls back to `high` for `xhigh`. Override via `HX_VERTEX_BASE_URL` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` | Default effort `high`; use `--effort max` for maximum (`minimal`->`low`, `medium/high/xhigh`->`high`, `max/ultra`->`max`) |
-| `fireworks` | `FIREWORKS_API_KEY` | Explicit `--model ID` | Responses API (`store: false`), omits `tools` when empty; `xhigh`->`high`. Override URL via `HX_FIREWORKS_URL` |
+| `fireworks` | `FIREWORKS_API_KEY` | Explicit `--model NAME` | Prepends `accounts/fireworks/routers/` to bare names (paths with `/` pass through); Responses API (`store: false`), omits `tools` when empty; `xhigh`->`high`. Override URL via `HX_FIREWORKS_URL` |
 | `chatsub` | `HX_CHATSUB_PROFILE` | First catalog model | Run `hx chatsub login PROFILE` first; requires Landlock; `--priority fast\|normal` (default `normal`) |
 | Custom endpoint name | `<NAME>_API_KEY` | Explicit `--model ID` | Add `.hx/ext/_provider_NAME.luau`, set `HX_PROVIDER=NAME`, and pass `--endpoint NAME=URL --model ID` (endpoint names: lowercase `[a-z0-9_-]`, starting with a letter, <= 40 chars; key env uppercases `-` to `_`, e.g. `my-api` -> `MY_API_API_KEY`; see `docs/providers.md`) |
 
