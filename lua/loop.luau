@@ -68,6 +68,7 @@ type Identity = { name: string, run: number, isolated: boolean }
 type LoopHooks = {
 	before_request: ((Request) -> ())?,
 	after_request: ((Reply, Request) -> ())?,
+	check_tool: ((string, { [string]: any }) -> string?)?,
 	before_tool: ((string, { [string]: any }) -> any)?,
 	after_tool: ((string, { [string]: any }, string, boolean, { Part }?, any) -> string?)?,
 }
@@ -1618,6 +1619,7 @@ local loop_hooks: { HookEntry } = {}
 local HOOK_OPTIONS = {
 	before_request = "function",
 	after_request = "function",
+	check_tool = "function",
 	before_tool = "function",
 	after_tool = "function",
 }
@@ -1637,6 +1639,7 @@ function M.set_hooks(name: string, hooks: LoopHooks?)
 	local copy: LoopHooks = {
 		before_request = hooks.before_request,
 		after_request = hooks.after_request,
+		check_tool = hooks.check_tool,
 		before_tool = hooks.before_tool,
 		after_tool = hooks.after_tool,
 	}
@@ -1647,6 +1650,23 @@ function M.set_hooks(name: string, hooks: LoopHooks?)
 		end
 	end
 	table.insert(loop_hooks, { name = name, hooks = copy })
+end
+
+local function run_check_tool_hooks(tool_name: string, args: { [string]: any }): string?
+	for _, entry in loop_hooks do
+		local check = entry.hooks.check_tool
+		if check then
+			local rejection = check(tool_name, args)
+			if rejection ~= nil then
+				if type(rejection) ~= "string" or rejection == "" then
+					error(("check_tool hook %q must return nil or a nonempty string, not %s"):format(
+						entry.name, if rejection == "" then "an empty string" else "a " .. type(rejection)), 0)
+				end
+				return rejection
+			end
+		end
+	end
+	return nil
 end
 
 function M.run_tool(call: Step): (string, boolean, { Part }?)
@@ -1672,6 +1692,10 @@ function M.run_tool(call: Step): (string, boolean, { Part }?)
 	local problem = argument_problem(tool, args)
 	if problem then
 		return "error: " .. problem, true, nil
+	end
+	local rejection = run_check_tool_hooks(tool.name, args)
+	if rejection then
+		return "error: " .. rejection, true, nil
 	end
 	local states: { [string]: any } = {}
 	for _, entry in loop_hooks do

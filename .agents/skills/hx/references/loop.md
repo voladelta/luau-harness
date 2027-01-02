@@ -22,7 +22,7 @@ Inspect the built-in loop before overriding internals:
 - `M.before_turn(task)` runs once per accepted task before the first request; return a context string to append, or `nil`/empty string for none. Any other return type fails the turn.
 - `M.before_finish(reply, text)` (lead) and `M.agent_before_finish(reply, text)` (workers) run on a complete reply without tool calls before output prints. Return `nil` to accept, or a non-empty feedback string sent back inside `M.finish_feedback` / `M.agent_finish_feedback` for another attempt (up to `M.finish_retries`, default 2). Any other return value fails the turn.
 - Compose checks in order with `M.before_finish = M.checks(M.before_finish, check_a, check_b)`.
-- `M.set_hooks(name, { before_request?, after_request?, before_tool?, after_tool? } | nil)` registers or removes named lifecycle hooks around `M.request` and `M.run_tool` without monkeypatching; `M.child({ on_output?, identity? })` creates an isolated child loop inheriting config and custom functions.
+- `M.set_hooks(name, { before_request?, after_request?, check_tool?, before_tool?, after_tool? } | nil)` registers or removes named lifecycle hooks around `M.request` and `M.run_tool` without monkeypatching (`check_tool` returns a nonempty string to block execution before `before_tool` and `tool.run`); `M.child({ on_output?, identity? })` creates an isolated child loop inheriting config and custom functions.
 
 ## Project functions and in-process sub-agents
 

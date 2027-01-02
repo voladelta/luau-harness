@@ -428,6 +428,122 @@ local function run_guards_scenario(engine: any, sources: any, seed: number): str
 	return sim.hash()
 end
 
+local function assert_check_tool_validation(loop: any, seed: number)
+	loop.set_hooks("bad_empty", {
+		check_tool = function(): any
+			return ""
+		end,
+	})
+	local empty_ok, empty_err = pcall(loop.run_tool, { name = "lua", arguments = { code = "return 1" } })
+	assert(not empty_ok and tostring(empty_err):find("check_tool", 1, true) ~= nil,
+		("seed=%d: empty check_tool return did not fail loudly: %s"):format(seed, tostring(empty_err)))
+	loop.set_hooks("bad_empty", nil)
+
+	loop.set_hooks("bad_type", {
+		check_tool = function(): any
+			return 123
+		end,
+	})
+	local type_ok, type_err = pcall(loop.run_tool, { name = "lua", arguments = { code = "return 1" } })
+	assert(not type_ok and tostring(type_err):find("check_tool", 1, true) ~= nil,
+		("seed=%d: non-string check_tool return did not fail loudly: %s"):format(seed, tostring(type_err)))
+	loop.set_hooks("bad_type", nil)
+
+	loop.set_hooks("first", nil)
+	local cleared_out, cleared_err = loop.run_tool({ name = "lua", arguments = { code = "return 'block_first'" } })
+	assert(not cleared_err and cleared_out == "block_first",
+		("seed=%d: clearing first hook failed: err=%s out=%q"):format(seed, tostring(cleared_err), tostring(cleared_out)))
+end
+
+local function make_check_tool_mock(
+	step_ref: { n: number },
+	seen: { first: boolean, second: boolean, final_result: string }
+): (any, string, string, any, any) -> { [string]: any }
+	return function(_proc: any, _endpoint: string, body: string, _opts: any, _rng: any): { [string]: any }
+		local decoded: any = real_json.decode(body)
+		local input_steps = if type(decoded) == "table" and type(decoded.input) == "table" then decoded.input else {}
+		step_ref.n += 1
+		local step = step_ref.n
+		if step == 1 then
+			return {
+				latency_ticks = 1,
+				status = 200,
+				text = make_call_reply("ct-1", "ct_ran = (ct_ran or 0) + 1; return 'block_first'", 80, 20),
+			}
+		elseif step == 2 then
+			seen.first = last_result_text_of(input_steps) == "error: blocked by first"
+			return {
+				latency_ticks = 1,
+				status = 200,
+				text = make_call_reply("ct-2", "ct_ran = (ct_ran or 0) + 1; return 'block_second'", 80, 20),
+			}
+		elseif step == 3 then
+			seen.second = last_result_text_of(input_steps) == "error: blocked by second"
+			return {
+				latency_ticks = 1,
+				status = 200,
+				text = make_call_reply("ct-3", "ct_ran = (ct_ran or 0) + 1; return 'ok:' .. tostring(ct_ran)", 80, 20),
+			}
+		end
+		seen.final_result = last_result_text_of(input_steps)
+		return { latency_ticks = 1, status = 200, text = make_text_reply("checked", 80, 10) }
+	end
+end
+
+local function run_check_tool_scenario(engine: any, sources: any, seed: number): string
+	local step_ref = { n = 0 }
+	local seen = { first = false, second = false, final_result = "" }
+	local counts = { first = 0, second = 0, before = 0, after = 0 }
+	local sim = engine.new({
+		seed = seed,
+		sources = sources,
+		on_post = make_check_tool_mock(step_ref, seen),
+	})
+	sim.vfs.ensure_dir("/sim/project/.hx")
+	local ok, err = sim.run(function()
+		local loop = sim.load_loop()
+		loop.context_mode = "off"
+		loop.set_hooks("first", {
+			check_tool = function(_name: string, args: { [string]: any }): string?
+				counts.first += 1
+				return if tostring(args.code or ""):find("block_first", 1, true) then "blocked by first" else nil
+			end,
+		})
+		loop.set_hooks("second", {
+			check_tool = function(_name: string, args: { [string]: any }): string?
+				counts.second += 1
+				return if tostring(args.code or ""):find("block_second", 1, true) then "blocked by second" else nil
+			end,
+		})
+		loop.set_hooks("telemetry", {
+			before_tool = function(): number
+				counts.before += 1
+				return counts.before
+			end,
+			after_tool = function(): string?
+				counts.after += 1
+				return nil
+			end,
+		})
+		local talk = loop.Conversation.new()
+		talk:say("check_tool_recover")
+		loop.turn(loop.system_prompt(), talk)
+		engine.assert_conversation_valid(talk, seed, "check_tool_recover")
+		assert(seen.first, ("seed=%d: first check_tool rejection missing"):format(seed))
+		assert(seen.second, ("seed=%d: second check_tool rejection missing"):format(seed))
+		assert(counts.first == 3, ("seed=%d: expected first_calls=3, got %d"):format(seed, counts.first))
+		assert(counts.second == 2, ("seed=%d: expected second_calls=2, got %d"):format(seed, counts.second))
+		assert(counts.before == 1 and counts.after == 1,
+			("seed=%d: expected before/after=1, got %d/%d"):format(seed, counts.before, counts.after))
+		assert(seen.final_result == "ok:1", ("seed=%d: expected ok:1, got %q"):format(seed, seen.final_result))
+		assert_check_tool_validation(loop, seed)
+	end)
+	if not ok then
+		error(("turn_context_dst check_tool failed on seed=%d: %s\n%s"):format(seed, tostring(err), sim.dump(30)), 0)
+	end
+	return sim.hash()
+end
+
 function M.run(engine: any, sources: any, seeds: { number }): { passed: number, total_faults: number, total_virtual_secs: number }
 	local passed = 0
 	local total_faults = 0
@@ -435,12 +551,14 @@ function M.run(engine: any, sources: any, seeds: { number }): { passed: number, 
 	for i, seed in seeds do
 		local first = run_turn_fault_scenario(engine, sources, seed)
 		local first_guards = run_guards_scenario(engine, sources, seed)
+		local first_check = run_check_tool_scenario(engine, sources, seed)
 		if i <= 3 then
 			local replay = run_turn_fault_scenario(engine, sources, seed)
 			local replay_guards = run_guards_scenario(engine, sources, seed)
-			if first.hash ~= replay.hash or first_guards ~= replay_guards then
-				error(("turn_context_dst nondeterministic replay on seed=%d: %s/%s ~= %s/%s"):format(
-					seed, first.hash, first_guards, replay.hash, replay_guards), 0)
+			local replay_check = run_check_tool_scenario(engine, sources, seed)
+			if first.hash ~= replay.hash or first_guards ~= replay_guards or first_check ~= replay_check then
+				error(("turn_context_dst nondeterministic replay on seed=%d: %s/%s/%s ~= %s/%s/%s"):format(
+					seed, first.hash, first_guards, first_check, replay.hash, replay_guards, replay_check), 0)
 			end
 		end
 		passed += 1

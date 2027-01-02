@@ -8,6 +8,7 @@
 namespace hx {
 
 inline constexpr const char* kDeepSeekKey = "DEEPSEEK_API_KEY";
+inline constexpr const char* kFireworksKey = "FIREWORKS_API_KEY";
 inline constexpr const char* kGeminiKey = "GEMINI_API_KEY";
 inline constexpr const char* kVertexToken = "HX_VERTEX_TOKEN";
 

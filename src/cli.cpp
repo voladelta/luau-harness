@@ -63,7 +63,7 @@ options:
                     gemini-4-helium)
   --effort LEVEL    the model's thinking level: low, medium, high (default) or xhigh. DeepSeek
                     also accepts minimal, max and ultra
-  --priority LEVEL  ChatGPT plan only: normal or fast (default fast)
+  --priority LEVEL  ChatGPT plan only: normal or fast (default normal)
   --workflow NAME   activate a skill as the lead workflow (--no-workflow clears a saved selection)
   --endpoint NAME=URL
                     one more endpoint for host.post(NAME, body), for an extension of yours: its key is
@@ -92,13 +92,15 @@ options:
   A value can follow its option as the next word or after =, as in --ro=PATH.
 
 environment:
-  HX_PROVIDER       gemini, vertex, deepseek, chatsub, or a custom --endpoint name with .hx/ext/_provider_NAME.luau
-  HX_CHATSUB_PRIORITY  ChatGPT plan priority: normal or fast (default fast)
+  HX_PROVIDER       gemini, vertex, deepseek, fireworks, chatsub, or a custom --endpoint name with .hx/ext/_provider_NAME.luau
+  HX_CHATSUB_PRIORITY  ChatGPT plan priority: normal or fast (default normal)
   HX_CHATSUB_PROFILE  select a ChatGPT profile for chatsub. Use hx chatsub login|status|logout|forget|models PROFILE
   DEEPSEEK_API_KEY  bearer key for DeepSeek Responses and ds_search, ds_fetch, ds_ocr and ds_vision
   HX_DEEPSEEK_URL   trusted DeepSeek endpoint override (default https://api.deepseek.com/responses)
   HX_DEEPSEEK_SEARCH_URL, HX_DEEPSEEK_FETCH_URL, HX_DEEPSEEK_OCR_URL
                     trusted overrides for DeepSeek tool endpoints (vision uses HX_DEEPSEEK_URL)
+  FIREWORKS_API_KEY bearer key for Fireworks Responses
+  HX_FIREWORKS_URL  trusted Fireworks endpoint override (default https://api.fireworks.ai/inference/v1/responses)
   GEMINI_API_KEY    API key for Gemini's Interactions API
                     (https://generativelanguage.googleapis.com/v1/interactions)
   HX_VERTEX_PROJECT Google Cloud project ID to use Vertex AI instead (default model gemini-helium)
@@ -412,7 +414,7 @@ void check_effort(std::string_view effort, std::string_view provider = {}) {
 }
 
 std::vector<std::string> key_envs(const std::vector<Endpoint>& added) {
-    std::vector<std::string> names{kGeminiKey, kVertexToken, kDeepSeekKey};
+    std::vector<std::string> names{kGeminiKey, kVertexToken, kDeepSeekKey, kFireworksKey};
     for (const Endpoint& endpoint : added) {
         names.emplace_back(endpoint.key_env);
     }
@@ -834,7 +836,7 @@ HostConfig build_host_config(const Options& options) {
     auto provider = resolve_provider(options);
     check_effort(options.effort, provider.name);
     if (provider.name == "chatsub") {
-        config.chat_priority = options.priority.value_or(env_or("HX_CHATSUB_PRIORITY", "fast"));
+        config.chat_priority = options.priority.value_or(env_or("HX_CHATSUB_PRIORITY", "normal"));
         check_priority(config.chat_priority);
     } else if (options.cli_set.priority) {
         throw UsageError("--priority requires HX_PROVIDER=chatsub");

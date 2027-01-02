@@ -1858,6 +1858,153 @@ local function run_http_deepseek_scenario(engine: any, sources: any, seed: numbe
 	return { hash = sim.hash(), info = result }
 end
 
+local function fireworks_reply_json(
+	status: string,
+	output: { any },
+	inp: number,
+	cached: number,
+	out: number,
+	reasoning: number
+): string
+	return real_json.encode({
+		status = status,
+		output = output,
+		usage = {
+			input_tokens = inp,
+			input_tokens_details = { cached_tokens = cached },
+			output_tokens = out + reasoning,
+			output_tokens_details = { reasoning_tokens = reasoning },
+		},
+	})
+end
+
+local function make_fireworks_mock(
+	state: { req: number, step: number, overflow_done: boolean, saw_replay: boolean, saw_no_tools: boolean, faults: number, retries: number },
+	expected_effort: string,
+	effort_map: string
+): (any, string, string, any, any) -> { [string]: any }
+	return function(_proc: any, _endpoint: string, body: string, _opts: any, _rng: any): { [string]: any }
+		local decoded: any = real_json.decode(body)
+		state.req += 1
+		assert(decoded.store == false, "fireworks store must be false")
+		assert(decoded.model == "accounts/fireworks/models/kimi-k3p2-flash", "fireworks model mismatch")
+		if decoded.tools == nil then
+			state.saw_no_tools = true
+			assert(decoded.reasoning.effort == "low", "fireworks reviewer effort mismatch")
+			return {
+				latency_ticks = 1,
+				status = 200,
+				text = fireworks_reply_json("completed", {
+					{ type = "message", role = "assistant", content = { { type = "output_text", text = "ALLOW" } } },
+				}, 40, 10, 5, 2),
+			}
+		end
+		assert(decoded.reasoning.effort == effort_map,
+			("fireworks effort mismatch for %s: got %s"):format(expected_effort, tostring(decoded.reasoning.effort)))
+		if not state.overflow_done and state.step >= 3 then
+			state.overflow_done = true
+			state.faults += 1
+			return { latency_ticks = 1, status = 400, text = '{"error":{"code":"context_length_exceeded","message":"too many tokens"}}' }
+		end
+		state.step += 1
+		if state.step <= 3 then
+			return {
+				latency_ticks = 1,
+				status = 200,
+				text = fireworks_reply_json("completed", {
+					{
+						type = "reasoning",
+						summary = { { type = "summary_text", text = "sum" .. tostring(state.step) } },
+						content = { { type = "reasoning_text", text = "think" .. tostring(state.step) } },
+					},
+					{
+						type = "function_call",
+						call_id = "fw-c" .. tostring(state.step),
+						name = "lua",
+						arguments = ('{"code":"return string.rep(\'x\', %d)"}'):format(if state.step == 1 then 400 else 10),
+					},
+				}, 100, 20, 15, 8),
+			}
+		end
+		local has_reason = false
+		local has_call = false
+		local has_out = false
+		for _, item in decoded.input or {} do
+			if item.type == "reasoning" and type(item.summary) == "table" and #item.summary == 1 then
+				has_reason = true
+			elseif item.type == "function_call" then
+				has_call = true
+			elseif item.type == "function_call_output" then
+				has_out = true
+			end
+		end
+		state.saw_replay = has_reason and has_call and has_out
+		return {
+			latency_ticks = 1,
+			status = 200,
+			text = fireworks_reply_json("completed", {
+				{ type = "message", role = "assistant", content = { { type = "output_text", text = "42" } } },
+			}, 120, 50, 10, 4),
+		}
+	end
+end
+
+local function run_fireworks_scenario(engine: any, sources: any, seed: number): ScenarioResult
+	local effort_choices = { "low", "medium", "high", "xhigh" }
+	local expected_effort = effort_choices[(seed % #effort_choices) + 1]
+	local effort_map = if expected_effort == "xhigh" then "high" else expected_effort
+	local state = {
+		req = 0,
+		step = 0,
+		overflow_done = false,
+		saw_replay = false,
+		saw_no_tools = false,
+		faults = 0,
+		retries = 0,
+	}
+	local sim = engine.new({
+		seed = seed,
+		provider = "fireworks",
+		model = "accounts/fireworks/models/kimi-k3p2-flash",
+		effort = expected_effort,
+		sources = sources,
+		on_post = make_fireworks_mock(state, expected_effort, effort_map),
+	})
+	sim.vfs.ensure_dir("/sim/project/.hx")
+	local ok, result = sim.run(function()
+		local loop = sim.load_loop()
+		loop.context_mode = "edit"
+		local talk = loop.Conversation.new()
+		talk:say("compute")
+		loop.turn(loop.system_prompt(), talk)
+		engine.assert_conversation_valid(talk, seed, "fireworks_main")
+		assert(state.saw_replay, ("seed=%d: fireworks reasoning/call replay missing"):format(seed))
+		assert(state.overflow_done, ("seed=%d: fireworks overflow not tested"):format(seed))
+		local child = loop.child({ on_output = function() end })
+		child.tools = {}
+		local ctalk = child.Conversation.new()
+		ctalk:say("check")
+		local creply = child.request("reviewer", ctalk.steps, nil, "low")
+		assert(state.saw_no_tools, ("seed=%d: fireworks tools not omitted when empty"):format(seed))
+		assert(creply.steps[1].content[1].text == "ALLOW", ("seed=%d: fireworks reviewer reply mismatch"):format(seed))
+		assert(creply.usage.total_input_tokens == 40, ("seed=%d: fireworks input usage mismatch"):format(seed))
+		assert(creply.usage.total_cached_tokens == 10, ("seed=%d: fireworks cached usage mismatch"):format(seed))
+		assert(creply.usage.total_output_tokens == 5, ("seed=%d: fireworks output usage mismatch"):format(seed))
+		assert(creply.usage.total_thought_tokens == 2, ("seed=%d: fireworks thought usage mismatch"):format(seed))
+		return {
+			requests = state.req,
+			faults = state.faults,
+			overflow = if state.overflow_done then 1 else 0,
+			retries = state.retries,
+			virtual_secs = sim.now(),
+		}
+	end)
+	if not ok then
+		error(("providers_dst [fireworks] failed on seed=%d: %s\n%s"):format(seed, tostring(result), sim.dump(40)), 0)
+	end
+	return { hash = sim.hash(), info = result }
+end
+
 function M.run(engine: any, sources: any, seeds: { number }): {
 	passed: number,
 	total_requests: number,
@@ -1872,6 +2019,7 @@ function M.run(engine: any, sources: any, seeds: { number }): {
 	local vertex_ok = 0
 	local chatsub_ok = 0
 	local deepseek_ok = 0
+	local fireworks_ok = 0
 	local overflow_total = 0
 	local retry_total = 0
 	local http_faults_total = 0
@@ -1882,6 +2030,7 @@ function M.run(engine: any, sources: any, seeds: { number }): {
 		local v1 = run_vertex_scenario(engine, sources, seed)
 		local c1 = run_chatsub_scenario(engine, sources, seed)
 		local d1 = run_deepseek_scenario(engine, sources, seed)
+		local f1 = run_fireworks_scenario(engine, sources, seed)
 		local h1 = run_http_deepseek_scenario(engine, sources, seed)
 
 		if i <= 3 then
@@ -1889,6 +2038,7 @@ function M.run(engine: any, sources: any, seeds: { number }): {
 			local v2 = run_vertex_scenario(engine, sources, seed)
 			local c2 = run_chatsub_scenario(engine, sources, seed)
 			local d2 = run_deepseek_scenario(engine, sources, seed)
+			local f2 = run_fireworks_scenario(engine, sources, seed)
 			local h2 = run_http_deepseek_scenario(engine, sources, seed)
 			if g1.hash ~= g2.hash then
 				error(("providers_dst gemini nondeterministic replay on seed=%d: %s ~= %s"):format(seed, g1.hash, g2.hash), 0)
@@ -1902,6 +2052,9 @@ function M.run(engine: any, sources: any, seeds: { number }): {
 			if d1.hash ~= d2.hash then
 				error(("providers_dst deepseek nondeterministic replay on seed=%d: %s ~= %s"):format(seed, d1.hash, d2.hash), 0)
 			end
+			if f1.hash ~= f2.hash then
+				error(("providers_dst fireworks nondeterministic replay on seed=%d: %s ~= %s"):format(seed, f1.hash, f2.hash), 0)
+			end
 			if h1.hash ~= h2.hash then
 				error(("providers_dst http_deepseek nondeterministic replay on seed=%d: %s ~= %s"):format(seed, h1.hash, h2.hash), 0)
 			end
@@ -1912,15 +2065,17 @@ function M.run(engine: any, sources: any, seeds: { number }): {
 		vertex_ok += 1
 		chatsub_ok += 1
 		deepseek_ok += 1
-		total_requests += g1.info.requests + v1.info.requests + c1.info.requests + d1.info.requests + h1.info.requests
-		total_faults += g1.info.faults + v1.info.faults + c1.info.faults + d1.info.faults + h1.info.faults
+		fireworks_ok += 1
+		total_requests += g1.info.requests + v1.info.requests + c1.info.requests + d1.info.requests + f1.info.requests + h1.info.requests
+		total_faults += g1.info.faults + v1.info.faults + c1.info.faults + d1.info.faults + f1.info.faults + h1.info.faults
 		total_virtual_secs += g1.info.virtual_secs
 			+ v1.info.virtual_secs
 			+ c1.info.virtual_secs
 			+ d1.info.virtual_secs
+			+ f1.info.virtual_secs
 			+ h1.info.virtual_secs
-		overflow_total += g1.info.overflow + v1.info.overflow + c1.info.overflow + d1.info.overflow
-		retry_total += g1.info.retries + v1.info.retries + c1.info.retries + d1.info.retries + h1.info.retries
+		overflow_total += g1.info.overflow + v1.info.overflow + c1.info.overflow + d1.info.overflow + f1.info.overflow
+		retry_total += g1.info.retries + v1.info.retries + c1.info.retries + d1.info.retries + f1.info.retries + h1.info.retries
 		http_faults_total += h1.info.faults
 	end
 
@@ -1929,7 +2084,8 @@ function M.run(engine: any, sources: any, seeds: { number }): {
 		assert(vertex_ok == #seeds, "providers_dst: vertex did not succeed across all seeds")
 		assert(chatsub_ok == #seeds, "providers_dst: chatsub did not succeed across all seeds")
 		assert(deepseek_ok == #seeds, "providers_dst: deepseek did not succeed across all seeds")
-		assert(overflow_total >= #seeds * 4, "providers_dst: overflow recovery did not trigger across providers")
+		assert(fireworks_ok == #seeds, "providers_dst: fireworks did not succeed across all seeds")
+		assert(overflow_total >= #seeds * 5, "providers_dst: overflow recovery did not trigger across providers")
 		assert(retry_total > 0, "providers_dst: retry backoff did not trigger")
 		assert(http_faults_total > 0, "providers_dst: _http/_deepseek fault paths did not trigger")
 	end

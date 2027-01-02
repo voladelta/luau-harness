@@ -8,12 +8,13 @@ Use `--model` to choose a model within the selected provider.
 | `gemini` | `GEMINI_API_KEY` | `gemini-4-helium` |
 | `vertex` | `HX_VERTEX_PROJECT` and `HX_VERTEX_TOKEN` | `gemini-helium` |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
+| `fireworks` | `FIREWORKS_API_KEY` | Supply `--model` or a saved model |
 | `chatsub` | `HX_CHATSUB_PROFILE` after browser sign-in | First listed model |
 | A configured endpoint name | Its `NAME_API_KEY` | Supply `--model` or a saved model |
 
 With no explicit selection, `HX_VERTEX_PROJECT` selects [Vertex AI](usage.md#vertex-ai).
 Otherwise hx uses Gemini Interactions. An explicit selection wins even when other credentials are present.
-Gemini and Vertex expand Gemini model aliases. DeepSeek and custom providers receive the model name verbatim.
+Gemini and Vertex expand Gemini model aliases. DeepSeek, Fireworks and custom providers receive the model name verbatim.
 
 ## ChatGPT plan
 
@@ -53,9 +54,10 @@ Choose low, medium, high (default) or xhigh effort subject to the model’s adve
 Resume requires the same profile and registration. Local logs include tool arguments, results
 and opaque reasoning items. Treat them as private.
 
-The ChatGPT adapter requests [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode)
-by default. Use `hx --priority normal "review the diff"` for one run or `hx config -g --priority normal`
-to save that choice. Use `--priority fast` to switch back. The adapter maps `fast` to
+The ChatGPT adapter requests normal priority (`service_tier: "default"`) by default.
+Use `hx --priority fast "review the diff"` for one run or `hx config -g --priority fast`
+to save [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode). Use
+`--priority normal` to switch back. The adapter maps `fast` to
 `service_tier: "priority"` and `normal` to `service_tier: "default"`. Fast can consume more plan
 allowance. Unless quiet mode is enabled, hx shows the requested priority and the server’s
 reported tier on the first reply that includes it and on changes. A reply can report
@@ -136,6 +138,22 @@ On resume, hx keeps the saved start date and rebuilds the prompt with current pr
 skills and extensions. Logs without a start date use the resume date.
 It replays reasoning and original function arguments in order. The final usage line reports cached
 input tokens. DeepSeek controls cache persistence. Compaction or changes to the prompt can reduce reuse.
+
+## Fireworks
+
+Export `FIREWORKS_API_KEY` in your shell and supply an explicit `--model` slug (or save one with
+`hx config -l --model ...`). hx reads the environment and leaves dotenv files alone.
+
+```sh
+HX_PROVIDER=fireworks hx --model accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast --effort high "review the diff"
+HX_PROVIDER=fireworks hx --model accounts/fireworks/models/kimi-k3p2-flash --effort high "review the diff"
+```
+
+The adapter posts stateless requests (`store: false`) to Fireworks' Responses API at
+`https://api.fireworks.ai/inference/v1/responses` (override via `HX_FIREWORKS_URL`). It replays
+reasoning items (`content` and `summary`) and original function arguments in order, omits `tools`
+when no tools are bound (such as tool-less child reviewer calls), and maps `low`, `medium`, `high`,
+and `xhigh` (sent as `high`) to `reasoning.effort`.
 
 ## Add a provider to a project
 

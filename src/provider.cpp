@@ -64,6 +64,14 @@ Provider resolve_provider(const Options& options) {
         session.url = env_or("HX_DEEPSEEK_URL", "https://api.deepseek.com/responses");
         session.auth = Auth::Bearer;
         session.key_env = kDeepSeekKey;
+    } else if (provider.name == "fireworks") {
+        if (!options.model || options.model->empty()) {
+            throw UsageError("HX_PROVIDER=fireworks requires --model NAME");
+        }
+        provider.model = *options.model;
+        session.url = env_or("HX_FIREWORKS_URL", "https://api.fireworks.ai/inference/v1/responses");
+        session.auth = Auth::Bearer;
+        session.key_env = kFireworksKey;
     } else if (provider.name == "gemini") {
         provider.model = google_model(options, "gemini-4-helium");
         provider.key_optional = true;

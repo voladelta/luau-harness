@@ -940,6 +940,57 @@ end
         self.assertIn("DEEPSEEK_API_KEY", done.stderr)
         self.assertFalse(self.model.requests)
 
+    def test_fireworks_provider(self):
+        missing = self.run_hx("go", HX_PROVIDER="fireworks", FIREWORKS_API_KEY="test-fw")
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertIn("requires --model NAME", missing.stderr)
+        self.assertFalse(self.model.requests)
+
+        url = self.model.url.removesuffix("/v1/interactions") + "/inference/v1/responses"
+        key = "test-fireworks-secret"
+        model = "accounts/fireworks/models/kimi-k3p2-flash"
+        thought = {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "plan"}],
+            "content": [{"type": "reasoning_text", "text": "check env"}],
+        }
+        code = "assert(not host.env('FIREWORKS_API_KEY')) assert(not bash('env'):find('FIREWORKS_API_KEY')) return 6 * 7"
+        tool_call = {"type": "function_call", "name": "lua", "call_id": "fw1", "arguments": json.dumps({"code": code})}
+        usage1 = {
+            "input_tokens": 20,
+            "input_tokens_details": {"cached_tokens": 5},
+            "output_tokens": 11,
+            "output_tokens_details": {"reasoning_tokens": 4},
+        }
+        message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "42"}]}
+        usage2 = {
+            "input_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 15},
+            "output_tokens": 6,
+            "output_tokens_details": {"reasoning_tokens": 2},
+        }
+        done = self.run_hx(
+            "--model", model, "--effort", "xhigh", "go",
+            HX_PROVIDER="fireworks", FIREWORKS_API_KEY=key, HX_FIREWORKS_URL=url,
+            script=[
+                (200, {"status": "completed", "output": [thought, tool_call], "usage": usage1}),
+                (200, {"status": "completed", "output": [message], "usage": usage2}),
+            ],
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "42")
+        self.assertNotIn(key, done.stdout + done.stderr)
+        self.assertEqual(len(self.model.requests), 2)
+        first, second = self.model.requests
+        self.assertEqual(first["model"], model)
+        self.assertEqual(first["store"], False)
+        self.assertEqual(first["reasoning"], {"effort": "high"})
+        self.assertEqual([item["type"] for item in second["input"]],
+                         ["message", "reasoning", "function_call", "function_call_output"])
+        self.assertEqual(second["input"][1]["summary"], thought["summary"])
+        self.assertEqual(second["input"][3]["output"][0]["text"], "42")
+        self.assertIn("50 tokens in (20 read from cache), 17 out", done.stderr)
+
     def test_vertex_session(self):
         signed = {"functionCall": {"name": "lua", "args": {
             "code": "assert(not host.env('HX_VERTEX_TOKEN')) return 6 * 7"}}, "thoughtSignature": "c2ln"}
